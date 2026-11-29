@@ -1,15 +1,15 @@
 {
   "module_hashes": {
-    "heating_climate.py": "883924cedd66e4a0ff9fc3e18347e9afc5fb9eb3accbf52d5ab68143a04d25cc",
+    "heating_climate.py": "372efb959f957c7957ab21d25d59e8b4f037a48aa7a15355088c4356f8890b4c",
     "heating_environment.py": "c281942d4e50249f0f95a33346456b38b54f284e158858cd712e6a5cd9d898e3",
     "heating_fallback.py": "da872cbf269bbae62eb2ee79dd2b4ace6fe00cce9e23f8a2a792024ac8c34389",
-    "heating_learning_windows.py": "0579cccb58a250899e3b436b92e23ecbab6d395fb529d26dfba085ff4e36ebf1",
-    "heating_model.py": "dc9b9b8bafc17cd3fc60cd8c2da06ec9c9a286d374be78c32921052b778d5261",
+    "heating_learning_windows.py": "a6488ea9b2846922394623b8436f97b795771528d28cb95ac349fb423f6db392",
+    "heating_model.py": "c9c416603048df46dcb286b11096a34df64e998ded692c129d34ff097c36d806",
     "heating_outages.py": "dd48e1176cc99303072cdb0052bac5493ed72d36fbcc6bbbf054d5e166465122",
     "heating_recovery.py": "231a88eadcf36186b48164729b36ab810bf9fdb0ee0875912787319ad1a84eac",
-    "heating_stability.py": "166e8c29839ef614120752c9af28e175cd2d5ce4b016592b35fa551f81ba21c9",
+    "heating_stability.py": "ed1465c184b32115f5a3518e0ca765373b255705b9a48a9db44cf2b56b82c7c4",
     "heating_ui.py": "219b3e3feed696597611744d22859ef0b622ce10517f5d979a04cecb2d0c1da8",
-    "heating_ui_assets.py": "aecc9edc54ab2e076a6a6356d8446461ef50d4db9170ecbbc226bbf6f3073170"
+    "heating_ui_assets.py": "c13d1124bcac8f6ea45c8f8c3c4d41cccc1c942f3f34c4c2ea0f3ce7c37536cd"
   },
-  "version": "0.6.2"
+  "version": "0.6.3"
 }
