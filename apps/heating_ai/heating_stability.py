@@ -148,7 +148,7 @@ def replay(now, room, floor, outside, fire, model, weather, settings, segments, 
     return_offset=settings.get('modulation_return_offset',0.)
     rows=[]; r,f=room,floor; ur,uf=room,floor;low=high=room; energy=0.; all_segments=[]
     upper_power=forecast_upper_power(profile)
-    risk_enabled=has_upper_risk(settings,upper_power)
+    risk_enabled=upper_power is not None or has_upper_risk(settings)
     actuator=settings.get('actuator') or {};command=actuator.get('action');command_at=actuator.get('changed_at',0.)
     for block in range(count):
         a=start+1800*block; b=a+1800

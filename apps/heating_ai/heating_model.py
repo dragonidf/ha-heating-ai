@@ -627,7 +627,7 @@ def _plan(now, room, floor, outside, fire_delta, model, forecast, settings, powe
     start_stamp=now.timestamp()
     actuator=settings.get('actuator') or {};actuator_enabled=bool(actuator)
     upper_power=forecast_upper_power(settings.get('modulation_profile'))
-    risk_enabled=has_upper_risk(settings,upper_power)
+    risk_enabled=upper_power is not None or has_upper_risk(settings)
     beams = [(0., room, floor, [], [], 0., room, room, 0.,actuator.get('action'),actuator.get('changed_at',0.),0.,room,floor,0.,0.)]
     budget=settings.get('cycle_energy_budget') or {}
     def rank(value):

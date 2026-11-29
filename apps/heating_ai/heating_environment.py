@@ -302,10 +302,12 @@ def _integrate_forecast(room,floor,outside,power,model,hours,fire_gain,gain):
     return room+dr*hours,floor+df*hours
 
 
-def has_upper_risk(settings, upper_power):
+def has_upper_risk(settings):
     environment=settings.get('environment') or {}
     solar=environment.get('solar') or {}
-    return bool(upper_power is not None or solar.get('observed_gain') or solar.get('validated') and solar.get('coefficient') or
+    profile=settings.get('modulation_profile') or {}
+    return bool(profile.get('power_source')=='kws_phases' and profile.get('validated') is True and
+                profile.get('conservative_upper_kw') or solar.get('observed_gain') or solar.get('validated') and solar.get('coefficient') or
                 solar.get('risk_coefficient') or
                 (environment.get('residual') or {}).get('rate',0)>0)
 
