@@ -78,6 +78,8 @@ def reference(now, room, floor, outside, fire, model, weather, settings, result)
                 split=result.get('split_comfort_applied',False),
                 minimum=result['minimum'],maximum=result['maximum'],
                 profile=settings.get('modulation_profile'),curve=list(result.get('_calculation_curve',result['curve'])),
+                **({'return_offset':settings['modulation_return_offset']}
+                   if 'modulation_return_offset' in settings else {}),
                 environment=settings.get('environment',{}),
                 approved_window_extensions=result.get('approved_window_extensions',[]),
                 day_insurance_window=result.get('day_insurance_window'),
@@ -143,6 +145,7 @@ def replay(now, room, floor, outside, fire, model, weather, settings, segments, 
     forecast=forecast_context or ForecastContext(now,weather,outside,model,settings)
     profile=settings.get('modulation_profile')
     anchor=settings.get('modulation_anchor')
+    return_offset=settings.get('modulation_return_offset',0.)
     rows=[]; r,f=room,floor; ur,uf=room,floor;low=high=room; energy=0.; all_segments=[]
     risk_enabled=has_upper_risk(settings)
     upper_power=certified_upper_power(profile)
@@ -159,7 +162,7 @@ def replay(now, room, floor, outside, fire, model, weather, settings, segments, 
                 index=bisect_right(segment_starts,t)-1
                 active=index>=0 and segment_ends[index]>=u
                 tm=datetime.fromtimestamp(t,now.tzinfo); dt=(u-t)/3600
-                kw=modulation_power(f,profile,3.,anchor,(t-start)/60) if profile is not None else power_kw
+                kw=modulation_power(f,profile,3.,anchor,(t-start)/60,return_offset) if profile is not None else power_kw
                 wanted,lo,hi,zone=comfort_at(tm,settings)
                 hi=safe_upper(hi,zone,settings)
                 if actuator:
@@ -489,8 +492,8 @@ def stable_plan(now, room, floor, outside, fire, model, weather, settings, power
             abs(x['temperature']-outdoor_at(previous['weather'],
                 datetime.fromtimestamp(x['ts'],now.tzinfo),previous['outside']))>=1.
             for x in weather if x['ts']>=now.timestamp()))
-        changed_power=any(abs(modulation_power(t,settings.get('modulation_profile'))-
-                             modulation_power(t,previous.get('profile')))>=1.5
+        changed_power=any(abs(modulation_power(t,settings.get('modulation_profile'),return_offset=settings.get('modulation_return_offset',0.))-
+                             modulation_power(t,previous.get('profile'),return_offset=previous.get('return_offset',0.)))>=1.5
                           for t in (floor,floor+2,floor+4))
         changed_gain=any(abs(gain_at(now+timedelta(hours=h),weather,settings)-
                             gain_at(now+timedelta(hours=h),weather,

@@ -4,6 +4,22 @@ globalThis.HTMLElement=class {};
 globalThis.customElements={get:()=>false,define:()=>{}};
 globalThis.window={};
 const {HeatingAIPanel,numeric,escapeHTML,isTrue,mergeSegments,chartLayout,normalizeHistory,activityIntervals,historyPaths,calendarMidnight}=await import('../frontend/heating-panel.js');
+test('modulation distinguishes measured time, provisional power and applied profile',()=>{
+  const p=Object.create(HeatingAIPanel.prototype);
+  const band={return_min:24,return_max:26,measured_kw:6,minutes:60,stage_minutes:{0:10,6:40}};
+  const data={power_model:{measured_calibration:{bands:[band],observed_minutes:120,
+      status:'electrical_holdout_passed',rejection_counts:{kws_measurement_unqualified:3}}},
+    model:{effective_power_kw:3,power_learning:{validated:false,assumed:true,bands:[]}},
+    environment:{raw_return:25},power_confirmed:{power_source:'fallback_kws_zero',power_quality:'estimated'}};
+  p.compactMetric=(label,value)=>label+' '+value;p.attrs=k=>data[k]||{};p.state=()=>0;
+  assert.match(p.modulationDetails(),/Початкова оцінка/);
+  assert.match(p.modulationDetails(),/17% \/ 0% \/ 67% \/ 0%/);
+  assert.match(p.modulationDetails(),/Непідтверджений вимір KWS/);
+  assert.doesNotMatch(p.modulationDetails(),/Профіль застосовано/);
+  data.model.power_learning={validated:true,assumed:false,bands:[{...band,power_kw:5.5}]};
+  assert.match(p.modulationDetails(),/Профіль застосовано/);
+  assert.match(p.modulationDetails(),/5[.,]50/);
+});
 test('persisted profile selection is shown immediately and superseded plan is pending',()=>{
   const p=Object.create(HeatingAIPanel.prototype),data={system_settings:{values:{boiler_power_mode:'fixed_9'}},power_model:{equipment_version:10},forecast:{equipment_version:9,created_at:new Date().toISOString()}};
   p.attrs=k=>data[k]||{};p.state=k=>k==='power_model'?'fixed_6':'';p.section=(title,body)=>body;

@@ -156,7 +156,8 @@ class HeatingClimate(HeatingRecovery,Hass):
         self.memory.setdefault("energy_last",self.cfg.get("energy_seed"))
         self.samples=self.load_telemetry_samples(time.time()-14*86400)
         self.power_estimator=HeatingPowerEstimator(window=10. if self.cfg.get('power_measurement_policy')=='audited' else 20.,confirm=10.,threshold=500. if self.cfg.get('power_measurement_policy')=='audited' else 2000.)
-        self.memory['modulation_profile']=learn_modulation(self.samples)
+        if self.cfg.get('power_accounting_method')!='kws':
+            self.memory['modulation_profile']=learn_modulation(self.samples)
         self.run_diagnostic('power_calibration',self.refresh_equipment_models)
         if self.memory.get('modulation_controller_version')!=1:
             self.memory['predictions']=[]
@@ -594,8 +595,23 @@ class HeatingClimate(HeatingRecovery,Hass):
         self.memory['equipment_schema']=1
 
     def refresh_equipment_models(self):
-        self.memory['power_calibrations']=retain_kws_profile(learn_power_modes(self.samples,self.model),
-            self.memory.get('kws_forecast_profile'),self.model,self.memory.get('equipment_version',0))
+        equipment=self.memory.get('equipment_version',0)
+        kws=self.cfg.get('power_accounting_method')=='kws'
+        now=self.now()
+        calibrations=learn_power_modes(self.samples,self.model,auto_equipment=equipment if kws else None,tz=now.tzinfo)
+        candidate=calibrations['candidates'].get('auto')
+        if kws and self.cfg.get('boiler_power_mode')=='auto' and candidate:
+            frozen=self.memory.get('kws_auto_candidate') or {}
+            if (frozen.get('equipment_version')==equipment and frozen.get('electrical_validated')
+                    and now.timestamp()-frozen['training_until']<14*86400):
+                # Keep the fit and its cutoff while future thermal evidence arrives.
+                calibrations['candidates']['auto']={**frozen,**{
+                    k:candidate[k] for k in ('observed_minutes','observed_intervals','rejection_counts')}}
+            elif (candidate.get('electrical_validated') and candidate['last_sample_at']>
+                  (self.memory.get('kws_auto_candidate_after') or {}).get(str(equipment),0.)):
+                self.memory['kws_auto_candidate']=candidate
+        self.memory['power_calibrations']=retain_kws_profile(calibrations,
+            self.memory.get('kws_forecast_profile'),self.model,equipment)
 
     def read_power_snapshot(self,entities):
         template="""{% set ns=namespace(rows={}) %}{% for id in entities %}{% set s=states[id] %}{% if s is not none %}{% set ns.rows=dict(ns.rows,**{id:dict(value=s.state,at=as_timestamp(s.last_reported if s.last_reported is defined else s.last_updated,none),unit=s.attributes.get('unit_of_measurement'),temperature=s.attributes.get('current_temperature'),target=s.attributes.get('temperature'),kind='active')}) %}{% endif %}{% endfor %}{{ ns.rows|tojson }}"""
@@ -770,7 +786,8 @@ class HeatingClimate(HeatingRecovery,Hass):
             return '0' if isinstance(value,(int,float)) and value==0 else value
         mode=self.cfg.get('boiler_power_mode','unconfirmed')
         calibrations=self.memory.get('power_calibrations') or {}
-        profile=power_profile(mode,calibrations,self.memory.get('modulation_profile'),self.memory.get('equipment_version',0))
+        profile=power_profile(mode,calibrations,self.memory.get('modulation_profile'),self.memory.get('equipment_version',0),
+            kws=self.cfg.get('power_accounting_method')=='kws')
         observed=(calibrations.get('candidates') or {}).get(mode) or {}
         self.publish('sensor.heating_power_model',self.cfg.get('boiler_power_mode','unconfirmed'),
             **wire(dict(friendly_name='Котел — фізичний режим і прогноз',equipment_version=self.memory.get('equipment_version',0),
@@ -783,7 +800,11 @@ class HeatingClimate(HeatingRecovery,Hass):
                     else observed.get('thermal_validation_status')),
                 forecast_calibration=(self.memory.get('online_learning') or {}).get('power_learning'),
                 holdout_mae_kw=observed.get('holdout_mae_kw'),baseline_mae_kw=observed.get('baseline_mae_kw'),
-                bands=[{k:b.get(k) for k in ('return_min','return_max','measured_kw','minutes')}
+                holdout_energy_mae_kwh=observed.get('holdout_energy_mae_kwh'),
+                last_sample_at=observed.get('last_sample_at'),status=observed.get('status'),
+                observed_minutes=observed.get('observed_minutes'),observed_intervals=observed.get('observed_intervals'),
+                rejection_counts=observed.get('rejection_counts'),holdout_minutes=observed.get('holdout_minutes'),
+                bands=[{k:b.get(k) for k in ('return_min','return_max','measured_kw','minutes','stage_minutes')}
                        for b in observed.get('bands',[])[:16]])
                 if observed.get('power_source')=='kws_phases' else None,
             mode_contradiction=self.memory.get('mode_contradiction',False),
@@ -972,9 +993,13 @@ class HeatingClimate(HeatingRecovery,Hass):
                 row["interval_power"]=(after-before)*3600/seconds
         if row['power_source']=='kws_phases' and previous:
             row['measured_interval_kw']=self.measured_sample_power(previous['ts'],stamp)
+        auto_interval=getattr(self,'_auto_interval',None)
+        if auto_interval and row['boiler_power_mode']=='auto':
+            row['auto_interval']=auto_interval
         self.samples.append(row)
         self.samples=self.samples[-4032:]
-        self.memory['modulation_profile']=learn_modulation(self.samples)
+        if self.cfg.get('power_accounting_method')!='kws':
+            self.memory['modulation_profile']=learn_modulation(self.samples)
         self.run_diagnostic('power_calibration',self.refresh_equipment_models)
         try:
             self.append_telemetry(row)
@@ -1349,7 +1374,7 @@ class HeatingClimate(HeatingRecovery,Hass):
         pending=self.kws_stage_candidate is not None
         self.publish('sensor.heating_boiler_stage',self.stage,physical_stage_confirmed=self.stage in ('3 кВт','6 кВт','9 кВт') and not pending,
             confirmation_pending=pending,measurement_basis='kws_phases')
-        self.publish('binary_sensor.heating_boiler_active',None if watts is None or pending else 'on' if watts>=500 else 'off')
+        self.publish('binary_sensor.heating_boiler_active',None if watts is None else 'on' if watts>=500 else 'off')
         self.publish('sensor.kotel_potochna_potuzhnist',watts,unit_of_measurement='W',device_class='power',state_class='measurement')
         self.publish('sensor.kotel_rezhim',self.stage)
 
@@ -1619,6 +1644,7 @@ class HeatingClimate(HeatingRecovery,Hass):
         # Thermal observations are independent of actuator permission.
         self._learning_thermal_inputs_ok=bool(room is not None and probe_ok and outside is not None
                                               and outside_fresh and source=='Вітальня')
+        self._sample_return_qualified=probe_ok
         self.sample(room,probe,outside,None if measured_power is None else measured_power/1000,fire,source,primary,thermostat,quality and outside_fresh and not reserve_active,settings)
         self.energy_tick()
         self.run_diagnostic('cycle_energy',self.observe_cycle_energy,now,settings,measured_power,self.val('energy'),grid,automatic,
@@ -1642,7 +1668,8 @@ class HeatingClimate(HeatingRecovery,Hass):
             source=='Вітальня' and room is not None and primary_report is not None and 0<=now.timestamp()-primary_report<=300)
         settings['reserve_errors']=self.memory.get('reserve_errors',[])
         profile=power_profile(self.cfg.get('boiler_power_mode','unconfirmed'),self.memory.get('power_calibrations'),
-            self.memory.get('modulation_profile',dict(bands=[],intervals=0,minutes=0)),self.memory.get('equipment_version',0))
+            self.memory.get('modulation_profile',dict(bands=[],intervals=0,minutes=0)),self.memory.get('equipment_version',0),
+            kws=self.cfg.get('power_accounting_method')=='kws')
         settings['modulation_profile']=profile
         if reserve_active:
             settings['control_power_basis']='inlet_stage_reserve' if self.cfg.get('power_accounting_method')=='inlet' else 'partial_meter_reserve'
@@ -1729,6 +1756,9 @@ class HeatingClimate(HeatingRecovery,Hass):
             if avg is not None or power>=2000:
                 anchor=dict(return_c=probe,power_kw=min(9.,avg if avg is not None else power/1000))
         settings['modulation_anchor']=anchor
+        if (profile.get('physical_mode')=='auto' and self.cfg.get('power_accounting_method')=='kws'
+                and probe_ok and floor is not None):
+            settings['modulation_return_offset']=round(probe-floor,1)
         effective=modulation_power(forecast_probe,profile,anchor=anchor) if forecast_probe is not None else None
         prior_effective=number(self.memory.get('planned_effective_kw'))
         if (effective is not None and prior_effective is not None and

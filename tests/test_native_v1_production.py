@@ -474,6 +474,30 @@ class ProductionTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(app.memory["manual_energy"],{"status":"completed"})
             self.assertEqual(app.command_ledger.calls,[])
 
+    async def test_auto_capture_never_integrates_across_kws_gap(self):
+        with package(self.root / "package") as (prod, _):
+            app=Mock(_auto_previous=None,_auto_interval=None,
+                     cfg={"boiler_power_mode":"auto","power_accounting_method":"kws"},
+                     memory={"command_at":700.,"equipment_version":3,"owned":True,"last_command":"heat"},
+                     planning_grid_state="on",voltage_status={"voltage_qualified":True},
+                     equipment_status={"ready":True},power_source="kws_phases",power_quality="measured",
+                     _sample_return_qualified=True)
+            with patch.object(prod.time,"time",side_effect=[1000.,1015.,1030.,1045.,1060.,1075.]):
+                prod.NativeController._capture_auto_power(app,0.,25.)
+                prod.NativeController._capture_auto_power(app,0.,25.)
+                app.power_quality="estimated"
+                prod.NativeController._capture_auto_power(app,0.,25.)
+                app.power_quality="measured"
+                prod.NativeController._capture_auto_power(app,9.,25.)
+                prod.NativeController._capture_auto_power(app,9.,25.)
+                app.planning_grid_state="off"
+                prod.NativeController._capture_auto_power(app,0.,25.)
+            self.assertEqual(app._auto_interval["seconds"],30.)
+            self.assertEqual(app._auto_interval["max_kw"],9.)
+            self.assertEqual(app._auto_interval["bands"]["24"]["stages"],{"0":15.,"9":15.})
+            self.assertEqual(app._auto_interval["rejections"],{
+                "kws_measurement_unqualified":1,"grid_or_voltage_unqualified":1})
+
     async def test_adaptive_capture_requires_numeric_change_at_primary(self):
         with package(self.root / "package") as (component, _):
             _, app = self.controller(component)

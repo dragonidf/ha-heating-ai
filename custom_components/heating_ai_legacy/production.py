@@ -103,12 +103,17 @@ class NativeController(HeatingClimate):
         self._learning_generation = 0
         self._learning_current_ok = False
         self._learning_job = None
+        self._auto_previous = None
+        self._auto_interval = None
         self._learning_status = dict(status="collecting",reason="qualified_inputs_required")
 
     def sample(self, room, probe, outside, power, fire, source, primary, thermostat, quality, settings=None):
         before = self.last_sample
         gap = self._capture_sample_power(power)
+        self._capture_auto_power(power,probe)
         result = super().sample(room, probe, outside, power, fire, source, primary, thermostat, quality, settings)
+        if self.last_sample!=before:
+            self._auto_interval=None
         try:
             self._learning_tick(power, fire, source, quality, before, gap)
         except Exception as exc:
@@ -117,6 +122,58 @@ class NativeController(HeatingClimate):
             self._learning_generation += 1
             self.log("Adaptive sample skipped: %s", type(exc).__name__, level="WARNING")
         return result
+
+    def _capture_auto_power(self,power,probe):
+        """Integrate only adjacent, qualified KWS ticks within one AUTO request."""
+        command=number(self.memory.get("command_at"))
+        now=time.time()
+        previous=self._auto_previous
+        self._auto_previous=None
+        if (self.cfg.get("boiler_power_mode")!="auto" or self.cfg.get("power_accounting_method")!="kws"
+                or not self.memory.get("owned") or self.memory.get("last_command")!="heat"
+                or command is None or now-command<90):
+            return
+        identity=(command,self.memory.get("equipment_version",0))
+        if self._auto_interval is None or self._auto_interval["identity"]!=identity:
+            self._auto_interval=dict(identity=identity,seconds=0.,max_kw=0.,bands={},rejections={})
+        result=self._auto_interval
+        kw=number(power)
+        if (getattr(self,"planning_grid_state",None)!="on"
+                or (self.voltage_status or {}).get("voltage_qualified") is not True):
+            reason="grid_or_voltage_unqualified"
+        elif not (getattr(self,"equipment_status",None) or {}).get("ready"):
+            reason="equipment_not_ready"
+        elif ((getattr(self,"power_source",None),getattr(self,"power_quality",None))!=("kws_phases","measured")
+                or kw is None or not 0<=kw<=10.5):
+            reason="kws_measurement_unqualified"
+        elif not getattr(self,"_sample_return_qualified",False) or number(probe) is None or not 0<probe<65:
+            reason="return_temperature_unqualified"
+        else:
+            self._auto_previous=(now,identity,kw,probe)
+            if previous is None:
+                return
+            at,old_identity,old_kw,old_probe=previous
+            seconds=now-at
+            if old_identity!=identity or not 0<seconds<=45:
+                reason="tick_or_command_gap"
+            elif abs(probe-old_probe)>3:
+                reason="return_temperature_jump"
+            else:
+                lo=str(int((probe+old_probe)//4)*2)
+                band=result["bands"].setdefault(lo,dict(seconds=0.,kw_seconds=0.,stages={}))
+                band["seconds"]+=seconds
+                band["kw_seconds"]+=(kw+old_kw)*seconds/2
+                result["seconds"]+=seconds
+                result["max_kw"]=max(result["max_kw"],kw,old_kw)
+                for stage in (0,3,6,9):
+                    tolerance=.1 if stage==0 else 1.
+                    if max(abs(kw-stage),abs(old_kw-stage))<=tolerance:
+                        key=str(stage)
+                        band["stages"][key]=band["stages"].get(key,0.)+seconds
+                        break
+                return
+        rejected=result["rejections"]
+        rejected[reason]=rejected.get(reason,0)+1
 
     def _learning_proven_zero_heat(self, power):
         """Read-only thermal proof; exact opt-in isolation, two OFF indicators.
@@ -460,7 +517,8 @@ class NativeController(HeatingClimate):
             if time.monotonic()-self._learning_job["started"]>120:
                 self._learning_status.update(status="frozen",reason="learning_job_timeout")
             return
-        if self.memory.get("state_load_error") or not self._learning_rows:
+        if self.memory.get("state_load_error") or (not self._learning_rows and
+                not (self.memory.get("power_calibrations") or {}).get("candidates")):
             return
         now=self.now()
         self.memory["last_analysis"]=now.isoformat()
@@ -502,12 +560,27 @@ class NativeController(HeatingClimate):
         if result.get("power_learning") is not None:
             self.memory.setdefault("online_learning",{})["power_learning"]=result["power_learning"]
         self._apply_learning_result(issued,result)
+        self._finish_auto_candidate_review(issued,result)
         self._update_solar_credit(issued,result)
         self._store_solar_risk_candidate(issued,result)
         if self._learning_status.get("status") not in ("accepted","rolled_back"):
             checkpoint=self.memory.setdefault("online_learning",{})
             checkpoint["changes_history"]=self._learning_history(
                 checkpoint,self._learning_status["status"],self._learning_status.get("reason"))
+
+    def _finish_auto_candidate_review(self, issued, result):
+        candidate=self.memory.get("kws_auto_candidate") or {}
+        if (not candidate or candidate.get("equipment_version")!=issued["equipment"]
+                or self.cfg.get("boiler_power_mode")!="auto"):
+            return
+        evaluation=result.get("power_learning") or {}
+        applied=self.memory.get("kws_forecast_profile") or {}
+        reviewed=(evaluation.get("status")=="rejected" or evaluation.get("reason")=="kws_profile_unchanged"
+                  or (result.get("proposed_power") and applied.get("physical_mode")=="auto"
+                      and applied.get("training_until")==candidate.get("training_until")))
+        if reviewed:
+            self.memory["kws_auto_candidate_after"]={str(issued["equipment"]):candidate["last_sample_at"]}
+            self.memory.pop("kws_auto_candidate",None)
 
     def active_solar_risk_certificate(self):
         checkpoint=self.memory.get("online_learning") or {}

@@ -911,7 +911,7 @@ def freeze_forecast(now, room, floor, outside, fire, weather, issue, settings, f
     last = min(max(p[0] for p in points.values())+REPORT_ALIGNMENT_SECONDS,known,fine[-1]["ts"])
     segments = [[max(start,s["start"]),min(last,s["end"]),s["power_kw"]]
                 for s in forecast.get("heat_segments",[]) if s["end"]>start and s["start"]<last]
-    climate = {k:settings[k] for k in ("environment","thermal_model_version") if k in settings}
+    climate = {k:settings[k] for k in ("environment","thermal_model_version","modulation_return_offset") if k in settings}
     # Forecast/reference settings are immutable to the controller after issue.
     # Round-trip the small selected fields to keep the sidecar independent.
     climate = json.loads(_encode(climate))
@@ -968,7 +968,9 @@ def _frozen_predictions(snapshot, tz, finish, *, evaluated_targets=()):
         fire = snapshot["fire"]*math.exp(-(a-start)/7200)
         outside = outdoor_at(weather,when,snapshot["outside"])
         for i,(model, (r,f)) in enumerate(zip(models,states)):
-            power=(modulation_power(f,profile) if i==1 and profile and segment is not None else kw)
+            power=(modulation_power(f,profile,ahead_minutes=(a-start)/60,
+                    return_offset=settings.get("modulation_return_offset",0.))
+                   if i==1 and profile and segment is not None else kw)
             context=candidate_settings if i==1 else settings
             states[i] = forecast_step(r,f,outside,power,fire,model,(b-a)/3600,when,weather,context)
             peaks[i] = max(peaks[i],states[i][0])
@@ -1352,6 +1354,10 @@ def power_profile_valid(profile):
         at,kw=number(band.get("return_c")),number(band.get("power_kw"))
         if at is None or kw is None or not previous<at<=65 or not 0<=kw<=min(9.,profile["conservative_upper_kw"]):
             return False
+        if profile.get("source_schema")=="kws_auto_v1":
+            lo,hi=number(band.get("return_min")),number(band.get("return_max"))
+            if lo is None or hi is None or not 0<=lo<65 or lo%2 or hi!=lo+2 or at!=lo+1:
+                return False
         previous=at
     return True
 
@@ -1557,7 +1563,7 @@ def _run_learning(path, rows, forecasts, model, checkpoint, now, eligible, power
             and stamp>=active_solar.get("nominal_frozen_until",0))
         if power_context and not result.get("proposed"):
             power=qualify_power_candidate(power_context,archive,model,now.tzinfo,checkpoint.get("evidence_after",0.))
-            result["power_learning"]={k:v for k,v in power.items() if k in ("status","reason","metrics")}
+            result["power_learning"]={**{k:v for k,v in power.items() if k in ("status","reason","metrics")}, "at":stamp}
             if eligible and power.get("profile"):
                 result.update(status="accepted",reason=power["reason"],proposed_power=power["profile"],
                               evidence=power["gate"],metrics=power["gate"]["metrics"],evidence_fingerprint=power["fingerprint"])
