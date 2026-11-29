@@ -707,7 +707,11 @@
       insufficient_confirmed_coverage:'Неповний інтервал',
     };
     const fit=electrical.forecast_calibration||{};
-    const rows=electrical.bands||[], used=profile.bands||[];
+    const used=profile.bands||[];
+    const measured=new Map((electrical.bands||[]).map(b=>[numeric(b.return_min),b]));
+    const rows=[...measured.values(),...used.filter(b=>!measured.has(numeric(b.return_min)))
+      .map(({return_min,return_max,minutes})=>({return_min,return_max,minutes}))]
+      .sort((a,b)=>numeric(a.return_min)-numeric(b.return_min));
     const probe=numeric(this.attrs('environment').raw_return);
     const coversProbe=profile.source_schema!=='kws_auto_v1'||(probe!==null&&used.some(
       b=>numeric(b.return_min)<=probe&&probe<numeric(b.return_max)));

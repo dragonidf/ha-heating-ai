@@ -19,6 +19,10 @@ test('modulation distinguishes measured time, provisional power and applied prof
   data.model.power_learning={validated:true,assumed:false,bands:[{...band,power_kw:5.5}]};
   assert.match(p.modulationDetails(),/Профіль застосовано/);
   assert.match(p.modulationDetails(),/5[.,]50/);
+  delete data.power_model.measured_calibration;
+  assert.match(p.modulationDetails(),/24–26/);
+  assert.doesNotMatch(p.modulationDetails(),/67%/);
+
 });
 test('persisted profile selection is shown immediately and superseded plan is pending',()=>{
   const p=Object.create(HeatingAIPanel.prototype),data={system_settings:{values:{boiler_power_mode:'fixed_9'}},power_model:{equipment_version:10},forecast:{equipment_version:9,created_at:new Date().toISOString()}};
