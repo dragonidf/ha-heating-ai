@@ -46,6 +46,38 @@ def proven_outage_row(row):
             and (row.get("power") is None or power is not None and 0<=power<=.05))
 
 
+def fit_interval_evidence(duration, measured_seconds, kw_seconds):
+    """Fit-only estimate; missing energy remains bounded and is not metered."""
+    duration, measured_seconds, kw_seconds = map(number, (duration, measured_seconds, kw_seconds))
+    if (duration is None or measured_seconds is None or kw_seconds is None
+            or not 240 <= duration <= 600 or not 0 < measured_seconds <= duration+1
+            or measured_seconds < .85*duration or duration-measured_seconds > 45
+            or not 0 <= kw_seconds <= 10.5*measured_seconds):
+        return None
+    return dict(kw=kw_seconds/measured_seconds, missing_seconds=max(0.,duration-measured_seconds),
+                duration=duration, provenance="kws_fit_only")
+
+
+def fit_evidence(row):
+    evidence=row.get("fit_interval")
+    if not isinstance(evidence,dict) or evidence.get("provenance")!="kws_fit_only":
+        return None
+    duration=number(evidence.get("duration"))
+    missing=number(evidence.get("missing_seconds"))
+    kw=number(evidence.get("kw"))
+    if (duration is None or missing is None or kw is None or missing<0
+            or not 240<=duration<=600 or missing>min(45.,.15*duration) or not 0<=kw<=10.5
+            or row.get("thermal_inputs_ok") is not True or row.get("grid")!="on"
+            or row.get("voltage_qualified") is not True
+            or row.get("power_estimated") or row.get("power_quality")=="contradictory"
+            or (row.get("power_source"),row.get("power_quality"))!=("kws_phases","measured")):
+        return None
+    return evidence
+
+
+FIT_SOFT_REASONS={"equipment_not_ready","unqualified_kws","unavailable_physical_input"}
+
+
 def row_reasons(row, *, strict, physics=False):
     # Archived rows can carry reasons from the retired airflow inputs.
     reasons = set(row.get("shadow_reasons") or ()).difference(
@@ -99,6 +131,8 @@ def row_reasons(row, *, strict, physics=False):
         reasons.add("missing_solar_context")
     if row.get("interpolated") or row.get("duplicate"):
         reasons.add("interpolation_or_duplicate")
+    if physics and fit_evidence(row):
+        reasons.difference_update(FIT_SOFT_REASONS)
     if physics and proven_outage_row(row):
         reasons.difference_update(("missing_kws","estimated_power","unqualified_kws",
             "unqualified_outage","unknown_or_unqualified_voltage","equipment_not_ready",
@@ -177,17 +211,22 @@ def _spans(rows, times, start, end):
     return zip(rows[left:right], rows[left+1:right+1])
 
 
-def _continuous(rows, times, start, end, identity, *, physics=False):
+def _continuous(rows, times, start, end, identity, *, physics=False, fit_meta=None):
     pairs = _spans(rows, times, start, end)
     if pairs is None:
         return [], {"missing_bracket"}
     reasons, steps = set(), []
+    missing_seconds=0.
+    relaxed=False
     for a, b in pairs:
         x, y = a["ts"], b["ts"]
         if not 0 < y-x <= 600:
             reasons.add("telemetry_gap")
         reasons.update(row_reasons(a, strict=True, physics=physics))
         reasons.update(row_reasons(b, strict=True, physics=physics))
+        if physics:
+            relaxed=relaxed or any(fit_evidence(r) and FIT_SOFT_REASONS.intersection(
+                row_reasons(r,strict=True)) for r in (a,b))
         if physics and a.get("manual_measurement_id") != b.get("manual_measurement_id"):
             reasons.add("manual_session_boundary")
         if any(tuple(row.get(k) for k in IDENTITY) != identity for row in (a,b)):
@@ -211,14 +250,31 @@ def _continuous(rows, times, start, end, identity, *, physics=False):
                     reasons.add("unverified_zero_heat_interval")
             else:
                 measured = number(b.get("interval_kw")) if left==x and right==y else None
+                evidence=fit_evidence(b) if physics else None
+                # Do not extrapolate a partially observed edge of a window.
+                if (evidence and abs(evidence["duration"]-(y-x))<=1.
+                        and evidence["missing_seconds"]>0):
+                    missing_seconds+=evidence["missing_seconds"]
+                    relaxed=True
+                    if left!=x or right!=y:
+                        reasons.add("missing_measured_interval")
                 if "interval_kw" in b and number(b["interval_kw"]) is None:
-                    reasons.add("missing_measured_interval")
+                    if evidence and abs(evidence["duration"]-(y-x))<=1. and left==x and right==y:
+                        measured=evidence["kw"]
+                        relaxed=True
+                    else:
+                        reasons.add("missing_measured_interval")
                 kw = measured if measured is not None else a.get("power")
             if number(kw) is None or not 0<=kw<=10.5:
                 reasons.add("invalid_interval_energy")
             steps.append([right-left,a.get("outside"),kw,a.get("solar_factor"),a.get("return")])
     if sum(step[0] for step in steps)<.95*(end-start):
         reasons.add("coverage_below_95_percent")
+    if physics and missing_seconds>min(90.,.05*(end-start)):
+        reasons.add("fit_power_coverage_below_limit")
+    if fit_meta is not None and relaxed:
+        fit_meta.update(fit_only=True,fit_missing_seconds=missing_seconds,
+                        fit_energy_uncertainty_kwh=10.5*missing_seconds/3600.)
     return steps, reasons
 
 
@@ -274,11 +330,14 @@ def build_observation_windows(samples, tz):
             counts["local_midnight"] += 1
             continue
         identity = tuple(first.get(k) for k in IDENTITY)
-        steps, reasons = _continuous(rows,times,start,end,identity,physics=True)
+        fit_meta={}
+        steps, reasons = _continuous(rows,times,start,end,identity,physics=True,fit_meta=fit_meta)
         reasons |= row_reasons(first,strict=True,physics=True) | row_reasons(row,strict=True,physics=True)
         if abs(row["room"]-first["room"]) > .6:
             reasons.add("room_jump")
-        solar_only = _solar_only_window(first,row,steps,reasons,end-start)
+        solar_only = not fit_meta and _solar_only_window(first,row,steps,reasons,end-start)
+        if fit_meta and any(step[3] is None or step[3]>.02 for step in steps):
+            reasons.add("fit_only_solar_context")
         if reasons and not solar_only:
             counts.update(reasons)
             continue
@@ -288,7 +347,7 @@ def build_observation_windows(samples, tz):
         windows.append(dict(start=start,end=end,day=day,room_start=first["room"],room_end=row["room"],
                             floor=steps[0][4],steps=steps,heat=heating,idle=idle,sun=sun,
                             manual=first.get("manual_measurement_id") is not None,
-                            equipment=list(identity[2:])))
+                            equipment=list(identity[2:]),**fit_meta))
         if solar_only:
             windows[-1]["solar_only"]=True
         if proven_outage_row(first) and proven_outage_row(row):
@@ -315,6 +374,7 @@ def build_observation_windows(samples, tz):
                               outage_physics_minutes=round(sum((w["end"]-w["start"])/60 for w in windows if w.get("outage_physics")),1),
                               solar_only_windows=sum(bool(w.get("solar_only")) for w in windows),
                               solar_windows=sum(w["sun"]>.05 and w["idle"]>=w["end"]-w["start"] for w in windows),
+                              fit_only_windows=sum(bool(w.get("fit_only")) for w in windows),
                               primary_reports=len(reports),
                               electrical_intervals=sum(
                                   r.get("power_source")=="kws_phases" and r.get("power_quality")=="measured"
@@ -580,7 +640,8 @@ def evaluate_windows(windows, model):
         ("idle_coverage", coverage["idle"]>=3*3600 and coverage["idle_days"]>=2),
         ("return_excitation", bool(returns) and max(returns)-min(returns)>=3.)) if not ok]
     train, holdout = _split(thermal)
-    if (not train or not holdout or not any(w["heat"] for w in train) or not any(w["idle"] for w in train)
+    holdout=[w for w in holdout if not w.get("fit_only")]
+    if (not train or len({w["day"] for w in holdout})<2 or not any(w["heat"] for w in train) or not any(w["idle"] for w in train)
             or not any(w["heat"] for w in holdout) or not any(w["idle"] for w in holdout)):
         blockers.append("independent_holdout")
     fields = BASE_FIT_FIELDS
@@ -589,9 +650,10 @@ def evaluate_windows(windows, model):
                    and abs(w["floor"]-w["room_start"])<=1.5
                    and all(w["room_start"]-step[1]>=5. for step in w["steps"])]
         train,holdout = _split(cooling)
+        holdout=[w for w in holdout if not w.get("fit_only")]
         outside = [w["steps"][0][1] for w in cooling]
         support = _coverage(train)
-        if (not holdout or support["seconds"]<8*3600 or support["days"]<2
+        if (len({w["day"] for w in holdout})<2 or support["seconds"]<8*3600 or support["days"]<2
                 or not outside or max(outside)-min(outside)<2.):
             return dict(status="insufficient_data", blockers=blockers, coverage=coverage,
                         parameter_support=thermal_parameter_support(thermal,blockers=blockers))
@@ -610,7 +672,7 @@ def evaluate_windows(windows, model):
                 best,objective=candidate,score
     # Select using training only; never fall back to a different candidate
     # after looking at the later holdout.
-    storage = _storage_candidate(train,model,best) if not blockers else None
+    storage = _storage_candidate([w for w in train if not w.get("fit_only")],model,best) if not blockers and not any(w.get("fit_only") for w in train) else None
     if storage:
         field,best=storage
         fields=(field,)

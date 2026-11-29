@@ -12,7 +12,7 @@ from heating_model import (held_action,number,plan as optimise, step, outdoor_at
                            modulation_power, forecast_upper_power, morning_runs, morning_runs_valid,comfort_at,weather_coverage,
                            reserve_context,attach_reserve,coast_reserve_needed,local_boundary,
                            SEARCH_POLICY_VERSION,SEARCH_FIELDS,search_input_key,apply_search_diagnostics,power_profile,
-                           ForecastContext)
+                           ForecastContext,night_priority_settings,night_only_segment,trajectory_metrics)
 from heating_outages import blocked, availability, schedule_covered
 from heating_environment import forecast_step,gain_at,safe_upper,has_upper_risk,ENVIRONMENT_POLICY_VERSION
 
@@ -26,7 +26,8 @@ def policy(settings):
             'energy_budget_policy_version':1,
             'outage_mode':(settings.get('outage_schedule') or {}).get('mode'),
             'runtime_supply_override':(settings.get('outage_schedule') or {}).get('runtime_supply_override'),
-            'search_policy_version':SEARCH_POLICY_VERSION}
+            'search_policy_version':SEARCH_POLICY_VERSION,
+            **({'night_priority_policy':1} if settings.get('strategy')=='Переважно вночі' else {})}
 
 
 def approved_extensions(settings, proposal):
@@ -97,6 +98,7 @@ def expected(previous,stamp,key,initial):
 
 def replay(now, room, floor, outside, fire, model, weather, settings, segments, split, power_kw=9., reserve_checked=False,context_override=None,window_extensions=(), *, forecast_context=None, reserve_needed=None, strict_upper=False, day_window=None):
     """Integrate at <=5 min, splitting at exact session and forecast boundaries."""
+    settings=night_priority_settings(settings)
     start=now.timestamp(); public_finish=start+86400
     context=context_override or reserve_context(now,settings,model)
     priority=bool(settings.get('split_comfort') and 'night_target' in settings)
@@ -464,6 +466,8 @@ def stress_scenarios(now,room,floor,outside,fire,model,weather,settings,nominal,
 
 
 def stable_plan(now, room, floor, outside, fire, model, weather, settings, power_kw=9., previous=None):
+    settings=night_priority_settings(settings)
+    prefer_night=settings.get('strategy')=='Переважно вночі'
     args = now,room,floor,outside,fire,model,weather,settings,power_kw
 
     def search():
@@ -511,6 +515,20 @@ def stable_plan(now, room, floor, outside, fire, model, weather, settings, power
                 remaining=sum(s.get('kwh',0.)*max(0.,min(s['end'],budget['end'])-max(s['start'],budget['start']))/
                     max(1.,s['end']-s['start']) for row in result.get('_calculation_curve',result['curve']) for s in row['heat_segments'])
                 if remaining>budget['remaining_kwh']+.05:result=None
+            if result and prefer_night:
+                remaining=[s for s in previous['segments'] if s['end']>now.timestamp()]
+                night=[s for s in remaining if night_only_segment(s,now.tzinfo)]
+                if len(night)!=len(remaining):
+                    counterfactual=replay(now,room,floor,outside,fire,model,weather,settings,
+                        night,previous['split'],power_kw,reserve_checked=checked)
+                    if counterfactual is not None:
+                        def deficit(candidate):
+                            until=(candidate.get('morning_reserve') or {}).get('assessment_until',now.timestamp()+86400)
+                            return trajectory_metrics(now,room,candidate.get('_calculation_curve',candidate['curve']),settings,until,0.)['deficit_degree_hours']
+                        if deficit(counterfactual)<=deficit(result)+.00001:
+                            # Re-run the normal night-first optimiser instead of
+                            # persisting a stale daytime plan/reference.
+                            result=None
             if result and result['maximum']<=max(settings['upper'],room)+.01:
                 reserve=result.get('morning_reserve',{})
                 improved=None

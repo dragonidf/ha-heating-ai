@@ -230,6 +230,12 @@ class NativeController(HeatingClimate):
 
     def _learning_tick(self, power, fire, source, quality, before, gap):
         reasons = {"tick_gap_or_restart"} if gap else set()
+        # Track thermal validity separately across every tick, not just at the
+        # five-minute endpoint. No change to runtime qualification or safety.
+        if (not getattr(self,"_learning_thermal_inputs_ok",False) or source!="Вітальня"
+                or getattr(self,"power_quality",None)=="contradictory"
+                or (power is not None and (number(power) is None or not 0<=number(power)<=10.5))):
+            self._learning_fit_invalid=True
         if getattr(self, "planning_grid_state", None) != "on":
             reasons.add("unqualified_outage")
         voltage = (self.voltage_status or {}).get("voltage_qualified") is True
@@ -237,8 +243,11 @@ class NativeController(HeatingClimate):
             reasons.add("unknown_or_unqualified_voltage")
         if (getattr(self, "power_source", None), getattr(self, "power_quality", None)) != ("kws_phases", "measured"):
             reasons.add("unqualified_kws")
-        if not (getattr(self, "equipment_status", None) or {}).get("ready"):
+        equipment = getattr(self, "equipment_status", None) or {}
+        if not equipment.get("ready"):
             reasons.add("equipment_not_ready")
+            if equipment.get("reason") != "kws_link_unknown":
+                self._learning_fit_invalid = True
         if not quality or source != "Вітальня":
             reasons.add("unavailable_physical_input")
         if self._learning_zero_now and not getattr(self,"_learning_thermal_inputs_ok",False):
@@ -286,6 +295,7 @@ class NativeController(HeatingClimate):
             self._learning_zero_interval=False
             self._learning_kw_integral = self._learning_kw_seconds = 0.
             self._learning_breaks.clear()
+            self._learning_fit_invalid=False
 
     @callback
     def _async_listen_room_reports(self):
@@ -398,6 +408,18 @@ class NativeController(HeatingClimate):
             epoch=self._learning_epoch, weather_issue_at=issue,
             solar_factor=solar, solar_weather=solar_weather, shadow_reasons=tuple(sorted(reasons)), interval_kw=interval_kw,
             room_source_status=(self.memory.get("room_source_check") or {}).get("status"))
+        if (not getattr(self,"_learning_fit_invalid",True)
+                and not set(reasons).difference(learning.FIT_SOFT_REASONS)
+                and compact.get("thermal_inputs_ok") is True
+                and compact.get("grid")=="on" and not compact.get("power_estimated")):
+            # last_sample is the row timestamp; previous sample remains in
+            # self.samples. Do not qualify a restart or a missing boundary.
+            if len(self.samples)>=2:
+                duration=stamp-self.samples[-2]["ts"]
+                evidence=learning.fit_interval_evidence(duration,self._learning_kw_seconds,
+                                                       self._learning_kw_integral)
+                if evidence and (interval_kw is None or reasons or evidence["missing_seconds"]>0):
+                    compact["fit_interval"]=evidence
         self._learning_rows.append(compact)
         if verified:
             if "advisory_validation" in self.memory:

@@ -17,7 +17,7 @@ from heating_fallback import (fallback_power,repair_samples,estimated_power,alig
 from heating_outages import blocked, signature as outage_signature
 from heating_model import (DEFAULT_MODEL, BOUNDS, number, in_window, plan, coast,
                            nominal_mode, decide, learn, validate_candidate, transitions, HeatingPowerEstimator,advisory_outlook_48,
-                           learn_modulation, modulation_power,comfort_at,coast_exceeds_profile,coast_trajectory,learn_power_modes,power_profile,retain_kws_profile,outdoor_at,SEARCH_FIELDS)
+                           learn_modulation, modulation_power,comfort_at,coast_exceeds_profile,coast_trajectory,learn_power_modes,power_profile,retain_kws_profile,outdoor_at,SEARCH_FIELDS,night_priority_settings)
 from heating_recovery import HeatingRecovery,DecisionJournal,confirmed_morning,cycle_energy_allowance,wire_values
 from heating_stability import stable_plan,replay,stress_scenarios,recommend_power,policy as planning_policy,expected as expected_thermal,reference as plan_reference,approved_extensions,apply_search_diagnostics,day_insurance_window
 from heating_environment import (observe_floor,observe_gain,reliability,daylight,anchor_weather,room_reporting_limits,gain_at,
@@ -1547,6 +1547,7 @@ class HeatingClimate(HeatingRecovery,Hass):
         settings={"target":target,"lower":lower,"upper":upper,"start":self.raw("start") or "23:00:00",
                   "end":self.raw("end") or "07:00:00","strategy":self.raw("strategy"),
                   "day_price":None,"night_price":None}
+        settings = night_priority_settings(settings)
         if self.cfg.get('night_target'):
             settings.update(night_target=self.val('night_target',target-.5),
                 night_lower=self.val('night_lower',lower-.5),night_upper=self.val('night_upper',upper-.5),
