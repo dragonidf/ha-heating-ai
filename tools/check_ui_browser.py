@@ -748,8 +748,10 @@ def main(engine='chromium'):
             page.locator('.heat-sources').screenshot(path=str(ARTIFACTS/f'heating-sources-light-{engine}.png'))
             page.locator('nav [data-tab="model"]').click()
             page.evaluate("setHeatingScenario({'sensor.heating_ai_summary':{state:'Звіт зі старого джерела'}})")
-            assert 'Звіт зі старого джерела' not in page.locator('.content').inner_text()
-            assert page.locator('.diagnostics-card').is_visible()
+            diagnostics=page.locator('.model-page .diagnostics-card')
+            diagnostics.wait_for(state='attached')
+            assert diagnostics.locator('h2').text_content()=='Стан системи'
+            assert 'Звіт зі старого джерела' not in page.locator('.model-page').inner_text()
             page.locator('nav [data-tab="overview"]').click()
             if not page.locator('.overview-details[open]').count():page.locator('.overview-details>summary').click()
             page.evaluate('panel.hass={...mockHass,states:{}}')
@@ -868,7 +870,7 @@ def main(engine='chromium'):
             assert 'Фактична' in phone.locator('.comparison-readout').inner_text()
             mobile.close()
             browser.close()
-            print(f'{engine}: browser checks passed: extended forecast toggle, physical modes/independent watts, equipment settings without device commands, compact grouping/order/heights, boiler and five fireplace states, conditional forecast warnings, unavailable energy, unique IDs, ten widths, touch/rotation, stable charts and instant summary display.')
+            print(f'{engine}: browser checks passed: extended forecast toggle, physical modes/independent watts, equipment settings without device commands, compact grouping/order/heights, boiler and five fireplace states, conditional forecast warnings, unavailable energy, unique IDs, ten widths, touch/rotation, stable charts and current diagnostics.')
     finally:
         server.shutdown()
 
