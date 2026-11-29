@@ -1758,8 +1758,10 @@ class HeatingClimate(HeatingRecovery,Hass):
         settings['modulation_anchor']=anchor
         if (profile.get('physical_mode')=='auto' and self.cfg.get('power_accounting_method')=='kws'
                 and probe_ok and floor is not None):
-            settings['modulation_return_offset']=round(probe-floor,1)
-        effective=modulation_power(forecast_probe,profile,anchor=anchor) if forecast_probe is not None else None
+            settings['modulation_return_offset']=probe-floor
+        current_power_input=floor if 'modulation_return_offset' in settings else forecast_probe
+        effective=modulation_power(current_power_input,profile,anchor=anchor,
+                    return_offset=settings.get('modulation_return_offset',0.)) if current_power_input is not None else None
         prior_effective=number(self.memory.get('planned_effective_kw'))
         if (effective is not None and prior_effective is not None and
                 abs(effective-prior_effective)>=1.5 and

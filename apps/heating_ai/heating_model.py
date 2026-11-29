@@ -568,7 +568,7 @@ def search_input_key(now,room,floor,outside,fire,model,weather,settings):
         environment={k:solar.get(k) for k in ('validated','coefficient','observed_gain','observed_at','risk_coefficient','control_no_sun')},
         astronomy=(settings.get('environment') or {}).get('astronomy'),
         residual=(settings.get('environment') or {}).get('residual'))
-    upper=certified_upper_power(settings.get('modulation_profile'))
+    upper=forecast_upper_power(settings.get('modulation_profile'))
     if upper is not None:data['profile_upper_kw']=upper
     if (settings.get('modulation_profile') or {}).get('source_schema')=='kws_auto_v1':
         data['modulation_return_offset']=settings.get('modulation_return_offset',0.)
@@ -626,8 +626,8 @@ def _plan(now, room, floor, outside, fire_delta, model, forecast, settings, powe
     integrate=forecast_context.integrate
     start_stamp=now.timestamp()
     actuator=settings.get('actuator') or {};actuator_enabled=bool(actuator)
-    risk_enabled=has_upper_risk(settings)
-    upper_power=certified_upper_power(settings.get('modulation_profile'))
+    upper_power=forecast_upper_power(settings.get('modulation_profile'))
+    risk_enabled=has_upper_risk(settings,upper_power)
     beams = [(0., room, floor, [], [], 0., room, room, 0.,actuator.get('action'),actuator.get('changed_at',0.),0.,room,floor,0.,0.)]
     budget=settings.get('cycle_energy_budget') or {}
     def rank(value):
@@ -1432,15 +1432,20 @@ def learn_kws_auto(samples,equipment,tz):
         captured=b.get('auto_interval') or {}
         interval=b['ts']-a['ts']
         bands=captured.get('bands') or {}
+        skips=captured.get('rejections') or {}
+        for reason,n in skips.items():
+            rejected[reason]=rejected.get(reason,0)+n
         if (b.get('boiler_power_mode')!='auto' or not b.get('boiler_mode_confirmed')
                 or b.get('equipment_version')!=equipment or not 180<=interval<=420
-                or tuple(captured.get('identity',()))!=(command,equipment)
-                or not bands or captured.get('seconds',0)<.95*interval
+                or (captured and tuple(captured.get('identity',()))!=(command,equipment))
                 or a.get('grid')!='on' or b.get('grid')!='on'
-                or b.get('power_source')!='kws_phases' or b.get('power_quality')!='measured'
-                or a['ts']-command<90):
-            for reason,n in (captured.get('rejections') or {'insufficient_confirmed_coverage':1}).items():
-                rejected[reason]=rejected.get(reason,0)+n
+                or 'grid_or_voltage_unqualified' in skips or a['ts']-command<90):
+            rejected['auto_interval_context_changed']=rejected.get('auto_interval_context_changed',0)+1
+            continue
+        # One missed 15 s tick removes both adjacent pairs. Retain the
+        # measured subspans only, with at least 85% coverage and at most 45 s missing.
+        if not bands or captured.get('seconds',0)<max(.85*interval,interval-45):
+            rejected['insufficient_confirmed_coverage']=rejected.get('insufficient_confirmed_coverage',0)+1
             continue
         peak=number(captured.get('max_kw'))
         entry['intervals'].append((b['ts'],bands,peak))
@@ -1479,15 +1484,19 @@ def learn_kws_auto(samples,equipment,tz):
             seconds+=duration
         energy_errors.append(abs(energy_delta))
     count_days=len({day(t) for t,rows in completed if split is not None and day(t)>=split})
-    valid=(split is not None and sum(day(t)<split for t,_ in completed)>=2
-           and profile['minutes']>=60 and seconds>=3600 and len(test)>=6
-           and sum(base)>0 and sum(errors)<.95*sum(base))
     if not open_count:
         reason='no_confirmed_kws_intervals'
-    elif split is None or seconds<3600 or not train:
+    elif split is None or sum(day(t)<split for t,_ in completed)<2:
         reason='separate_sessions_required'
+    elif profile['minutes']<60:
+        reason='insufficient_auto_training_minutes'
+    elif seconds<3600 or len(test)<6:
+        reason='insufficient_auto_holdout_minutes'
+    elif sum(base)<=0 or sum(errors)>=.95*sum(base):
+        reason='electrical_holdout_rejected'
     else:
-        reason='electrical_holdout_passed' if valid else 'electrical_holdout_rejected'
+        reason='electrical_holdout_passed'
+    valid=reason=='electrical_holdout_passed'
     profile.update(physical_mode='auto',equipment_version=equipment,source_schema='kws_auto_v1',
         validated=False,electrical_validated=valid,intervals=len(train),
         observed_intervals=open_count,observed_minutes=round(sum(
@@ -1607,6 +1616,15 @@ def certified_upper_power(profile):
     return value if (rated is not None and observed is not None and value is not None
                      and max(rated,observed)<=value<=10.5
                      and profile.get('thermal_validation_status')=='passed') else None
+
+
+def forecast_upper_power(profile):
+    certified=certified_upper_power(profile)
+    if certified is not None:
+        return certified
+    if (profile or {}).get('assumption')=='conservative_auto_prior' and profile.get('physical_mode')=='auto':
+        return 9.
+    return None
 
 
 def retain_kws_profile(calibrations, profile, model, equipment_version):

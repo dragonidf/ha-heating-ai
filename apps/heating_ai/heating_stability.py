@@ -9,7 +9,7 @@ import math
 from time import monotonic
 from uuid import uuid4
 from heating_model import (held_action,number,plan as optimise, step, outdoor_at, in_window,
-                           modulation_power, certified_upper_power, morning_runs, morning_runs_valid,comfort_at,weather_coverage,
+                           modulation_power, forecast_upper_power, morning_runs, morning_runs_valid,comfort_at,weather_coverage,
                            reserve_context,attach_reserve,coast_reserve_needed,local_boundary,
                            SEARCH_POLICY_VERSION,SEARCH_FIELDS,search_input_key,apply_search_diagnostics,power_profile,
                            ForecastContext)
@@ -147,8 +147,8 @@ def replay(now, room, floor, outside, fire, model, weather, settings, segments, 
     anchor=settings.get('modulation_anchor')
     return_offset=settings.get('modulation_return_offset',0.)
     rows=[]; r,f=room,floor; ur,uf=room,floor;low=high=room; energy=0.; all_segments=[]
-    risk_enabled=has_upper_risk(settings)
-    upper_power=certified_upper_power(profile)
+    upper_power=forecast_upper_power(profile)
+    risk_enabled=has_upper_risk(settings,upper_power)
     actuator=settings.get('actuator') or {};command=actuator.get('action');command_at=actuator.get('changed_at',0.)
     for block in range(count):
         a=start+1800*block; b=a+1800

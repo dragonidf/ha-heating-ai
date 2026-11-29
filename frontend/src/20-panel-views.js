@@ -692,7 +692,9 @@
     const applied=isTrue(profile.validated)&&!isTrue(profile.assumed);
     const labels={
       no_confirmed_kws_intervals:'Немає підтверджених інтервалів KWS',
-      separate_sessions_required:'Потрібні окремі контрольні сеанси',
+      separate_sessions_required:'Потрібні окремі навчальні та контрольні сеанси',
+      insufficient_auto_training_minutes:'Замало підтверджених хвилин навчання',
+      insufficient_auto_holdout_minutes:'Замало підтверджених хвилин контрольних сеансів',
       electrical_holdout_passed:'Електрична перевірка пройдена',
       electrical_holdout_rejected:'Електрична перевірка не пройдена',
       independent_kws_electrical_holdout:'Недостатньо незалежних електричних вимірів',
@@ -704,7 +706,8 @@
       return_temperature_unqualified:'Непідтверджена обратка',
       return_temperature_jump:'Стрибок температури обратки',
       tick_or_command_gap:'Розрив вимірів або команди',
-      insufficient_confirmed_coverage:'Неповний інтервал',
+      insufficient_confirmed_coverage:'Недостатньо покриття вимірами',
+      auto_interval_context_changed:'Зміна режиму, команди або мережі',
     };
     const fit=electrical.forecast_calibration||{};
     const used=profile.bands||[];
