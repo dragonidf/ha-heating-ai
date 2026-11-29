@@ -233,7 +233,7 @@ def learn_modulation(samples, *, power_source='balance', prior_kw=3., observatio
                 last_sample_at=samples[-1]['ts'] if samples else None)
 
 
-def modulation_power(return_c, profile, fallback=3., anchor=None, ahead_minutes=0.):
+def modulation_power(return_c, profile, fallback=3., anchor=None, ahead_minutes=0., return_offset=0.):
     """Effective kW; unknown return ranges use a labelled conservative prior.
 
     The live anchor decays over 15 minutes and 2°C; it cannot impose today's
@@ -245,6 +245,11 @@ def modulation_power(return_c, profile, fallback=3., anchor=None, ahead_minutes=
         if not profile.get('validated'):return fallback
         anchor=None  # A live reading from a different mode cannot change its calibration.
     rows=(profile or {}).get('bands',[])
+    if (profile or {}).get('source_schema')=='kws_auto_v1':
+        # The stored-heat state and the return probe agree at the issue point
+        # after applying the observed offset. Fade it as the initial state ages.
+        projected=return_c+return_offset*max(0.,1-ahead_minutes/60.)
+        return next((r['power_kw'] for r in rows if r['return_min']<=projected<r['return_max']),fallback)
     kw=fallback
     near=[r for r in rows if abs(r['return_c']-return_c)<=3]
     if near:
@@ -439,7 +444,7 @@ def coast_reserve_needed(now, room, floor, outside, fire, model, weather, settin
                 in_window(datetime.fromtimestamp(stop-.001,now.tzinfo),settings['start'],settings['end']) and
                 not blocked(stamp,stop,outages))
         kw=(modulation_power(f,settings.get('modulation_profile'),3.,settings.get('modulation_anchor'),
-                            (stamp-now.timestamp())/60) if settings.get('modulation_profile') is not None else power_kw) if active else 0.
+                            (stamp-now.timestamp())/60,settings.get('modulation_return_offset',0.)) if settings.get('modulation_profile') is not None else power_kw) if active else 0.
         args=(outdoor_at(weather,tm,outside),fire*math.exp(-(stamp-now.timestamp())/7200),
               model,(stop-stamp)/3600,tm,weather,settings)
         nr,nf=forecast_step(r,f,args[0],kw if active else 0.,*args[1:])
@@ -563,8 +568,10 @@ def search_input_key(now,room,floor,outside,fire,model,weather,settings):
         environment={k:solar.get(k) for k in ('validated','coefficient','observed_gain','observed_at','risk_coefficient','control_no_sun')},
         astronomy=(settings.get('environment') or {}).get('astronomy'),
         residual=(settings.get('environment') or {}).get('residual'))
-    upper=certified_upper_power(settings.get('modulation_profile'))
+    upper=forecast_upper_power(settings.get('modulation_profile'))
     if upper is not None:data['profile_upper_kw']=upper
+    if (settings.get('modulation_profile') or {}).get('source_schema')=='kws_auto_v1':
+        data['modulation_return_offset']=settings.get('modulation_return_offset',0.)
     return hashlib.sha256(json.dumps(data,sort_keys=True,separators=(',',':')).encode()).hexdigest()
 
 
@@ -619,8 +626,8 @@ def _plan(now, room, floor, outside, fire_delta, model, forecast, settings, powe
     integrate=forecast_context.integrate
     start_stamp=now.timestamp()
     actuator=settings.get('actuator') or {};actuator_enabled=bool(actuator)
-    risk_enabled=has_upper_risk(settings)
-    upper_power=certified_upper_power(settings.get('modulation_profile'))
+    upper_power=forecast_upper_power(settings.get('modulation_profile'))
+    risk_enabled=upper_power is not None or has_upper_risk(settings)
     beams = [(0., room, floor, [], [], 0., room, room, 0.,actuator.get('action'),actuator.get('changed_at',0.),0.,room,floor,0.,0.)]
     budget=settings.get('cycle_energy_budget') or {}
     def rank(value):
@@ -629,6 +636,7 @@ def _plan(now, room, floor, outside, fire_delta, model, forecast, settings, powe
     night_target=max(settings["lower"], settings["target"]-.5)
     profile=settings.get('modulation_profile')
     anchor=settings.get('modulation_anchor')
+    return_offset=settings.get('modulation_return_offset',0.)
     mode=(profile or {}).get('physical_mode')
     fixed_kw=(power_kw if profile is None else float(mode[-1])
               if mode in ('fixed_3','fixed_6','fixed_9') and not profile.get('validated') else None)
@@ -789,7 +797,7 @@ def _plan(now, room, floor, outside, fire_delta, model, forecast, settings, powe
                             unsafe = True
                             break
                         effective_kw=(fixed_kw if fixed_kw is not None else
-                                      modulation_power(nf,profile,3.,anchor,elapsed_minutes)) if active else 0.
+                                      modulation_power(nf,profile,3.,anchor,elapsed_minutes,return_offset)) if active else 0.
                         delivered_kw=effective_kw
                         nr,nf=integrate(nr,nf,out,delivered_kw,fire_gain,dt,gains[0])
                         risk_kw=max(delivered_kw,upper_power) if active and upper_power is not None else delivered_kw
@@ -1405,7 +1413,107 @@ class HeatingPowerEstimator:
 
 
 
-def learn_power_modes(samples,model=None):
+def learn_kws_auto(samples,equipment,tz):
+    """Fit measured return bands, holding out whole sessions on two later days."""
+    sessions={}
+    open_count=0
+    rejected={}
+    for a,b in zip(samples,samples[1:]):
+        if (a.get('boiler_power_mode')!='auto' or not a.get('boiler_mode_confirmed')
+                or a.get('equipment_version')!=equipment or not a.get('heating_requested')):
+            continue
+        command=number(a.get('heat_command_at'))
+        if command is None:
+            continue
+        entry=sessions.setdefault(command,dict(closed=False,intervals=[]))
+        if not b.get('heating_requested') or b.get('heat_command_at')!=command:
+            entry['closed']=True
+            continue
+        captured=b.get('auto_interval') or {}
+        interval=b['ts']-a['ts']
+        bands=captured.get('bands') or {}
+        skips=captured.get('rejections') or {}
+        for reason,n in skips.items():
+            rejected[reason]=rejected.get(reason,0)+n
+        if (b.get('boiler_power_mode')!='auto' or not b.get('boiler_mode_confirmed')
+                or b.get('equipment_version')!=equipment or not 180<=interval<=420
+                or (captured and tuple(captured.get('identity',()))!=(command,equipment))
+                or a.get('grid')!='on' or b.get('grid')!='on'
+                or 'grid_or_voltage_unqualified' in skips or a['ts']-command<90):
+            rejected['auto_interval_context_changed']=rejected.get('auto_interval_context_changed',0)+1
+            continue
+        # One missed 15 s tick removes both adjacent pairs. Retain the
+        # measured subspans only, with at least 85% coverage and at most 45 s missing.
+        if not bands or captured.get('seconds',0)<max(.85*interval,interval-45):
+            rejected['insufficient_confirmed_coverage']=rejected.get('insufficient_confirmed_coverage',0)+1
+            continue
+        peak=number(captured.get('max_kw'))
+        entry['intervals'].append((b['ts'],bands,peak))
+        open_count+=1
+    completed=[(t,s['intervals']) for t,s in sorted(sessions.items()) if s['closed'] and s['intervals']]
+    day=lambda at:datetime.fromtimestamp(at,tz).date()
+    days=sorted({day(t) for t,_ in completed})
+    split=days[-2] if len(days)>=3 else None
+    train=[row for t,rows in completed if split is None or day(t)<split for row in rows]
+    test=[row for t,rows in completed if split is not None and day(t)>=split for row in rows]
+    profile=learn_modulation([],power_source='kws_phases',observations=(
+        (band['seconds']/60,int(lo)+1,int(lo)+1,0.,band['kw_seconds']/band['seconds'])
+        for _,bands,_ in train for lo,band in bands.items() if band['seconds']>0))
+    fitted={str(b['return_min']):b for b in profile['bands']}
+    for band in fitted.values():
+        band['stage_minutes']={}
+    for _,bands,_ in train:
+        for lo,band in bands.items():
+            stages=fitted[lo]['stage_minutes']
+            for stage,seconds in band.get('stages',{}).items():
+                stages[stage]=stages.get(stage,0.)+seconds/60
+    errors=[];base=[];energy_errors=[]
+    seconds=0.
+    for _,bands,_ in test:
+        energy_delta=0.
+        for lo,band in bands.items():
+            duration=band['seconds']
+            if duration<=0:
+                continue
+            actual=band['kw_seconds']/duration
+            prediction=fitted.get(lo,{}).get('power_kw',3.)
+            error=abs(prediction-actual)
+            errors.append(error*duration)
+            base.append(abs(3.-actual)*duration)
+            energy_delta+=(prediction-actual)*duration/3600
+            seconds+=duration
+        energy_errors.append(abs(energy_delta))
+    count_days=len({day(t) for t,rows in completed if split is not None and day(t)>=split})
+    if not open_count:
+        reason='no_confirmed_kws_intervals'
+    elif split is None or sum(day(t)<split for t,_ in completed)<2:
+        reason='separate_sessions_required'
+    elif profile['minutes']<60:
+        reason='insufficient_auto_training_minutes'
+    elif seconds<3600 or len(test)<6:
+        reason='insufficient_auto_holdout_minutes'
+    elif sum(base)<=0 or sum(errors)>=.95*sum(base):
+        reason='electrical_holdout_rejected'
+    else:
+        reason='electrical_holdout_passed'
+    valid=reason=='electrical_holdout_passed'
+    profile.update(physical_mode='auto',equipment_version=equipment,source_schema='kws_auto_v1',
+        validated=False,electrical_validated=valid,intervals=len(train),
+        observed_intervals=open_count,observed_minutes=round(sum(
+            b['seconds'] for session in sessions.values() for _,bands,_ in session['intervals'] for b in bands.values())/60,1),
+        sessions=len(completed),days=len(days),electrical_holdout_days=count_days,holdout_minutes=round(seconds/60,1),
+        holdout_mae_kw=sum(errors)/seconds if seconds else None,baseline_mae_kw=sum(base)/seconds if seconds else None,
+        holdout_energy_mae_kwh=statistics.mean(energy_errors) if energy_errors else None,
+        thermal_validation_status='independent_temperature_holdout_required',
+        training_until=max((t for t,_,_ in train),default=0.),
+        last_sample_at=max((t for s in sessions.values() for t,_,_ in s['intervals']),default=None),
+        observed_upper_kw=max((peak if peak is not None else max(
+            b['kw_seconds']/b['seconds'] for b in bands.values()) for _,bands,peak in train+test),default=3.),
+        status=reason,rejection_counts=rejected)
+    return profile
+
+
+def learn_power_modes(samples,model=None,*,auto_equipment=None,tz=None):
     """Extend the existing return-band learner; split by whole command sessions.
 
     Legacy unlabelled intervals remain an assumption, never confirmed auto data.
@@ -1415,6 +1523,9 @@ def learn_power_modes(samples,model=None):
     ended={a.get('heat_command_at') for a,b in zip(samples,samples[1:]) if a.get('heating_requested') and
            (not b.get('heating_requested') or a.get('heat_command_at')!=b.get('heat_command_at'))}
     for mode in ('fixed_3','fixed_6','fixed_9','auto'):
+        if mode=='auto' and auto_equipment is not None:
+            candidates[mode]=learn_kws_auto(samples,auto_equipment,tz)
+            continue
         rows=[r for r in samples if r.get('boiler_power_mode')==mode and r.get('boiler_mode_confirmed') and
               r.get('power_quality')=='measured' and
               (r.get('quality') or r.get('power_source')=='kws_phases')
@@ -1507,6 +1618,15 @@ def certified_upper_power(profile):
                      and profile.get('thermal_validation_status')=='passed') else None
 
 
+def forecast_upper_power(profile):
+    certified=certified_upper_power(profile)
+    if certified is not None:
+        return certified
+    if (profile or {}).get('assumption')=='conservative_auto_prior' and profile.get('physical_mode')=='auto':
+        return 9.
+    return None
+
+
 def retain_kws_profile(calibrations, profile, model, equipment_version):
     result=dict(calibrations or {})
     result['profiles']={mode:p for mode,p in (result.get('profiles') or {}).items()
@@ -1522,8 +1642,11 @@ def retain_kws_profile(calibrations, profile, model, equipment_version):
     return result
 
 
-def power_profile(mode,calibrations,legacy,equipment_version=None):
+def power_profile(mode,calibrations,legacy,equipment_version=None,*,kws=False):
     accepted=((calibrations or {}).get('profiles') or {}).get(mode)
     if accepted and (equipment_version is None or accepted.get('equipment_version')==equipment_version):return dict(accepted,physical_mode=mode,assumed=False)
+    if mode=='auto' and kws:
+        return dict(physical_mode=mode,bands=[],intervals=0,minutes=0,prior_kw=3.,
+                    assumed=True,validated=False,assumption='conservative_auto_prior')
     return dict(legacy or {},physical_mode=mode,assumed=True,validated=False,
                 assumption='legacy_mixed_modes' if mode in ('auto','unconfirmed') else 'nominal_fixed_with_unknown_duty')

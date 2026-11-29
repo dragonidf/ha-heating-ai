@@ -12,7 +12,7 @@ from tempfile import NamedTemporaryFile
 from threading import Lock
 
 from heating_environment import daylight, forecast_step, weather_factor
-from heating_model import BOUNDS, comfort_at, number, outdoor_at, transitions, modulation_power, certified_upper_power
+from heating_model import BOUNDS, comfort_at, number, outdoor_at, transitions, modulation_power, certified_upper_power, forecast_upper_power
 
 SCHEMA = 1
 # The byte limit is deliberately below the storage ceiling to bound decoding RSS.
@@ -911,7 +911,7 @@ def freeze_forecast(now, room, floor, outside, fire, weather, issue, settings, f
     last = min(max(p[0] for p in points.values())+REPORT_ALIGNMENT_SECONDS,known,fine[-1]["ts"])
     segments = [[max(start,s["start"]),min(last,s["end"]),s["power_kw"]]
                 for s in forecast.get("heat_segments",[]) if s["end"]>start and s["start"]<last]
-    climate = {k:settings[k] for k in ("environment","thermal_model_version") if k in settings}
+    climate = {k:settings[k] for k in ("environment","thermal_model_version","modulation_return_offset") if k in settings}
     # Forecast/reference settings are immutable to the controller after issue.
     # Round-trip the small selected fields to keep the sidecar independent.
     climate = json.loads(_encode(climate))
@@ -928,7 +928,8 @@ def freeze_forecast(now, room, floor, outside, fire, weather, issue, settings, f
                 weather=relevant, weather_known_until=known,
                 room=room,floor=floor,outside=outside,fire=fire, settings=climate,
                 model=dict(model),candidate=candidate,epoch=epoch,points=points,
-                power_upper_kw=certified_upper_power(settings.get("modulation_profile")),
+                power_upper_kw=forecast_upper_power(settings.get("modulation_profile")),
+                power_upper_is_certified=certified_upper_power(settings.get("modulation_profile")) is not None,
                 segments=segments,guards=guards,identity=[epoch,"Вітальня",model.get("version"),
                     settings.get("equipment_version"),(settings.get("modulation_profile") or {}).get("physical_mode")])
 
@@ -968,7 +969,9 @@ def _frozen_predictions(snapshot, tz, finish, *, evaluated_targets=()):
         fire = snapshot["fire"]*math.exp(-(a-start)/7200)
         outside = outdoor_at(weather,when,snapshot["outside"])
         for i,(model, (r,f)) in enumerate(zip(models,states)):
-            power=(modulation_power(f,profile) if i==1 and profile and segment is not None else kw)
+            power=(modulation_power(f,profile,ahead_minutes=(a-start)/60,
+                    return_offset=settings.get("modulation_return_offset",0.))
+                   if i==1 and profile and segment is not None else kw)
             context=candidate_settings if i==1 else settings
             states[i] = forecast_step(r,f,outside,power,fire,model,(b-a)/3600,when,weather,context)
             peaks[i] = max(peaks[i],states[i][0])
@@ -1130,7 +1133,8 @@ def score_frozen(snapshot, checks, tz):
     power_candidate=(snapshot.get("candidate") or {}).get("power_profile")
     for h,due,old,upper,low,high,zone,actual,reasons,plan_kwh,actual_kwh,plan_min,actual_min,*extra in checks:
         reasons=set(reasons)
-        if power_candidate or (snapshot.get("power_upper_kw") is not None and not snapshot.get("candidate")):
+        if power_candidate or (snapshot.get("power_upper_kw") is not None
+                               and snapshot.get("power_upper_is_certified",True) and not snapshot.get("candidate")):
             if extra and extra[0].get("command_verified") is True:
                 reasons.difference_update(("plan_execution_mismatch","execution_timing_mismatch"))
             else:
@@ -1352,6 +1356,10 @@ def power_profile_valid(profile):
         at,kw=number(band.get("return_c")),number(band.get("power_kw"))
         if at is None or kw is None or not previous<at<=65 or not 0<=kw<=min(9.,profile["conservative_upper_kw"]):
             return False
+        if profile.get("source_schema")=="kws_auto_v1":
+            lo,hi=number(band.get("return_min")),number(band.get("return_max"))
+            if lo is None or hi is None or not 0<=lo<65 or lo%2 or hi!=lo+2 or at!=lo+1:
+                return False
         previous=at
     return True
 
@@ -1472,6 +1480,7 @@ def _run_learning(path, rows, forecasts, model, checkpoint, now, eligible, power
             archive.append(dict(snapshot=snapshot,checks=list(checks.values())))
     coverage=_coverage(windows)
     cooldown=stamp<checkpoint.get("frozen_until",0)
+    power_eligible=(power_context or {}).get("eligible",eligible)
     result=dict(status="frozen" if not eligible or cooldown else "insufficient_data",
                 reason="rollback_cooldown" if cooldown else
                        "current_conditions_unqualified" if not eligible else "qualified_inputs_required",
@@ -1504,16 +1513,17 @@ def _run_learning(path, rows, forecasts, model, checkpoint, now, eligible, power
                   for r in score_frozen(item["snapshot"],item["checks"],now.tzinfo)]
         assessments.update({(r["start"],r["horizon"]):r for r in assessed if r["valid"]})
         assessed=list(assessments.values())
-        reason=rollback_reason(assessed,monitoring["strata"]) if eligible else None
+        monitor_eligible=power_eligible if monitoring.get("auto_power_only") else eligible
+        reason=rollback_reason(assessed,monitoring["strata"]) if monitor_eligible else None
         if reason:
             result.update(status="rolled_back",reason=reason,rollback=True)
-        elif eligible:
+        elif eligible or power_eligible:
             result.update(status="collecting",reason="post_promotion_monitoring")
             # Allow further updates only after accumulating comparable checks.
             for horizon,min_count,days in ((1,12,3),(3,6,2)):
                 same=[r for r in independent_checks(assessed,horizon) if f"{horizon}:{r['stratum']}" in monitoring["strata"]]
                 if len(same)<min_count or len({r["day"] for r in same})<days:
-                    eligible=False
+                    eligible=power_eligible=False
     if (not result.get("rollback") and model.get("validated") is True
             and stamp>=checkpoint.get("frozen_until",0)
             and checkpoint.get("promotion_day")!=now.date().isoformat()):
@@ -1557,8 +1567,8 @@ def _run_learning(path, rows, forecasts, model, checkpoint, now, eligible, power
             and stamp>=active_solar.get("nominal_frozen_until",0))
         if power_context and not result.get("proposed"):
             power=qualify_power_candidate(power_context,archive,model,now.tzinfo,checkpoint.get("evidence_after",0.))
-            result["power_learning"]={k:v for k,v in power.items() if k in ("status","reason","metrics")}
-            if eligible and power.get("profile"):
+            result["power_learning"]={**{k:v for k,v in power.items() if k in ("status","reason","metrics")}, "at":stamp}
+            if power_eligible and power.get("profile"):
                 result.update(status="accepted",reason=power["reason"],proposed_power=power["profile"],
                               evidence=power["gate"],metrics=power["gate"]["metrics"],evidence_fingerprint=power["fingerprint"])
     payload=dict(windows=windows,forecasts=archive,comparisons=[],report={
