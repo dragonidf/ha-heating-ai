@@ -99,6 +99,9 @@ class HeatingClimate(HeatingRecovery,Hass):
             # Keep a fixed staging name so repeated interruptions cannot
             # accumulate files. The archive is authoritative until replace.
             temporary=self.telemetry.with_suffix(".retention.tmp")
+            staging=Path(getattr(self,"cfg",{}).get("atomic_staging_dir") or temporary.parent)
+            if staging.is_dir():
+                temporary=staging/temporary.name
             temporary.unlink(missing_ok=True)
             try:
                 with open(temporary,"xb",opener=lambda name,flags:os.open(name,flags,0o600)) as target:
@@ -276,6 +279,9 @@ class HeatingClimate(HeatingRecovery,Hass):
         rows=[json.loads(line) for line in self.telemetry.read_text().splitlines() if line.strip()]
         changed=repair_samples(rows,recovery)
         temp=self.telemetry.with_suffix(".recovery.tmp")
+        staging=Path(getattr(self,"cfg",{}).get("atomic_staging_dir") or temp.parent)
+        if staging.is_dir():
+            temp=staging/temp.name
         temp.write_text("".join(json.dumps(row,ensure_ascii=False,allow_nan=False)+"\n" for row in rows))
         os.replace(temp,self.telemetry)
         self.samples=rows[-4032:]
@@ -428,6 +434,9 @@ class HeatingClimate(HeatingRecovery,Hass):
         self.memory["model"]=self.model
         self.memory["weather"]=self.weather
         temp=self.statefile.with_suffix(".tmp")
+        staging=Path(getattr(self,"cfg",{}).get("atomic_staging_dir") or temp.parent)
+        if staging.is_dir():
+            temp=staging/temp.name
         temp.write_text(json.dumps(self.memory,ensure_ascii=False,allow_nan=False))
         os.replace(temp,self.statefile)
         self.last_saved_at=time.time()
@@ -2305,6 +2314,9 @@ class HeatingClimate(HeatingRecovery,Hass):
             self.consider(candidate,"Локальне навчання",apply=True)
             self.memory["last_analysis"]=self.now().isoformat()
             temp=self.telemetry.with_suffix('.learning.tmp')
+            staging=Path(getattr(self,"cfg",{}).get("atomic_staging_dir") or temp.parent)
+            if staging.is_dir():
+                temp=staging/temp.name
             temp.write_text("".join(json.dumps(r,ensure_ascii=False,allow_nan=False)+"\n" for r in self.samples))
             os.replace(temp,self.telemetry)
             self.memory.pop('learning_storage_error',None)

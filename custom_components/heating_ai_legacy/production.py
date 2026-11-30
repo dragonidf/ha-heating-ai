@@ -873,7 +873,8 @@ class NativeController(HeatingClimate):
         # Pending physical command and energy ledgers remain untouched.
         temporary=None
         try:
-            with NamedTemporaryFile(mode="w",dir=self.statefile.parent,prefix=".learning-state-",delete=False) as stream:
+            staging=Path(getattr(self,"cfg",{}).get("atomic_staging_dir") or self.statefile.parent)
+            with NamedTemporaryFile(mode="w",dir=staging if staging.is_dir() else self.statefile.parent,prefix=".learning-state-",delete=False) as stream:
                 temporary=Path(stream.name)
                 json.dump(values,stream,ensure_ascii=False,allow_nan=False)
                 stream.flush()
