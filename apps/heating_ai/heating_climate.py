@@ -82,11 +82,6 @@ class HeatingClimate(HeatingRecovery,Hass):
             rows.append(row)
         return rows
 
-    def staging_path(self,path,suffix):
-        temporary=path.with_suffix(suffix)
-        directory=getattr(self,'cfg',{}).get('atomic_staging_dir')
-        return Path(directory)/temporary.name if directory else temporary
-
     def append_telemetry(self, row, *, maximum=TELEMETRY_MAX_BYTES, retain=TELEMETRY_RETAIN_BYTES):
         """Keep the newest whole records. The controller owns the only writer."""
         payload=(json.dumps(row,ensure_ascii=False,allow_nan=False)+"\n").encode("utf-8")
@@ -103,12 +98,7 @@ class HeatingClimate(HeatingRecovery,Hass):
 
             # Keep a fixed staging name so repeated interruptions cannot
             # accumulate files. The archive is authoritative until replace.
-            pause=getattr(self,'_backup_pause',None)
-            if pause is not None and pause.is_set():
-                # A concurrent tar reader may already know the old file size.
-                # Keep the hard cap and the existing RAM samples; defer shrink.
-                raise OSError('Telemetry retention deferred during HA backup')
-            temporary=HeatingClimate.staging_path(self,self.telemetry,".retention.tmp")
+            temporary=self.telemetry.with_suffix(".retention.tmp")
             temporary.unlink(missing_ok=True)
             try:
                 with open(temporary,"xb",opener=lambda name,flags:os.open(name,flags,0o600)) as target:
@@ -124,11 +114,7 @@ class HeatingClimate(HeatingRecovery,Hass):
                     target.write(payload)
                     target.flush()
                     os.fsync(target.fileno())
-                storage=getattr(self,'_backup_files',None)
-                if storage is not None:
-                    storage.replace_telemetry(self.telemetry,temporary)
-                else:
-                    os.replace(temporary,self.telemetry)
+                os.replace(temporary,self.telemetry)
             finally:
                 temporary.unlink(missing_ok=True)
 
@@ -154,9 +140,7 @@ class HeatingClimate(HeatingRecovery,Hass):
                         'temperature_validation_observation', 'temperature_validation_issued_at',
                         'thermostat_bias_at', 'room_source_check', 'weather_residual', 'floor_observer'):
                 self.memory.pop(key, None)
-        self.decision_journal=DecisionJournal(self.directory,
-            backup_pause=getattr(self,'_backup_pause',None),
-            staging_directory=self.cfg.get('atomic_staging_dir'))
+        self.decision_journal=DecisionJournal(self.directory)
         self.run_every(self.verify_decision_history,self.datetime()+timedelta(seconds=420),600)
         self.memory.pop('morning_observation',None)  # no integration across restart gaps
         # Unobserved downtime invalidates prospective error validation.
@@ -289,7 +273,7 @@ class HeatingClimate(HeatingRecovery,Hass):
                 shutil.copy2(file,target)
         rows=[json.loads(line) for line in self.telemetry.read_text().splitlines() if line.strip()]
         changed=repair_samples(rows,recovery)
-        temp=HeatingClimate.staging_path(self,self.telemetry,".recovery.tmp")
+        temp=self.telemetry.with_suffix(".recovery.tmp")
         temp.write_text("".join(json.dumps(row,ensure_ascii=False,allow_nan=False)+"\n" for row in rows))
         os.replace(temp,self.telemetry)
         self.samples=rows[-4032:]
@@ -335,8 +319,7 @@ class HeatingClimate(HeatingRecovery,Hass):
             self.energy_tick()
     def load_state(self):
         try:
-            storage=getattr(self,'_backup_files',None)
-            data=json.loads(storage.read_bytes(self.statefile) if storage is not None else self.statefile.read_text())
+            data=json.loads(self.statefile.read_text())
             if not isinstance(data,dict):
                 raise ValueError('State must be an object')
             model=data.get('model',DEFAULT_MODEL)
@@ -442,13 +425,9 @@ class HeatingClimate(HeatingRecovery,Hass):
             return
         self.memory["model"]=self.model
         self.memory["weather"]=self.weather
-        temp=HeatingClimate.staging_path(self,self.statefile,".tmp")
+        temp=self.statefile.with_suffix(".tmp")
         temp.write_text(json.dumps(self.memory,ensure_ascii=False,allow_nan=False))
-        storage=getattr(self,'_backup_files',None)
-        if storage is not None:
-            storage.publish_staged(self.statefile,temp,durable=False)
-        else:
-            os.replace(temp,self.statefile)
+        os.replace(temp,self.statefile)
         self.last_saved_at=time.time()
     def publish(self,entity,state,**attributes):
         state=str(state) if state is not None else 'unavailable'
@@ -2323,7 +2302,7 @@ class HeatingClimate(HeatingRecovery,Hass):
             candidate=learn(self.model,self.samples,baseline)
             self.consider(candidate,"Локальне навчання",apply=True)
             self.memory["last_analysis"]=self.now().isoformat()
-            temp=HeatingClimate.staging_path(self,self.telemetry,'.learning.tmp')
+            temp=self.telemetry.with_suffix('.learning.tmp')
             temp.write_text("".join(json.dumps(r,ensure_ascii=False,allow_nan=False)+"\n" for r in self.samples))
             os.replace(temp,self.telemetry)
             self.memory.pop('learning_storage_error',None)

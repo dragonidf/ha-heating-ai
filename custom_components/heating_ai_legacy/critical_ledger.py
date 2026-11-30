@@ -12,13 +12,6 @@ from pathlib import Path
 import sqlite3
 import stat
 import time
-from tempfile import TemporaryDirectory
-from threading import RLock
-
-try:
-    from .backup_generations import GenerationFile
-except ImportError:  # standalone offline proof
-    from backup_generations import GenerationFile
 
 
 class LedgerError(RuntimeError):
@@ -64,8 +57,7 @@ def _fingerprint(record):
 class CriticalLedger:
     physical_commands_enabled = False
 
-    def __init__(self, data_dir, *, owner_id=None, boot_id=None, owner_epoch=None,
-                 backup_pause=None, staging_directory=None):
+    def __init__(self, data_dir, *, owner_id=None, boot_id=None, owner_epoch=None):
         supplied = (owner_id, boot_id, owner_epoch) != (None, None, None)
         if supplied:
             for value in (owner_id, boot_id):
@@ -77,18 +69,6 @@ class CriticalLedger:
         self.path = root / FILENAME
         self.failed = False
         self._inode = None
-        self._transaction_lock = RLock()
-        self._backup_pause = backup_pause
-        self._backup_generations = GenerationFile(self.path, staging_directory) if staging_directory else None
-        # An interrupted backup may have left a newer durable generation.
-        # Startup owns the writer lease before invoking this constructor.
-        self._backup_pending = bool(self._backup_generations and self._backup_generations.generations())
-        if self._backup_generations is None and any(root.glob(FILENAME+'.generation-*')):
-            raise LedgerError('Durable backup generations require recovery staging')
-        if self._backup_pending and not self._backup_is_active():
-            self._recover_backup_generations()
-        if self._backup_is_active() and not self.path.exists():
-            raise LedgerError('New ledger initialization deferred during backup')
         self._check_files()
         created = False
         try:
@@ -132,110 +112,28 @@ class CriticalLedger:
             self.failed = True
             raise LedgerError('Journal initialization failed') from None
 
-    def _backup_is_active(self):
-        return self._backup_pause is not None and self._backup_pause.is_set()
-
-    def _recover_backup_generations(self):
-        store = self._backup_generations
-        if store is None or not self._backup_pending:
-            return
-        self._check_files()
-        if any(Path(str(self.path)+suffix).exists() for suffix in ('-wal','-shm','-journal')):
-            raise LedgerError('Cannot recover generations over a live journal')
-        source = store.read_path()
-        self._check_files(source, None)
-        # Restore only a standalone, complete SQLite database. Never silently
-        # fall back to an earlier generation after a durable commit.
-        if any(Path(str(source)+suffix).exists() for suffix in ('-wal','-shm','-journal')):
-            raise LedgerError('Backup generation has unexpected SQLite sidecars')
-        con = sqlite3.connect(source.as_uri()+'?mode=ro&immutable=1', uri=True)
-        try:
-            if con.execute('PRAGMA quick_check').fetchall() != [('ok',)]:
-                raise LedgerError('Backup generation integrity failure')
-            if con.execute('PRAGMA user_version').fetchone()[0] != VERSION:
-                raise LedgerError('Unsupported backup generation schema')
-            self._read(con)
-        finally:
-            con.close()
-        def installed():
-            st = self.path.stat()
-            self._inode = (st.st_dev, st.st_ino)
-        store.finish(on_install=installed)
-        self._backup_pending = False
-
-    def backup_barrier(self):
-        """Drain an active transaction before TAR begins; never hold across TAR."""
-        with self._transaction_lock:
-            if self._backup_is_active() and self._backup_generations is None:
-                raise LedgerError('Backup staging unavailable')
-            self._check_files()
-            if any(Path(str(self.path)+suffix).exists() for suffix in ('-wal','-shm','-journal')):
-                raise LedgerError('Command journal is not quiescent')
-
-    def finish_backup(self):
-        with self._transaction_lock:
-            if not self._backup_is_active():
-                self._recover_backup_generations()
-
-    def _check_files(self, database=None, expected_inode=None):
-        database = self.path if database is None else Path(database)
-        inode = self._inode if database == self.path else expected_inode
+    def _check_files(self):
         for suffix in ('', '-wal', '-shm', '-journal'):
-            path = Path(str(database) + suffix)
+            path = Path(str(self.path) + suffix)
             try:
                 st = path.lstat()
             except FileNotFoundError:
-                if suffix == '' and inode is not None:
+                if suffix == '' and self._inode is not None:
                     raise LedgerError('Journal disappeared')
                 continue
             if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or st.st_size > 8 * 1024 * 1024:
                 raise LedgerError('Linked, invalid or oversized journal file')
-            if suffix == '' and inode is not None and (st.st_dev, st.st_ino) != inode:
+            if suffix == '' and self._inode is not None and (st.st_dev, st.st_ino) != self._inode:
                 raise LedgerError('Journal replaced')
 
     @contextmanager
     def _transaction(self, *, initial=False):
-        with self._transaction_lock:
-            if self.failed:
-                raise LedgerError('Journal failed closed')
-            try:
-                if not self._backup_is_active():
-                    self._recover_backup_generations()
-                    with self._db_transaction(self.path, initial=initial, inode=self._inode) as con:
-                        yield con
-                    return
-                self._check_files()
-                store = self._backup_generations
-                if store is None:
-                    raise LedgerError('Backup staging unavailable')
-                store.begin()
-                self._check_files(store.read_path(), None)
-                # Each copy starts from the latest *closed, durable* database.
-                # SQLite may create/delete WAL/SHM only in excluded staging.
-                with TemporaryDirectory(dir=store.stage, prefix='ledger-') as directory:
-                    database = Path(directory)/FILENAME
-                    store.copy_sqlite_to(database)
-                    st = database.stat()
-                    with self._db_transaction(database, initial=initial, inode=(st.st_dev, st.st_ino)) as con:
-                        yield con
-                        changed = con.total_changes > 0
-                    if changed:
-                        # Returning from prepare/record_sent is impossible until
-                        # the standalone generation is durable in the normal data tree.
-                        store.publish_sqlite(database)
-                        self._backup_pending = True
-            except LedgerConflict:
-                raise
-            except (LedgerError, OSError, sqlite3.Error, ValueError, TypeError, KeyError, OverflowError, RecursionError):
-                self.failed = True
-                raise LedgerError('Journal failed closed') from None
-
-    @contextmanager
-    def _db_transaction(self, database, *, initial=False, inode=None):
+        if self.failed:
+            raise LedgerError('Journal failed closed')
         con = None
         try:
-            self._check_files(database, inode)
-            con = sqlite3.connect(database.as_uri() + '?mode=rw', uri=True,
+            self._check_files()
+            con = sqlite3.connect(self.path.as_uri() + '?mode=rw', uri=True,
                                   timeout=.25, isolation_level=None)
             con.execute('PRAGMA busy_timeout=250')
             if initial:
@@ -250,7 +148,7 @@ class CriticalLedger:
             con.execute('PRAGMA wal_autocheckpoint=16')
             con.execute('PRAGMA journal_size_limit=1048576')
             con.execute('BEGIN IMMEDIATE')
-            self._check_files(database, inode)
+            self._check_files()
             if con.execute('PRAGMA quick_check').fetchall() != [('ok',)]:
                 raise LedgerError('Journal integrity failure')
             if not initial and con.execute('PRAGMA user_version').fetchone()[0] != VERSION:

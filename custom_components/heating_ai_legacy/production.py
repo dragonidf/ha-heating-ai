@@ -5,7 +5,6 @@ import asyncio
 from collections import deque
 from copy import deepcopy
 import json
-import logging
 import os
 from tempfile import NamedTemporaryFile
 from datetime import datetime, timedelta
@@ -37,7 +36,6 @@ from .native_voltage import VoltageGuard, select_phase_voltages
 from .production_migration import load_installation
 from .source_mapping import with_source_metadata
 from .const import DOMAIN, SOURCE_HINTS
-from .backup import backup_state
 from .critical_ledger import CriticalLedger, LedgerConflict, FILENAME
 from .kws_readiness import KWSReadiness, KWSRestorePolicy
 from . import manual_energy
@@ -81,7 +79,6 @@ class NativeController(HeatingClimate):
         self._archive_job = None
         self._archive_next_at = 0.
         self._archive_stop = threading.Event()
-        self._backup_pause = threading.Event()
         # This lock guards only the worker/lease handoff, never disk I/O.
         self._archive_lease_lock = threading.Lock()
         self._archive_worker_active = False
@@ -652,7 +649,6 @@ class NativeController(HeatingClimate):
                      eligible=power_eligible,calibrations=deepcopy(self.memory.get("power_calibrations") or {}),
                      active=deepcopy(self.memory.get("kws_forecast_profile")),
                      solar_risk=issued["solar_risk"]),
-                self.cfg.get('atomic_staging_dir'),getattr(self,'_backup_files',None),
                 callback=self._learning_finished,job_id=issued["id"])
         except Exception as exc:
             self._learning_job=None
@@ -874,16 +870,12 @@ class NativeController(HeatingClimate):
         # Pending physical command and energy ledgers remain untouched.
         temporary=None
         try:
-            with NamedTemporaryFile(mode="w",dir=getattr(self,'cfg',{}).get('atomic_staging_dir') or self.statefile.parent,prefix=".learning-state-",delete=False) as stream:
+            with NamedTemporaryFile(mode="w",dir=self.statefile.parent,prefix=".learning-state-",delete=False) as stream:
                 temporary=Path(stream.name)
                 json.dump(values,stream,ensure_ascii=False,allow_nan=False)
                 stream.flush()
                 os.fsync(stream.fileno())
-            storage=getattr(self,'_backup_files',None)
-            if storage is not None:
-                storage.publish_staged(self.statefile,temporary)
-            else:
-                os.replace(temporary,self.statefile)
+            os.replace(temporary,self.statefile)
         except (OSError,TypeError,ValueError,MemoryError) as exc:
             self._learning_status.update(status="frozen",reason="model_commit_failed")
             self.log("Learning state could not be committed: %s",type(exc).__name__,level="WARNING")
@@ -936,7 +928,6 @@ class NativeController(HeatingClimate):
     def schedule_archive_maintenance(self, stamp):
         """Use the existing tick only to dispatch a bounded cold archive job."""
         if (self._closing or not self._running or not self._writer
-                or self._backup_pause.is_set() or self._archive_worker_active
                 or stamp < self._archive_next_at or self._archive_job is not None
                 or self._kws_idle_since is None or stamp-self._kws_idle_since < 60
                 or self._learning_job is not None or any(not job.get("completed")
@@ -947,8 +938,7 @@ class NativeController(HeatingClimate):
             return
 
         def launch():
-            if (self._closing or not self._running or not self._writer or self._archive_job is not None
-                    or self._backup_pause.is_set() or self._archive_worker_active):
+            if self._closing or not self._running or not self._writer or self._archive_job is not None:
                 return
             self._archive_next_at=stamp+self.ARCHIVE_MAINTENANCE_INTERVAL
             self._archive_stop.clear()
@@ -960,7 +950,7 @@ class NativeController(HeatingClimate):
         # Ownership is tied to the actual executor thread, not a cancellable
         # asyncio future. A worker queued behind shutdown cannot enter.
         with self._archive_lease_lock:
-            if self._archive_stop.is_set() or self._backup_pause.is_set() or self._closing or self._archive_worker_active:
+            if self._archive_stop.is_set() or self._closing or self._archive_worker_active:
                 return dict(status="stopped",snapshots=0)
             self._archive_worker_active=True
         try:
@@ -2320,25 +2310,6 @@ async def async_setup_production(hass, entry):
             raise
         return lease
     lease = await hass.async_add_executor_job(acquire)
-    # Supervisor's core backup excludes .cache/*; use a same-filesystem
-    # private staging directory for transient atomic writes, not durable data.
-    def prepare_staging():
-        directory=Path(hass.config.path('.cache','heating-ai',entry.data['installation_id']))
-        directory.mkdir(mode=0o700,parents=True,exist_ok=True)
-        expected=Path(hass.config.path()).resolve()/'.cache'/'heating-ai'/entry.data['installation_id']
-        if directory.resolve()!=expected or directory.stat().st_dev!=root.stat().st_dev:
-            raise OSError('Atomic staging must be private and on the same filesystem')
-        return str(directory)
-    try:
-        cfg['atomic_staging_dir']=await hass.async_add_executor_job(prepare_staging)
-    except OSError:
-        # Preserve an existing working controller if optional staging is unavailable.
-        # The retention barrier still protects durable archive entries.
-        cfg.pop('atomic_staging_dir',None)
-        logging.getLogger(__name__).warning('Heating AI backup staging unavailable; using original atomic writes',exc_info=True)
-    except BaseException:
-        lease.close()
-        raise
     cfg.update(data_dir=str(root / "data"), ui_www_dir=hass.config.path("www", "heating-ai"),
                ui_url="/heating-ai-v1", ui_enabled=True,
                grid_presence_helper=entry.data.get("grid_presence_helper", SOURCE_HINTS["grid"]),
@@ -2351,37 +2322,25 @@ async def async_setup_production(hass, entry):
     if missing:
         lease.close()
         raise ConfigEntryNotReady("Required original V1 entities are missing")
-    backup=backup_state(hass)
-    storage=backup.files_for(root,cfg.get('atomic_staging_dir'))
-    if storage is None and (backup.pause.is_set() or await hass.async_add_executor_job(
-            lambda: any((root/'data').glob('*.generation-*')))):
-        lease.close()
-        raise ConfigEntryNotReady('Heating AI backup generations require recovery staging')
     def open_command_ledger():
         directory = root / "command-journal"
         directory.mkdir(mode=0o700, exist_ok=True)
         boot_id = uuid4().hex
         if (directory / FILENAME).exists():
-            ledger = CriticalLedger(directory,backup_pause=backup.pause,staging_directory=cfg.get('atomic_staging_dir'))
+            ledger = CriticalLedger(directory)
         else:
             ledger = CriticalLedger(directory, owner_id=entry.data["installation_id"],
-                                    boot_id="bootstrap-"+boot_id, owner_epoch=0,
-                                    backup_pause=backup.pause,staging_directory=cfg.get('atomic_staging_dir'))
+                                    boot_id="bootstrap-"+boot_id, owner_epoch=0)
         status = ledger.claim_boot(boot_id, expected_owner_id=entry.data["installation_id"])
         return ledger, status
     try:
-        from functools import partial
-        open_ledger=partial(storage.attach_ledger,open_command_ledger) if storage is not None else open_command_ledger
-        ledger, ledger_status = await hass.async_add_executor_job(open_ledger)
+        ledger, ledger_status = await hass.async_add_executor_job(open_command_ledger)
     except BaseException:
         lease.close()
         raise
     controller = NativeController(hass, cfg)
     controller.attach_command_ledger(ledger, ledger_status)
     runtime = ProductionRuntime(controller, lease)
-    controller._backup_files=storage
-    controller._backup_pause=backup.pause
-    backup.controllers[id(controller)]=controller
 
     async def stop_runtime(_event):
         await runtime.close()

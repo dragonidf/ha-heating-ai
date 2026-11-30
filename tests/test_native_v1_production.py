@@ -1226,10 +1226,7 @@ class ProductionTests(unittest.IsolatedAsyncioTestCase):
             for entity in ("climate.boiler", "sensor.room", "sensor.return",
                            "input_boolean.armed", "input_select.mode"):
                 hass.rows[entity] = State(entity, "on")
-            class ControllerStub(SimpleNamespace):
-                pass
-
-            controller = ControllerStub(
+            controller = SimpleNamespace(
                 async_start=AsyncMock(), async_close=AsyncMock(),
                 attach_command_ledger=Mock(),
                 _context=SimpleNamespace(id="fixture-controller"))

@@ -1680,10 +1680,8 @@ class DecisionJournal:
     CAPACITY_QUANTUM=64*1024*1024
     MIN_FREE_BYTES=2*1024*1024*1024
 
-    def __init__(self,directory,retention_days=14,max_bytes=None,*,backup_pause=None,staging_directory=None):
+    def __init__(self,directory,retention_days=14,max_bytes=None):
         self.directory=Path(directory)/'decision_history'
-        self._backup_pause=backup_pause
-        self._staging_directory=Path(staging_directory) if staging_directory else None
         self.retention=max(7,retention_days)*86400
         self.auto_capacity=max_bytes is None
         self.max_bytes=self.DEFAULT_MAX_BYTES if max_bytes is None else max_bytes
@@ -1697,17 +1695,6 @@ class DecisionJournal:
         self._cold_queue=()
         self.lock=RLock()
 
-    def backup_paused(self):
-        return self._backup_pause is not None and self._backup_pause.is_set()
-
-    def _staged(self, path):
-        return self._staging_directory / path.name if self._staging_directory else path
-
-    def backup_barrier(self):
-        # All destructive journal operations use the same lock.
-        with self.lock:
-            pass
-
     def health(self):
         stamp=time.time();cached=getattr(self,'space_health',None)
         if not cached or stamp-cached['at']>60:
@@ -1717,7 +1704,6 @@ class DecisionJournal:
             except OSError:cached=dict(at=stamp,free_bytes=None,disk_total_bytes=None)
             self.space_health=cached
         return dict(cached,used_bytes=self.used_bytes,max_bytes=self.max_bytes,
-            backup_paused=self.backup_paused(),
             snapshot_bytes=self.snapshot_bytes,daily_log_bytes=self.daily_log_bytes,
             snapshot_count=self.snapshot_count,
             packed_bytes=getattr(self,'packed_bytes',0),
@@ -1751,20 +1737,18 @@ class DecisionJournal:
 
     def _prepare(self,stamp):
         self.directory.mkdir(parents=True,exist_ok=True)
-        paused=self.backup_paused()
-        if self.used_bytes is None or (not paused and stamp-self.last_rotation>3600):
+        if self.used_bytes is None or stamp-self.last_rotation>3600:
             # Reference lifetime belongs to each digest, not to its shared block.
             # Reconcile references before legacy rotation so a newer gzip mtime
             # can protect an older staged pointer.
-            if not paused:
-                self._rotate_packed(stamp)
-                with os.scandir(self.directory) as entries:
-                    for entry in entries:
-                        if (entry.is_file() and not entry.name.endswith('.snapshot-ref')
-                                and not (self.packed_gc_error and entry.name.endswith('.json.gz'))
-                                and entry.stat().st_mtime<stamp-self.retention):
-                            Path(entry.path).unlink()
-                self.last_rotation=stamp
+            self._rotate_packed(stamp)
+            with os.scandir(self.directory) as entries:
+                for entry in entries:
+                    if (entry.is_file() and not entry.name.endswith('.snapshot-ref')
+                            and not (self.packed_gc_error and entry.name.endswith('.json.gz'))
+                            and entry.stat().st_mtime<stamp-self.retention):
+                        Path(entry.path).unlink()
+            self.last_rotation=stamp
             # Single streaming scan: do not retain thousands of Path/stat pairs
             # in RAM just to publish archive composition once per hour.
             self.used_bytes=self.snapshot_bytes=self.daily_log_bytes=self.snapshot_count=0
@@ -1830,15 +1814,14 @@ class DecisionJournal:
         # 60-second retry. No extra thread, timer or HA state mutation.
         critical=self.used_bytes>=self.max_bytes*.9
         early=self.used_bytes>=self.max_bytes*.6
-        if not paused and (critical and stamp-self.last_compaction>60 or
+        if (critical and stamp-self.last_compaction>60 or
                 early and stamp-self.last_compaction>6*3600):
             self.last_compaction=stamp
             day=datetime.fromtimestamp(stamp,timezone.utc).strftime('%Y-%m-%d')
             compacted=0
             for path in sorted(self.directory.glob('????-??-??.jsonl')):
                 if path.stem>=day:continue
-                info=path.stat();archive=path.with_suffix('.jsonl.gz');existing=archive.exists()
-                temporary=self._staged(archive.with_suffix('.tmp'))
+                info=path.stat();archive=path.with_suffix('.jsonl.gz');temporary=archive.with_suffix('.tmp');existing=archive.exists()
                 try:
                     if not existing:
                         with path.open('rb') as source,gzip.open(temporary,'wb') as target:
@@ -1892,14 +1875,9 @@ class DecisionJournal:
             compressed=gzip.compress(raw,mtime=0)
             if self.used_bytes+len(compressed)>self.max_bytes:
                 raise OSError('Diagnostic disk budget exhausted; snapshot not written')
-            if self.backup_paused() and self._staging_directory is None:
-                raise OSError('No excluded staging directory during backup')
-            temporary=self._staged(path.with_suffix('.tmp'))
-            try:
-                temporary.write_bytes(compressed)
-                temporary.replace(path)
-            finally:
-                temporary.unlink(missing_ok=True)
+            temporary=path.with_suffix('.tmp')
+            temporary.write_bytes(compressed)
+            temporary.replace(path)
             self.used_bytes+=len(compressed)
             if self.snapshot_bytes is not None:self.snapshot_bytes+=len(compressed)
             if self.snapshot_count is not None:self.snapshot_count+=1
@@ -1921,17 +1899,18 @@ class DecisionJournal:
         try:os.fsync(fd)
         finally:os.close(fd)
 
-    def _atomic_pack_file(self,path,raw,mtime=None):
+    @classmethod
+    def _atomic_pack_file(cls,path,raw,mtime=None):
         # Immutable content addresses: never overwrite conflicting bytes.
         if path.exists():
             if path.read_bytes()!=raw:raise ValueError('Conflicting packed evidence')
             return
-        temporary=self._staged(path.with_name(path.name+'.'+uuid4().hex+'.tmp'))
+        temporary=path.with_name(path.name+'.'+uuid4().hex+'.tmp')
         try:
             with temporary.open('xb') as stream:
                 stream.write(raw);stream.flush();os.fsync(stream.fileno())
             if mtime is not None:os.utime(temporary,(mtime,mtime))
-            temporary.replace(path);self._sync_directory(path.parent)
+            temporary.replace(path);cls._sync_directory(path.parent)
         finally:
             temporary.unlink(missing_ok=True)
 
@@ -2050,7 +2029,6 @@ class DecisionJournal:
         The locked publication still performs disk I/O and fsync. It is not
         certified nonblocking and must not be invoked by the safety tick.
         """
-        if self.backup_paused():raise ValueError('Archive maintenance paused for backup')
         if stop is not None and stop.is_set():raise ValueError('Maintenance stopped before preparation')
         pack=self._prepare_snapshot_pack(digests)
         ids=pack['ids'];key=pack['key'];legacy_bytes=pack['legacy_bytes']
@@ -2060,7 +2038,6 @@ class DecisionJournal:
             return dict(status='insufficient_savings',snapshots=len(ids),
                         legacy_bytes=legacy_bytes,packed_bytes=total_bytes)
         with self.lock:
-            if self.backup_paused():raise ValueError('Archive maintenance paused for backup')
             if stop is not None and stop.is_set():raise ValueError('Maintenance stopped before publication')
             # A rotation, replacement or reuse since preparation invalidates
             # this attempt. Never publish stale references or shorten lifetime.
@@ -2157,11 +2134,9 @@ class DecisionJournal:
         """
         if allow_remove is not True:
             raise PermissionError('Packed archive promotion requires explicit opt-in')
-        if self.backup_paused():raise ValueError('Archive maintenance paused for backup')
         if stop is not None and stop.is_set():raise ValueError('Maintenance stopped before verification')
         prepared=self._prepare_pack_promotion(key)
         with self.lock:
-            if self.backup_paused():raise ValueError('Archive maintenance paused for backup')
             if stop is not None and stop.is_set():raise ValueError('Maintenance stopped before removal')
             if (any(self._snapshot_stat(p)!=info for p,info in prepared['fences'].items())
                     or any(p.exists() for p in prepared['absent'])):
@@ -2241,7 +2216,6 @@ class DecisionJournal:
         """
         if allow_remove is not True:
             raise PermissionError('Cold archive compaction requires explicit opt-in')
-        if self.backup_paused():return dict(status='backup_paused',snapshots=0)
         if stop is not None and stop.is_set():return dict(status='stopped',snapshots=0)
         skipped=list(getattr(self,'_cold_pack_skipped',()))
         if stop is None:
