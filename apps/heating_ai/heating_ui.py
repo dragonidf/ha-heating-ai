@@ -204,12 +204,17 @@ def verify_installation(directory=None):
     return modules
 
 
-def _write_changed(path, content):
+def _write_changed(path, content, *, staging=None):
     if path.exists() and path.read_text() == content:
         return
     temporary = path.with_suffix(path.suffix+'.tmp')
-    temporary.write_text(content)
-    os.replace(temporary, path)
+    if staging:
+        temporary = Path(staging) / temporary.name
+    try:
+        temporary.write_text(content)
+        os.replace(temporary, path)
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
 def install_panel(cfg):
@@ -228,15 +233,16 @@ def install_panel(cfg):
         directory.parent.mkdir()
     directory.mkdir(exist_ok=True)
     name = f'heating-panel-{DIGEST}.js'
-    _write_changed(directory/name, SOURCE)
-    _write_changed(directory/'version.json', json.dumps({'module':name,'version':VERSION}))
+    _write_changed(directory/name, SOURCE, staging=cfg.get("atomic_staging_dir"))
+    _write_changed(directory/'version.json', json.dumps({'module':name,'version':VERSION}),
+                   staging=cfg.get('atomic_staging_dir'))
     # This small stable loader revalidates the version after each page reload.
     _write_changed(directory/'loader.js', "const root=new URL('.',import.meta.url);\n"
                    "const response=await fetch(new URL('version.json',root),{cache:'no-store'});\n"
                    "if(!response.ok)throw new Error('Heating AI version unavailable');\n"
                    "const {module}=await response.json();\n"
                    "if(!/^heating-panel-[a-f0-9]{16}\\.js$/.test(module))throw new Error('Invalid Heating AI module');\n"
-                   "await import(new URL(module,root));\n")
+                   "await import(new URL(module,root));\n", staging=cfg.get("atomic_staging_dir"))
     entities={key:cfg[key] for key in ENTITY_KEYS if isinstance(cfg.get(key),str) and '.' in cfg[key]}
     entities.setdefault('fan_backup','input_boolean.heating_fan_backup_verified')
     entities.setdefault('fan_intense_speed','input_number.heating_fan_intense_speed')

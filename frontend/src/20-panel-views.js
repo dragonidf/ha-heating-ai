@@ -625,6 +625,10 @@
       unknown_or_unqualified_voltage:'Напруга не підтверджена',unqualified_outage:'Відключення електромережі',
       unknown_grid:'Мережу не підтверджено',unqualified_kws:'Немає виміряної потужності KWS',
       missing_kws:'Немає фактичної потужності',missing_measured_interval:'Недостатньо вимірювань між звітами',
+      room_unqualified:'Кімнатна температура не підтверджена',return_unqualified:'Немає свіжої температури обратки',
+      outside_unavailable:'Немає зовнішньої температури',outside_stale:'Застаріла зовнішня температура',
+      unavailable_physical_input:'Немає повних фізичних вимірювань',equipment_not_ready:'Обладнання не готове',
+      capture_error:'Помилка збору навчальних вимірювань',tick_gap_or_restart:'Пропуск циклу або перезапуск',
       unknown_execution:'Невизначений режим нагріву',room_conflict:'Неузгоджені температурні датчики',
       room_report_missing:'Немає незалежного температурного звіту',unknown_fireplace:'Немає даних каміна',
       fireplace:'Працював камін',missing_weather_issue:'Немає перевіреної погоди',
@@ -767,8 +771,25 @@
     const last=a.last_successful_learning||a.last_adaptive_promotion;
     const analyzed=a.last_completed_analysis;
     const rejects=Object.entries(a.rejection_counts||{}).sort((a,b)=>b[1]-a[1]).slice(0,3);
-    const reasons={unavailable_physical_input:'Фізичні вимірювання',manual_extra_request:'Ручний нагрів',fireplace:'Камін',unknown_execution:'Невизначене виконання',missing_measured_interval:'Пропуск KWS',fit_only_solar_context:'Сонячний вплив'};
-    return `<div class="model-page compact-page"><div class="page-title"><h1>Історія</h1></div><section class="card model-status-new"><div class="model-status-head"><strong>Модель v${h(a.active_version??a.parameters?.version??'—')}</strong><span>${h(label[a.learning_status]||'Стан невідомий')}</span></div><p>${h(gates[a.learning_gate]||a.learning_gate||'Очікуємо звіт')}</p><div class="fact-grid">${metric('Теплові вікна',fmt(a.independent_windows,0))}${metric('Придатні дані',fmt(a.qualified_minutes,0),'хв')}${metric('Кімнатні звіти',fmt(a.verified_reports,0))}${metric('AUTO · виміри',fmt(m.observed_minutes??m.minutes,0),'хв')}</div><p class="muted note">Аналіз: ${analyzed?h(this.time(analyzed,true)):'—'} · Коефіцієнти: ${last?h(this.time(last,true)):'Ще не було успішного застосування'} · Наступний аналіз: ${a.next_learning?h(this.time(a.next_learning,true)):'—'}</p>${rejects.length?`<p class="muted note">Основні причини відсіву: ${rejects.map(([k,n])=>`${h(reasons[k]||k)} (${h(n)})`).join(' · ')}</p>`:''}<p class="muted note">AUTO: ${isTrue(p.profile?.validated)?'Профіль застосовано':'Збір / перевірка'} · потужність прогнозу ${fmt(f.effective_power_kw,1)} кВт.</p></section>${chart}${this.temperatureComparison()}<section class="card"><h2>Останній цикл опалення</h2><div class="fact-grid">${metric('План',fmt(c.initial_plan_kwh,1),'кВт·год')}${metric('Факт',fmt(c.known_energy_kwh,1),'кВт·год')}${metric('Поза комфортом',fmt(c.comfort_violation_minutes,0),'хв')}${metric('Покриття даних',numeric(c.sensor_coverage)===null?'—':fmt(c.sensor_coverage*100,0),'%')}</div></section>${this.modelTechnical()}</div>`;
+    const reasons={unavailable_physical_input:'Фізичні вимірювання',manual_extra_request:'Ручний нагрів',fireplace:'Камін',
+      unknown_execution:'Невизначене виконання',missing_measured_interval:'Пропуск KWS',fit_only_solar_context:'Сонячний вплив',
+      room_unqualified:'Немає придатної кімнатної температури',return_unqualified:'Немає свіжої температури обратки',
+      outside_unavailable:'Немає зовнішньої температури',outside_stale:'Застаріла зовнішня температура',
+      equipment_not_ready:'Обладнання не готове',unqualified_outage:'Відключення електромережі',
+      unqualified_kws:'Немає виміряної потужності KWS',unknown_or_unqualified_voltage:'Напруга не підтверджена',
+      room_conflict:'Неузгоджені температурні датчики',tick_gap_or_restart:'Пропуск циклу або перезапуск',
+      control_mode_changed:'Зміна режиму керування',unplanned_heat:'Незапланований нагрів',
+      temporary_fallback:'Тимчасове резервне керування',capture_error:'Помилка збору вимірювань'};
+    const current=Array.isArray(a.current_reasons)?a.current_reasons:[];
+    const autoReasons={independent_kws_electrical_holdout:'Бракує незалежних електричних вимірювань',
+      kws_heated_holdout_1h:'Бракує незалежних перевірок нагріву на 1 год',
+      kws_heated_holdout_3h:'Бракує незалежних перевірок нагріву на 3 год',
+      invalid_kws_calibration:'Електричні дані не пройшли перевірку',
+      invalid_kws_forecast_profile:'Профіль не пройшов перевірку'};
+    const autoReason=m.forecast_calibration?.reason;
+    const autoStatus=isTrue(p.profile?.validated)?'Профіль застосовано':
+      autoReasons[autoReason]||(isTrue(m.electrical_validated)?'Очікує незалежної теплової перевірки':'Збір електричних вимірювань');
+    return `<div class="model-page compact-page"><div class="page-title"><h1>Історія</h1></div><section class="card model-status-new"><div class="model-status-head"><strong>Модель v${h(a.active_version??a.parameters?.version??'—')}</strong><span>${h(label[a.learning_status]||'Стан невідомий')}</span></div><p>${h(gates[a.learning_gate]||a.learning_gate||'Очікуємо звіт')}</p><div class="fact-grid">${metric('Теплові вікна',fmt(a.independent_windows,0))}${metric('Придатні дані',fmt(a.qualified_minutes,0),'хв')}${metric('Кімнатні звіти',fmt(a.verified_reports,0))}${metric('AUTO · виміри',fmt(m.observed_minutes??m.minutes,0),'хв')}</div><p class="muted note">Аналіз: ${analyzed?h(this.time(analyzed,true)):'—'} · Коефіцієнти: ${last?h(this.time(last,true)):'Ще не було успішного застосування'} · Наступний аналіз: ${a.next_learning?h(this.time(a.next_learning,true)):'—'}</p>${current.length?`<p class="muted note">Зараз: ${current.map(k=>h(reasons[k]||k)).join(' · ')}</p>`:''}${rejects.length?`<p class="muted note">Відсів за останнім аналізом: ${rejects.map(([k,n])=>`${h(reasons[k]||k)} (${h(n)})`).join(' · ')}</p>`:''}<p class="muted note">AUTO: ${h(autoStatus)} · потужність прогнозу ${fmt(f.effective_power_kw,1)} кВт.</p></section>${chart}${this.temperatureComparison()}<section class="card"><h2>Останній цикл опалення</h2><div class="fact-grid">${metric('План',fmt(c.initial_plan_kwh,1),'кВт·год')}${metric('Факт',fmt(c.known_energy_kwh,1),'кВт·год')}${metric('Поза комфортом',fmt(c.comfort_violation_minutes,0),'хв')}${metric('Покриття даних',numeric(c.sensor_coverage)===null?'—':fmt(c.sensor_coverage*100,0),'%')}</div></section>${this.modelTechnical()}</div>`;
   }
   modelTechnical() {
     const a=this.attrs('model'),env=this.attrs('environment'),s=this.attrs('summary').last_24h||{},f=this.attrs('forecast');

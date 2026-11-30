@@ -855,14 +855,14 @@ def load_evidence(path):
     return payload
 
 
-def save_evidence(path, payload):
+def save_evidence(path, payload, staging_directory=None):
     path=Path(path)
     raw=_encode(dict(schema=SCHEMA,sha256=sha256(_encode(payload)).hexdigest(),payload=payload))
     if len(raw)>MAX_BYTES:
         raise ValueError("adaptive evidence exceeds size limit")
     temporary=None
     try:
-        with NamedTemporaryFile(dir=path.parent,prefix=path.name+".",delete=False) as stream:
+        with NamedTemporaryFile(dir=staging_directory or path.parent,prefix=path.name+".",delete=False) as stream:
             temporary=Path(stream.name)
             stream.write(raw)
             stream.flush()
@@ -1499,16 +1499,16 @@ def rollback_reason(rows, strata):
     return None
 
 
-def run_learning(path, rows, forecasts, model, checkpoint, now, eligible, power_context=None):
+def run_learning(path, rows, forecasts, model, checkpoint, now, eligible, power_context=None, staging_directory=None):
     """One bounded executor task; return a proposal and never touch HA state."""
     with _JOB_LOCK:
         try:
-            return _run_learning(path,rows,forecasts,model,checkpoint,now,eligible,power_context)
+            return _run_learning(path,rows,forecasts,model,checkpoint,now,eligible,power_context,staging_directory)
         except Exception as exc:
             return dict(status="frozen",reason="learning_storage_or_data_error",fault=type(exc).__name__)
 
 
-def _run_learning(path, rows, forecasts, model, checkpoint, now, eligible, power_context=None):
+def _run_learning(path, rows, forecasts, model, checkpoint, now, eligible, power_context=None, staging_directory=None):
     try:
         saved=load_evidence(path)
     except FileNotFoundError:
@@ -1651,5 +1651,5 @@ def _run_learning(path, rows, forecasts, model, checkpoint, now, eligible, power
             del payload["forecasts"][:8]
         else:
             raise ValueError("learning evidence limit")
-    save_evidence(path,payload)
+    save_evidence(path,payload,staging_directory)
     return result

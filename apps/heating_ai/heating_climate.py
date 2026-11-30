@@ -82,6 +82,11 @@ class HeatingClimate(HeatingRecovery,Hass):
             rows.append(row)
         return rows
 
+    def staging_path(self,path,suffix):
+        temporary=path.with_suffix(suffix)
+        directory=getattr(self,'cfg',{}).get('atomic_staging_dir')
+        return Path(directory)/temporary.name if directory else temporary
+
     def append_telemetry(self, row, *, maximum=TELEMETRY_MAX_BYTES, retain=TELEMETRY_RETAIN_BYTES):
         """Keep the newest whole records. The controller owns the only writer."""
         payload=(json.dumps(row,ensure_ascii=False,allow_nan=False)+"\n").encode("utf-8")
@@ -98,7 +103,12 @@ class HeatingClimate(HeatingRecovery,Hass):
 
             # Keep a fixed staging name so repeated interruptions cannot
             # accumulate files. The archive is authoritative until replace.
-            temporary=self.telemetry.with_suffix(".retention.tmp")
+            pause=getattr(self,'_backup_pause',None)
+            if pause is not None and pause.is_set():
+                # A concurrent tar reader may already know the old file size.
+                # Keep the hard cap and the existing RAM samples; defer shrink.
+                raise OSError('Telemetry retention deferred during HA backup')
+            temporary=HeatingClimate.staging_path(self,self.telemetry,".retention.tmp")
             temporary.unlink(missing_ok=True)
             try:
                 with open(temporary,"xb",opener=lambda name,flags:os.open(name,flags,0o600)) as target:
@@ -140,7 +150,9 @@ class HeatingClimate(HeatingRecovery,Hass):
                         'temperature_validation_observation', 'temperature_validation_issued_at',
                         'thermostat_bias_at', 'room_source_check', 'weather_residual', 'floor_observer'):
                 self.memory.pop(key, None)
-        self.decision_journal=DecisionJournal(self.directory)
+        self.decision_journal=DecisionJournal(self.directory,
+            backup_pause=getattr(self,'_backup_pause',None),
+            staging_directory=self.cfg.get('atomic_staging_dir'))
         self.run_every(self.verify_decision_history,self.datetime()+timedelta(seconds=420),600)
         self.memory.pop('morning_observation',None)  # no integration across restart gaps
         # Unobserved downtime invalidates prospective error validation.
@@ -273,7 +285,7 @@ class HeatingClimate(HeatingRecovery,Hass):
                 shutil.copy2(file,target)
         rows=[json.loads(line) for line in self.telemetry.read_text().splitlines() if line.strip()]
         changed=repair_samples(rows,recovery)
-        temp=self.telemetry.with_suffix(".recovery.tmp")
+        temp=HeatingClimate.staging_path(self,self.telemetry,".recovery.tmp")
         temp.write_text("".join(json.dumps(row,ensure_ascii=False,allow_nan=False)+"\n" for row in rows))
         os.replace(temp,self.telemetry)
         self.samples=rows[-4032:]
@@ -384,6 +396,20 @@ class HeatingClimate(HeatingRecovery,Hass):
             return -5<=time.time()-datetime.fromisoformat(stamp.replace("Z","+00:00")).timestamp() <= seconds
         except (AttributeError,ValueError,TypeError):
             return False
+    def learning_input_reasons(self,room,source,probe_ok,outside,outside_source,outside_fresh):
+        # Outdoor temperature is slow-moving, unlike the electrical inputs.
+        # The 90-minute allowance is confined to adaptive thermal evidence.
+        # Weather fallback, control, energy and operational forecast gates are unchanged.
+        reasons=[]
+        if room is None or source!='Вітальня' or getattr(self,'temperature_quality',{}).get('primary_status','normal')!='normal':
+            reasons.append('room_unqualified')
+        if not probe_ok:reasons.append('return_unqualified')
+        if outside is None:reasons.append('outside_unavailable')
+        elif not outside_fresh and not (outside_source=='outside' and self.cfg.get('outside')
+                and self.fresh(self.cfg['outside'],5400)):
+            reasons.append('outside_stale')
+        return tuple(reasons)
+
     def learning_environment(self,now,primary,thermostat):
         # Use existing cached HA states; never poll from a forecast worker.
         def reported(key):
@@ -411,7 +437,7 @@ class HeatingClimate(HeatingRecovery,Hass):
             return
         self.memory["model"]=self.model
         self.memory["weather"]=self.weather
-        temp=self.statefile.with_suffix(".tmp")
+        temp=HeatingClimate.staging_path(self,self.statefile,".tmp")
         temp.write_text(json.dumps(self.memory,ensure_ascii=False,allow_nan=False))
         os.replace(temp,self.statefile)
         self.last_saved_at=time.time()
@@ -891,6 +917,9 @@ class HeatingClimate(HeatingRecovery,Hass):
         primary_ok=plausible and primary_age is not None and primary_age<=self.room_limits['critical_seconds']
         thermostat=number((readings.get(self.cfg['thermostat']) or {}).get('temperature')) if live else self.val("thermostat",attribute="current_temperature")
         bias=number(self.memory.get("thermostat_bias"));bias_at=number(self.memory.get('thermostat_bias_at'))
+        if self.cfg.get('original_room') and self.memory.get('thermostat_bias_cohort') != self.cfg.get('observation_cohort'):
+            bias = bias_at = None
+            self.memory.pop('thermostat_bias_at', None)
         thermostat_state=(readings.get(self.cfg['thermostat']) or {}).get('value') if live else self.raw('thermostat')
         thermostat_ok=(thermostat is not None and 5<thermostat<40 and thermostat_state not in ('unavailable','unknown',None) and
             thermostat_age is not None and thermostat_age<=self.cfg.get('thermostat_temperature_max_age',5400))
@@ -916,6 +945,11 @@ class HeatingClimate(HeatingRecovery,Hass):
         if getattr(self,'temperature_source',result[1])!=result[1]:self.next_compute=0
         self.temperature_source=result[1]
         return result
+    def temperature_source_label(self, source):
+        if source == "Вітальня" and self.cfg.get("original_room"):
+            return self.raw("room", attribute="friendly_name") or self.cfg["room"]
+        return source
+
     def measured_sample_power(self,start,end):
         return None
 
@@ -1022,11 +1056,13 @@ class HeatingClimate(HeatingRecovery,Hass):
                 self.log("Telemetry archive write failed: %s",type(exc).__name__,level="WARNING")
             self._telemetry_write_failed=True
         pairs=[r for r in self.samples[-288:] if r.get("source")=="Вітальня" and
+               r.get('observation_cohort')==self.cfg.get('observation_cohort') and
                r.get('room_valid',r.get('quality')) and number(r.get("thermostat")) is not None and number(r.get("room")) is not None and
                number(r.get('thermostat_reported_at')) is not None and
                0<=r['ts']-r['thermostat_reported_at']<=self.cfg.get('thermostat_temperature_max_age',5400)]
         if len(pairs)>=12 and pairs[-1]["ts"]-pairs[0]["ts"]>=4*3600 and max(r["room"] for r in pairs)-min(r["room"] for r in pairs)>=.5:
             self.memory["thermostat_bias"]=round(statistics.median(r["thermostat"]-r["room"] for r in pairs),2)
+            self.memory["thermostat_bias_cohort"] = self.cfg.get("observation_cohort")
             thermo_at=number(row.get('thermostat_reported_at'))
             if (getattr(self,'temperature_quality',{}).get('primary_status')=='normal' and
                     thermo_at is not None and 0<=stamp-thermo_at<=self.cfg.get('thermostat_temperature_max_age',5400)):
@@ -1656,8 +1692,9 @@ class HeatingClimate(HeatingRecovery,Hass):
             'settings':not valid,'model':not self.model.get('validated'),'grid':grid!='on'}.items() if failed])
         astronomy,room_check=self.learning_environment(now,primary,thermostat)
         # Thermal observations are independent of actuator permission.
-        self._learning_thermal_inputs_ok=bool(room is not None and probe_ok and outside is not None
-                                              and outside_fresh and source=='Вітальня')
+        self._learning_input_reasons=self.learning_input_reasons(
+            room,source,probe_ok,outside,outside_source,outside_fresh)
+        self._learning_thermal_inputs_ok=not self._learning_input_reasons
         self._sample_return_qualified=probe_ok
         self.sample(room,probe,outside,None if measured_power is None else measured_power/1000,fire,source,primary,thermostat,quality and outside_fresh and not reserve_active,settings)
         self.energy_tick()
@@ -2014,7 +2051,7 @@ class HeatingClimate(HeatingRecovery,Hass):
                 "Заплановано нагрів" if demand else "Накопиченого тепла достатньо / очікування вікна")
         self.publish("sensor.heating_temperature",room if room is not None else "unavailable",
                      friendly_name="Клімат — температура керування",unit_of_measurement="°C",
-                     device_class="temperature",state_class="measurement",source=source,
+                     device_class="temperature",state_class="measurement",source=self.temperature_source_label(source),
                      thermostat_bias=self.memory.get("thermostat_bias"),source_quality=getattr(self,'temperature_quality',{}))
         self.publish("sensor.heating_coast_peak",round(peak,2) if peak is not None else "unavailable",
                      friendly_name="Клімат — оцінка інерційного піку",unit_of_measurement="°C",
@@ -2277,7 +2314,7 @@ class HeatingClimate(HeatingRecovery,Hass):
             candidate=learn(self.model,self.samples,baseline)
             self.consider(candidate,"Локальне навчання",apply=True)
             self.memory["last_analysis"]=self.now().isoformat()
-            temp=self.telemetry.with_suffix('.learning.tmp')
+            temp=HeatingClimate.staging_path(self,self.telemetry,'.learning.tmp')
             temp.write_text("".join(json.dumps(r,ensure_ascii=False,allow_nan=False)+"\n" for r in self.samples))
             os.replace(temp,self.telemetry)
             self.memory.pop('learning_storage_error',None)

@@ -145,7 +145,7 @@ def source_and_manifest() -> tuple[dict[str, bytes], bytes]:
             hacs.get("hide_default_branch") is True):
         raise ValueError("Marketplace packaging fields are inconsistent")
     contents["manifest.json"] = nested_manifest
-    for name in ("__init__.py", "const.py", "config_flow.py",
+    for name in ("__init__.py", "const.py", "config_flow.py", "backup.py",
                  "native_runtime.py", "plan_snapshot.py",
                  "native_planner.py", "native_sources.py", "native_api.py",
                  "native_safety.py", "native_intent.py", "native_calendar.py",
