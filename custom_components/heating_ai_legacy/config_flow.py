@@ -11,6 +11,8 @@ from homeassistant.helpers import selector
 
 from .const import DOMAIN, SOURCE_UI, SOURCE_HINTS
 from .native_voltage import valid_policy
+from .source_mapping import SOURCE_ROLES, validate_source, with_source_metadata
+from .production_migration import load_installation
 
 
 class HeatingAIV1Flow(config_entries.ConfigFlow, domain=DOMAIN):
@@ -168,12 +170,21 @@ class HeatingAIV1Flow(config_entries.ConfigFlow, domain=DOMAIN):
 
 
 class HeatingAIV1OptionsFlow(config_entries.OptionsFlow):
-    """Configure voltage qualification and boiler isolation."""
+    """Configure validated observation sources and existing voltage settings."""
 
     def __init__(self, config_entry):
         self._entry = config_entry
 
     async def async_step_init(self, user_input=None):
+        if self._entry.data.get("runtime") == "native_v1":
+            root = Path(self.hass.config.path("heating_ai_v1", self._entry.data["installation_id"]))
+            try:
+                original, _ = await self.hass.async_add_executor_job(load_installation, root)
+            except (KeyError, OSError, ValueError):
+                return self.async_abort(reason="source_config_unavailable")
+        else:
+            original = {}
+        self._source_defaults = original
         if user_input is not None:
             minimum = user_input.get("min_voltage_v")
             maximum = user_input.get("max_voltage_v")
@@ -189,8 +200,26 @@ class HeatingAIV1OptionsFlow(config_entries.OptionsFlow):
             if not isinstance(isolated,str) or isolated and not re.fullmatch(r"switch\.[a-z0-9_]+",isolated):
                 return self.async_show_form(step_id="init",data_schema=self._schema(user_input),
                                             errors={"base":"invalid_boiler_isolation"})
+            sources = {}
+            for role in SOURCE_ROLES if original else ():
+                key = role + "_source"
+                value = user_input.get(key)
+                old = self._entry.options.get(key) or original.get(role)
+                if value and value not in (old, original.get(role)) and not validate_source(role, value, self.hass.states.get(value)):
+                    return self.async_show_form(step_id="init", data_schema=self._schema(user_input),
+                                                errors={key: "invalid_source"})
+                if value:
+                    sources[key] = value
+            if user_input.get("restore_sources"):
+                sources = {role + "_source": "" for role in SOURCE_ROLES}
+            options = {**self._entry.options, **sources}
+            try:
+                with_source_metadata(self.hass, original, options)
+            except ValueError:
+                return self.async_show_form(step_id="init", data_schema=self._schema(user_input),
+                                            errors={"base": "unverified_source"})
             return self.async_create_entry(title="", data={
-                **self._entry.options,
+                **options,
                 "boiler_outage_isolation_relay": isolated,
                 "min_voltage_v": minimum,
                 "max_voltage_v": maximum,
@@ -201,9 +230,17 @@ class HeatingAIV1OptionsFlow(config_entries.OptionsFlow):
             data_schema=self._schema(self._entry.options),
         )
 
-    @staticmethod
-    def _schema(current):
-        return vol.Schema({
+    def _schema(self, current):
+        fields = {}
+        for role in SOURCE_ROLES if self._entry.data.get("runtime") == "native_v1" else ():
+            key = role + "_source"
+            value = current.get(key) or self._source_defaults.get(role)
+            marker = vol.Optional(key, default=value) if value else vol.Optional(key)
+            config = {"domain": "weather"} if role == "weather" else {"domain": "sensor", "device_class": "temperature"}
+            fields[marker] = selector.EntitySelector(selector.EntitySelectorConfig(**config))
+        if fields:
+            fields[vol.Optional("restore_sources", default=False)] = bool
+        return vol.Schema({**fields,
             vol.Optional("boiler_outage_isolation_relay",
                          default=current.get("boiler_outage_isolation_relay","")): str,
             vol.Required("min_voltage_v", default=current.get("min_voltage_v", 190)):

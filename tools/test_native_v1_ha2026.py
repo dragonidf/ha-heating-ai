@@ -130,12 +130,57 @@ async def lifecycle(readings, directory) -> None:
 
 
 
+async def source_options():
+    """Exercise the actual HA options flow and selectors without touching live data."""
+    from unittest.mock import Mock, patch
+    from custom_components.heating_ai_legacy import config_flow
+
+    legacy = {"room": "sensor.living", "return": "sensor.return_water",
+              "thermostat": "climate.boiler", "grid": "input_boolean.grid"}
+    option_entry = SimpleNamespace(data={"runtime": "native_v1", "installation_id": "test"}, options={})
+    records = {
+        "sensor.house_mean": SimpleNamespace(platform="template", config_entry_id="mean"),
+        "sensor.living": SimpleNamespace(platform="mqtt", device_id="room"),
+    }
+    template = SimpleNamespace(entry_id="mean", data={}, options={
+        "state": "{{ states.sensor.living.state | float }}"})
+    flow = config_flow.HeatingAIV1OptionsFlow(option_entry)
+    flow.hass = SimpleNamespace(config=SimpleNamespace(path=lambda *parts: "/".join(parts)),
+        config_entries=SimpleNamespace(async_get_entry=lambda key: template if key=="mean" else None),
+        states=SimpleNamespace(get=lambda entity: row(21, {
+            "unit_of_measurement": "°C", "device_class": "temperature"}) if entity in records else None))
+    async def run_job(function, *args):
+        return function(*args)
+    flow.hass.async_add_executor_job = run_job
+    flow.async_show_form = Mock(side_effect=lambda **kwargs: kwargs)
+    flow.async_create_entry = Mock(side_effect=lambda **kwargs: kwargs)
+    original = dict(legacy)
+    valid = {"min_voltage_v": 190, "max_voltage_v": 260, "voltage_recovery_seconds": 30}
+    with (patch.object(config_flow, "load_installation", return_value=(legacy, {})),
+          patch("homeassistant.helpers.entity_registry.async_get",
+                return_value=SimpleNamespace(async_get=records.get))):
+        form = await flow.async_step_init()
+        assert "room_source" in [str(marker) for marker in form["data_schema"].schema]
+        selected = await flow.async_step_init({**valid, "room_source": "sensor.house_mean"})
+        assert selected["data"]["room_source"] == "sensor.house_mean"
+        assert legacy == original
+        effective = config_flow.with_source_metadata(flow.hass, legacy, selected["data"])
+        assert effective["room_dependencies"] == ("sensor.living",)
+        assert all(effective[k] == original[k] for k in ("thermostat", "grid", "return"))
+        option_entry.options.update(selected["data"])
+        template.options["state"] = "{{ states.sensor.house_mean.state }}"
+        rejected = await flow.async_step_init({**valid, "room_source": "sensor.house_mean"})
+        assert rejected["errors"] == {"base": "unverified_source"}
+        restored = await flow.async_step_init({**valid, "restore_sources": True})
+        assert config_flow.with_source_metadata(flow.hass, legacy, restored["data"]) == original
+
+
 def main() -> None:
     with TemporaryDirectory() as temp:
         folder = Path(temp)
         archive = folder / "carrier.zip"
         summary = build(archive)
-        assert summary["files"] == 54
+        assert summary["files"] == 55
         with zipfile.ZipFile(archive) as package:
             assert not any(name.startswith("legacy_app/") for name in package.namelist())
         target = folder / "isolated" / "custom_components" / "heating_ai_legacy"
@@ -189,6 +234,7 @@ def main() -> None:
             assert isinstance(result["three_hour_end_c"], float)
             assert result["scenario"] == "three_hour_coast_without_heating_or_fire"
             asyncio.run(lifecycle(readings, folder / "private-shadow"))
+            asyncio.run(source_options())
             from custom_components.heating_ai_legacy.plan_snapshot import mirror_legacy_plan
             timestamp = datetime.now(timezone.utc).timestamp()
             candidate = mirror_legacy_plan({

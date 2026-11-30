@@ -192,11 +192,16 @@ test('home opens with a forecast-only timeline and three simple tabs',()=>{
   p.timelineCursor=now+700;const planned=p.forecastChart();assert.match(planned,/План: підтверджений/);assert.match(planned,/Мережа: невідомо/);
   const source=HeatingAIPanel.prototype.render.toString();assert.match(source,/\['overview','Огляд'\].*\['model','Історія'\].*\['settings','Налаштування'\]/s);
 });
-test('history graph is the first model content and labels the actual advance lead',()=>{
+test('history puts model and accuracy ahead of the comparison and collapsed diagnostics',()=>{
   const p=Object.create(HeatingAIPanel.prototype);p.config={};p.attrs=()=>({});p.state=()=> 'unavailable';p.entity=()=>null;
   p.temperatureComparison=()=>'<central-comparison />';p.energyComparison=()=>'';p.heatingPlan=()=>'';
   p.powerDetails=()=>'';p.field=()=>'';p.controllerHealth=()=>({details:''});
-  const markup=p.model();assert.ok(markup.indexOf('<central-comparison />')<markup.indexOf('model-stats'));
+  const markup=p.model();
+  assert.ok(markup.indexOf('model-status-new')<markup.indexOf('model-accuracy'));
+  assert.ok(markup.indexOf('model-accuracy')<markup.indexOf('<central-comparison />'));
+  assert.ok(markup.indexOf('<central-comparison />')<markup.indexOf('model-tools'));
+  assert.match(markup,/Еталон: ще немає парних вимірів/);
+  assert.doesNotMatch(markup,/NaN|Invalid Date/);
 });
 test('completed cycle details keep partial fact and unexplained excess explicit',()=>{
   const p=Object.create(HeatingAIPanel.prototype);p.attrs=()=>({});p.time=()=> '01.11 07:00';
@@ -698,7 +703,7 @@ test('unified learning renders confirmed improvements, rollback, and safe missin
   assert.doesNotMatch(p.learningProgress(),/undefined|NaN|Invalid Date/);
 });
 test('unified learner does not mistake legacy AI auto-apply control for its own promotion gate',()=>{
-  const source=HeatingAIPanel.prototype.model.toString();
+  const source=HeatingAIPanel.prototype.modelTechnical.toString();
   assert.match(source,/Штатне самонавчання/);
   assert.match(source,/Спадковий параметр ШІ · не для самонавчання/);
   assert.match(source,/this\.field\('ai_auto_apply','Автозастосування старих пропозицій'\)/);

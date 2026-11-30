@@ -55,29 +55,34 @@ def forecast_accuracy_periods(rows, now):
             continue
         key=(int(horizon),label(row.get('model_version')),label(row.get('equipment_version')),
              label(row.get('physical_mode')),label(row.get('actual_temperature_basis')),
-             flag(row.get('weather_known')),flag(row.get('schedule_known')))
+             flag(row.get('weather_known')),flag(row.get('schedule_known')),label(row.get('observation_cohort')))
         cohort=groups.setdefault(key,{})
         score=(abs(lead-horizon),-issued)
         old=cohort.get(reported)
         if old is None or score<old[0]:
-            cohort[reported]=(score,error)
+            cohort[reported]=(score,error,number(row.get("baseline_error")))
     result=[]
     for key,reports in sorted(groups.items(),key=lambda pair:tuple(str(k) for k in pair[0])):
         daily={}
-        for reported,(_,error) in reports.items():
+        for reported,(_,error,baseline_error) in reports.items():
             day=datetime.fromtimestamp(reported,now.tzinfo).date()
-            bucket=daily.setdefault(day,[0,0.,0.])
+            bucket=daily.setdefault(day,[0,0.,0.,0,0.,0.])
             bucket[0]+=1;bucket[1]+=abs(error);bucket[2]+=error
+            if baseline_error is not None:
+                bucket[3]+=1;bucket[4]+=abs(baseline_error);bucket[5]+=abs(error)
         metrics={}
         for days in periods:
             buckets=[bucket for day,bucket in daily.items() if day>=starts[days]]
             count=sum(b[0] for b in buckets)
+            paired=sum(b[3] for b in buckets)
             metrics[str(days)]=dict(count=count,days=len(buckets),missing_days=days-len(buckets),
                 mae=sum(b[1] for b in buckets)/count if count else None,
-                bias=sum(b[2] for b in buckets)/count if count else None)
-        horizon,model,equipment,mode,basis,weather,schedule_known=key
+                bias=sum(b[2] for b in buckets)/count if count else None,
+                baseline_count=paired, baseline_mae=sum(b[4] for b in buckets)/paired if paired else None,
+                paired_mae=sum(b[5] for b in buckets)/paired if paired else None)
+        horizon,model,equipment,mode,basis,weather,schedule_known,source=key
         result.append(dict(horizon=horizon,model_version=model,equipment_version=equipment,
-            physical_mode=mode,basis=basis,weather_known=weather,schedule_known=schedule_known,
+            physical_mode=mode,basis=basis,weather_known=weather,schedule_known=schedule_known,observation_cohort=source,
             periods=metrics))
     return dict(groups=result,period_days=list(periods),as_of=stamp,
         period_basis='local_calendar_including_partial_today',
@@ -454,7 +459,17 @@ class HeatingRecovery:
         key=(int(now.timestamp()//3600),now.date(),now.tzinfo)
         cached=getattr(self,'_forecast_accuracy_cache',None)
         if cached is None or cached[0]!=key:
-            cached=(key,forecast_accuracy_periods(self.memory.get('temperature_errors',[]),now))
+            rows=list(self.memory.get('temperature_errors',[]))
+            for item in (self.memory.get('advisory_validation') or {}).get('completed',[]):
+                identity=item.get('identity') or []
+                if len(identity) not in (3,4) or item.get('horizon') not in (36,48):
+                    continue
+                rows.append(dict(horizon=item['horizon'],issued_at=item['issued'],actual_at=item['reported'],
+                    actual_horizon_hours=item['lead_hours'],error=item['error'],baseline_error=item.get('baseline_error'),
+                    model_version=identity[0],equipment_version=identity[1],physical_mode=identity[2],
+                    observation_cohort=identity[3] if len(identity)==4 else None,actual_temperature_basis='sensor_report',
+                    weather_known=item.get('weather_known'),schedule_known=item.get('schedule_known')))
+            cached=(key,forecast_accuracy_periods(rows,now))
             self._forecast_accuracy_cache=cached
         return cached[1]
 
@@ -478,6 +493,7 @@ class HeatingRecovery:
         self.publish('sensor.heating_controller_quality','Цикл завершено' if latest else 'Очікуємо завершення циклу',
             last_completed_cycle=latest,horizons=horizons,model_version=self.model.get('version'),
             accuracy_periods=self.forecast_accuracy_view(now),
+            observation_cohort=self.cfg.get('observation_cohort'),
             archive_health=journal.health() if journal and hasattr(journal,'health') else {},
             prospective_only=True,independent_energy_measurement=False)
 
@@ -1024,6 +1040,10 @@ class HeatingRecovery:
         self.memory['temperature_errors']=errors
         sensor=getattr(self,'temperature_quality',{});age=number(sensor.get('primary_age_seconds'))
         reported=number(sensor.get('primary_reported_at')) if 'primary_reported_at' in sensor else stamp-age if age is not None else None
+        verify=getattr(self,'independent_temperature_at',None)
+        if verify:
+            reported=verify(stamp,reported,room) if quality else None
+        cohort=getattr(self,'cfg',{}).get('observation_cohort')
         cadence=number(sensor.get('cadence_seconds')) or 3600.
         previous=self.memory.get('temperature_validation_observation') or {}
         if not isinstance(previous,dict):previous={}
@@ -1033,6 +1053,8 @@ class HeatingRecovery:
                     any(number(check.get(k)) is None for k in ('target_at','issued_at','horizon')) or
                     'model_version' not in check or 'physical_mode' not in check):
                 self.reject_validation('invalid_temperature_check',check,stamp);continue
+            if check.get('observation_cohort')!=cohort:
+                continue
             target=check['target_at']
             if quality and room is not None and reported is not None and target<=reported<=target+cadence*1.5:
                 source=check['forecast'];journal=getattr(self,'decision_journal',None)
@@ -1051,7 +1073,9 @@ class HeatingRecovery:
                     actual=before_room+(room-before_room)*(target-before)/(reported-before)
                     actual_at=target;basis='interpolated_reports'
                 if expected is not None:
+                    baseline=number(check.get('persistence_temperature'))
                     errors.append(dict(horizon=check['horizon'],issued_at=check['issued_at'],actual_at=reported,
+                        observation_cohort=cohort,baseline_error=baseline-actual if baseline is not None and basis=='sensor_report' else None,
                         model_version=check['model_version'],physical_mode=check['physical_mode'],
                         equipment_version=check.get('equipment_version'),weather_known=check.get('weather_known'),
                         schedule_known=check.get('schedule_known'),
@@ -1074,13 +1098,13 @@ class HeatingRecovery:
             if curve:
                 issued_at=number(forecast.get('issued_at')) or stamp
                 issued=dict(at=issued_at,plan_id=forecast.get('plan_id'),curve=curve,
-                    weather_complete=forecast.get('weather_complete'),model_version=self.model.get('version'))
+                    weather_complete=forecast.get('weather_complete'),model_version=self.model.get('version'),observation_cohort=cohort)
                 journal=getattr(self,'decision_journal',None)
                 if journal:
                     digest=journal.snapshot(issued,issued_at)
                     journal.append(dict(event='temperature_forecast',action='observe',forecast_snapshot_id=digest,
                         plan_id=issued['plan_id'],model_version=issued['model_version']),stamp=issued_at)
-                    candidates.append(dict(at=issued_at,snapshot_id=digest))
+                    candidates.append(dict(at=issued_at,snapshot_id=digest,observation_cohort=cohort))
                 else:candidates.append(issued)
                 if issued_at-self.memory.get('temperature_validation_issued_at',0)>=3600:
                     self.memory['temperature_validation_issued_at']=issued_at
@@ -1090,31 +1114,35 @@ class HeatingRecovery:
                         if temperature_at(curve,target) is not None:
                             self.memory['temperature_checks'].append(dict(issued_at=issued_at,target_at=target,horizon=horizon,
                                 model_version=self.model.get('version'),physical_mode=getattr(self,'cfg',{}).get('boiler_power_mode','unconfirmed'),
-                                equipment_version=self.memory.get('equipment_version',0),
+                                equipment_version=self.memory.get('equipment_version',0),observation_cohort=cohort,
+                                persistence_temperature=room if verify and reported is not None and 0<=issued_at-reported<=300 else None,
                                 weather_known=forecast.get('weather_complete'),
                                 schedule_known=forecast.get('schedule_complete'),forecast=source))
         candidates[:]=[x for x in candidates if x['at']>=stamp-36*3600]
+        eligible_forecasts=(c for c in candidates if c.get('observation_cohort')==cohort)
         cycle=heating_cycle(now,settings)
         last=self.memory.get('temperature_history_power') or {}
         if cycle and cycle['cycle_start']<=stamp<cycle['cycle_end'] and cycle['cycle_id'] not in history:
             reference=cycle['cycle_start']
-            frozen=select_temperature_forecast(candidates,reference,getattr(self,'decision_journal',None))
+            frozen=select_temperature_forecast(eligible_forecasts,reference,getattr(self,'decision_journal',None))
             history[cycle['cycle_id']]=dict(cycle_id=cycle['cycle_id'],cycle_start=reference,cycle_end=cycle['cycle_end'],
-                started_at=reference,reference_at=reference,reference_kind='window_start',start_known=False,
+                started_at=reference,reference_at=reference,reference_kind='window_start',start_known=False,observation_cohort=cohort,
                 forecast=frozen,missing_reason=None if frozen else 'Завчасний прогноз не збережено',actual=[])
         if cycle and number(power) is not None and power>=1500:
             key=cycle['cycle_id'];entry=history.get(key)
             continuous=bool(last and 0<stamp-last['at']<=45 and number(last.get('power')) is not None and last['power']>=1500)
             if entry is None and not continuous:
                 edge=bool(last and 0<stamp-last['at']<=45 and number(last.get('power')) is not None and last['power']<1500)
-                frozen=select_temperature_forecast(candidates,stamp,getattr(self,'decision_journal',None)) if edge else None
+                frozen=select_temperature_forecast(eligible_forecasts,stamp,getattr(self,'decision_journal',None)) if edge else None
                 history[key]=dict(cycle_id=key,cycle_start=cycle['cycle_start'],cycle_end=cycle['cycle_end'],
-                    started_at=stamp,start_known=edge,forecast=frozen,actual=[])
+                    started_at=stamp,start_known=edge,forecast=frozen,actual=[],observation_cohort=cohort)
             elif entry is not None and not entry.get('physical_started_at') and not continuous:
                 edge=bool(last and 0<stamp-last['at']<=45 and number(last.get('power')) is not None and last['power']<1500)
                 entry.update(physical_started_at=stamp,start_known=edge)
         self.memory['temperature_history_power']=dict(at=stamp,power=power)
         for entry in history.values():
+            if entry.get('observation_cohort')!=cohort:
+                continue
             finish=entry['started_at']+86400
             if entry.get('reference_kind')=='window_start':
                 day=datetime.fromtimestamp(entry['started_at'],now.tzinfo).date()+timedelta(days=1)

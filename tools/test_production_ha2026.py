@@ -88,7 +88,7 @@ async def exercise(directory):
     try:
         # Real OptionsFlow APIs reject assigning the platform's read-only
         # config_entry property; the options constructor must remain portable.
-        options = HeatingAIV1OptionsFlow(SimpleNamespace(options={}))
+        options = HeatingAIV1OptionsFlow(SimpleNamespace(data={}, options={}))
         assert (await options.async_step_init())["type"] == "form"
         await controller.async_start(writer=True)
         assert controller.runtime_ready

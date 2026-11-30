@@ -584,6 +584,27 @@ class ProductionTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIs(app._learning_rows[-1]["report_verified"],expected)
             self.assertEqual(app.command_ledger.calls,[])
 
+    async def test_aggregate_requires_fresh_changing_physical_witness(self):
+        with package(self.root / "package") as (component, _):
+            hass, app = self.controller(component)
+            app.climate_tz = timezone.utc
+            app.cfg.update(room="sensor.house_mean",
+                           room_dependencies=("sensor.living", "climate.boiler"))
+            for stamp, room, witness, expected in (
+                (3000., 21., 2990., False),  # startup establishes a baseline
+                (3300., 21.1, 2990., False),  # clock-only recalculation
+                (3600., 21.2, 3594., True),
+                (3640., 21.3, 3594., False),  # same physical report
+                (3900., 21.4, 3890., True),
+            ):
+                hass.rows["sensor.house_mean"] = State("sensor.house_mean", room, at=stamp)
+                hass.rows["sensor.living"] = State("sensor.living", room, at=witness)
+                hass.rows["climate.boiler"] = State("climate.boiler", "heat", at=stamp)
+                app._learning_append(dict(ts=stamp, room=room, room_valid=True, room_reported_at=stamp),
+                                     True, (), 0.)
+                self.assertIs(app._learning_rows[-1]["report_verified"], expected)
+            self.assertEqual(app.command_ledger.calls, [])
+
     async def test_room_report_subscription_is_optional_until_registry_loads(self):
         with package(self.root / "package") as (component, _):
             _,app=self.controller(component)
