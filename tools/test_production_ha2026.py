@@ -79,6 +79,65 @@ async def exercise_backup(hass, controller, directory):
     assert not old.exists()
     print("PASS: real HA backup callbacks, archive and model restored from tar; maintenance resumes after failure")
 
+    # Diagnostic on the actual Core/SecureTar writer, not a release acceptance.
+    # This probe uses synthetic JSON; no real controller state is modified.
+    # A valid old/new snapshot is safe; a short read or invalid JSON is not.
+    probe = controller.statefile.parent / "heating-ai-backup-race-probe.json"
+    staging = Path(controller.cfg["atomic_staging_dir"]) / "backup-race-probe.tmp"
+    original_gettarinfo = tarfile.TarFile.gettarinfo
+    for scenario, before, after in (
+        ("shrink", b'{"payload":"' + b'x' * 8192 + b'"}', b'{"payload":"x"}'),
+        ("growth", b'{"payload":"x"}', b'{"payload":"' + b'x' * 8192 + b'"}'),
+    ):
+        probe.write_bytes(before)
+        injected = False
+        result = None
+
+        def replace_after_stat(tar, name=None, arcname=None, fileobj=None):
+            nonlocal injected
+            info = original_gettarinfo(tar, name, arcname, fileobj)
+            if (not injected and info is not None
+                    and Path(info.name).name == probe.name):
+                staging.write_bytes(after)
+                os.replace(staging, probe)
+                injected = True
+            return info
+
+        diagnostic_id = "heatrace-" + scenario
+        diagnostic_kwargs = {**kwargs, "backup_id": diagnostic_id}
+        try:
+            with patch.object(tarfile.TarFile, "gettarinfo", replace_after_stat):
+                try:
+                    diagnostic_archive = await writer._async_create_backup(**diagnostic_kwargs)
+                except Exception as exc:
+                    if not injected:
+                        raise
+                    result = "writer_error:" + type(exc).__name__ + ":" + str(exc)
+                else:
+                    try:
+                        with tarfile.open(writer.temp_backup_dir / (diagnostic_id + ".tar")) as outer:
+                            inner = outer.extractfile(next(m for m in outer if m.name.endswith("homeassistant.tar.gz")))
+                            with tarfile.open(fileobj=io.BytesIO(inner.read()), mode="r:gz") as core:
+                                member = "data/" + str(probe.relative_to(directory))
+                                captured = core.extractfile(member).read()
+                        try:
+                            json.loads(captured)
+                        except (ValueError, UnicodeError):
+                            result = "invalid_json"
+                        else:
+                            result = ("valid_old" if captured == before else
+                                      "valid_new" if captured == after else "unexpected_contents")
+                    finally:
+                        await diagnostic_archive.release_stream()
+            assert injected, "Core backup did not exercise the targeted stat/open boundary"
+            assert result is not None
+            assert not guard.pause.is_set()
+            print("HA_BACKUP_RACE_DIAGNOSTIC", scenario, result)
+        finally:
+            probe.unlink(missing_ok=True)
+            staging.unlink(missing_ok=True)
+
+
 
 async def exercise(directory):
     from homeassistant.core import HomeAssistant
