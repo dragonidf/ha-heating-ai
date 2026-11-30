@@ -8,6 +8,7 @@ from threading import Event
 from weakref import WeakValueDictionary
 
 from .const import DOMAIN
+from .backup_generations import BackupFiles
 
 JOURNAL_DRAIN_TIMEOUT = 5
 
@@ -16,6 +17,14 @@ class BackupState:
     def __init__(self):
         self.pause = Event()
         self.controllers = WeakValueDictionary()
+        self.files = {}
+
+    def files_for(self, root, staging):
+        if staging is None:
+            return None
+        if root not in self.files:
+            self.files[root] = BackupFiles(self.pause, staging)
+        return self.files[root]
 
 
 def backup_state(hass):
@@ -30,7 +39,10 @@ async def async_pre_backup(hass):
     state = backup_state(hass)
     state.pause.set()
     try:
-        journals = []
+        if any(getattr(controller,'_backup_files',None) is None
+               for controller in tuple(state.controllers.values())):
+            raise OSError('Heating AI backup staging unavailable')
+        journals = list(state.files.values())
         for controller in tuple(state.controllers.values()):
             controller._archive_stop.set()
             journal = getattr(controller, "decision_journal", None)
@@ -50,4 +62,10 @@ async def async_pre_backup(hass):
 async def async_post_backup(hass):
     # The HA backup manager invokes post hooks also after a failed backup.
     # Normal cadence will resume maintenance; do not start a second worker.
-    backup_state(hass).pause.clear()
+    state=backup_state(hass)
+    state.pause.clear()
+    # Lazy promotion on the next normal read/write/transaction remains the
+    # recovery path if the bounded post-hook cannot complete.
+    async with asyncio.timeout(JOURNAL_DRAIN_TIMEOUT):
+        await asyncio.gather(*(hass.async_add_executor_job(storage.finish_backup)
+                               for storage in tuple(state.files.values())))

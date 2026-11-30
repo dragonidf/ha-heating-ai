@@ -839,9 +839,12 @@ def _encode(value):
     return json.dumps(value,sort_keys=True,separators=(",",":"),allow_nan=False).encode()
 
 
-def load_evidence(path):
-    with Path(path).open("rb") as stream:
-        data=stream.read(MAX_BYTES+1)
+def load_evidence(path, storage=None):
+    if storage is not None:
+        data=storage.read_bytes(path,MAX_BYTES+1)
+    else:
+        with Path(path).open("rb") as stream:
+            data=stream.read(MAX_BYTES+1)
     if len(data)>MAX_BYTES:
         raise ValueError("adaptive evidence exceeds size limit")
     record=json.loads(data)
@@ -855,11 +858,14 @@ def load_evidence(path):
     return payload
 
 
-def save_evidence(path, payload, staging_directory=None):
+def save_evidence(path, payload, staging_directory=None, storage=None):
     path=Path(path)
     raw=_encode(dict(schema=SCHEMA,sha256=sha256(_encode(payload)).hexdigest(),payload=payload))
     if len(raw)>MAX_BYTES:
         raise ValueError("adaptive evidence exceeds size limit")
+    if storage is not None:
+        storage.write_bytes(path,raw)
+        return
     temporary=None
     try:
         with NamedTemporaryFile(dir=staging_directory or path.parent,prefix=path.name+".",delete=False) as stream:
@@ -1499,18 +1505,18 @@ def rollback_reason(rows, strata):
     return None
 
 
-def run_learning(path, rows, forecasts, model, checkpoint, now, eligible, power_context=None, staging_directory=None):
+def run_learning(path, rows, forecasts, model, checkpoint, now, eligible, power_context=None, staging_directory=None, storage=None):
     """One bounded executor task; return a proposal and never touch HA state."""
     with _JOB_LOCK:
         try:
-            return _run_learning(path,rows,forecasts,model,checkpoint,now,eligible,power_context,staging_directory)
+            return _run_learning(path,rows,forecasts,model,checkpoint,now,eligible,power_context,staging_directory,storage)
         except Exception as exc:
             return dict(status="frozen",reason="learning_storage_or_data_error",fault=type(exc).__name__)
 
 
-def _run_learning(path, rows, forecasts, model, checkpoint, now, eligible, power_context=None, staging_directory=None):
+def _run_learning(path, rows, forecasts, model, checkpoint, now, eligible, power_context=None, staging_directory=None, storage=None):
     try:
-        saved=load_evidence(path)
+        saved=load_evidence(path,storage)
     except FileNotFoundError:
         saved=dict(windows=[],forecasts=[],comparisons=[],report={})
     stamp=now.timestamp()
@@ -1651,5 +1657,5 @@ def _run_learning(path, rows, forecasts, model, checkpoint, now, eligible, power
             del payload["forecasts"][:8]
         else:
             raise ValueError("learning evidence limit")
-    save_evidence(path,payload,staging_directory)
+    save_evidence(path,payload,staging_directory,storage)
     return result

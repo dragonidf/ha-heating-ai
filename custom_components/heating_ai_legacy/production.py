@@ -652,7 +652,7 @@ class NativeController(HeatingClimate):
                      eligible=power_eligible,calibrations=deepcopy(self.memory.get("power_calibrations") or {}),
                      active=deepcopy(self.memory.get("kws_forecast_profile")),
                      solar_risk=issued["solar_risk"]),
-                self.cfg.get('atomic_staging_dir'),
+                self.cfg.get('atomic_staging_dir'),getattr(self,'_backup_files',None),
                 callback=self._learning_finished,job_id=issued["id"])
         except Exception as exc:
             self._learning_job=None
@@ -879,7 +879,11 @@ class NativeController(HeatingClimate):
                 json.dump(values,stream,ensure_ascii=False,allow_nan=False)
                 stream.flush()
                 os.fsync(stream.fileno())
-            os.replace(temporary,self.statefile)
+            storage=getattr(self,'_backup_files',None)
+            if storage is not None:
+                storage.publish_staged(self.statefile,temporary)
+            else:
+                os.replace(temporary,self.statefile)
         except (OSError,TypeError,ValueError,MemoryError) as exc:
             self._learning_status.update(status="frozen",reason="model_commit_failed")
             self.log("Learning state could not be committed: %s",type(exc).__name__,level="WARNING")
@@ -2347,26 +2351,35 @@ async def async_setup_production(hass, entry):
     if missing:
         lease.close()
         raise ConfigEntryNotReady("Required original V1 entities are missing")
+    backup=backup_state(hass)
+    storage=backup.files_for(root,cfg.get('atomic_staging_dir'))
+    if storage is None and (backup.pause.is_set() or await hass.async_add_executor_job(
+            lambda: any((root/'data').glob('*.generation-*')))):
+        lease.close()
+        raise ConfigEntryNotReady('Heating AI backup generations require recovery staging')
     def open_command_ledger():
         directory = root / "command-journal"
         directory.mkdir(mode=0o700, exist_ok=True)
         boot_id = uuid4().hex
         if (directory / FILENAME).exists():
-            ledger = CriticalLedger(directory)
+            ledger = CriticalLedger(directory,backup_pause=backup.pause,staging_directory=cfg.get('atomic_staging_dir'))
         else:
             ledger = CriticalLedger(directory, owner_id=entry.data["installation_id"],
-                                    boot_id="bootstrap-"+boot_id, owner_epoch=0)
+                                    boot_id="bootstrap-"+boot_id, owner_epoch=0,
+                                    backup_pause=backup.pause,staging_directory=cfg.get('atomic_staging_dir'))
         status = ledger.claim_boot(boot_id, expected_owner_id=entry.data["installation_id"])
         return ledger, status
     try:
-        ledger, ledger_status = await hass.async_add_executor_job(open_command_ledger)
+        from functools import partial
+        open_ledger=partial(storage.attach_ledger,open_command_ledger) if storage is not None else open_command_ledger
+        ledger, ledger_status = await hass.async_add_executor_job(open_ledger)
     except BaseException:
         lease.close()
         raise
     controller = NativeController(hass, cfg)
     controller.attach_command_ledger(ledger, ledger_status)
     runtime = ProductionRuntime(controller, lease)
-    backup=backup_state(hass)
+    controller._backup_files=storage
     controller._backup_pause=backup.pause
     backup.controllers[id(controller)]=controller
 

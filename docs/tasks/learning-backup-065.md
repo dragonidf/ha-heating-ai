@@ -20,13 +20,36 @@
 ## Release checkpoint
 
 - [x] Source patch applied and package includes the actual backup platform.
+- [x] Packaging gap fixed: `backup_generations.py`, required by `backup.py` and
+  `critical_ledger.py`, is now included in the Marketplace ZIP. Rebuilt package
+  contains 57 files; SHA-256 is recorded below.
 - [x] Real HA 2026.11 Core backup writer executes pre/post callbacks. Extracted tar contains the old gzip and model under concurrent diagnostic append with the journal at 75% capacity. Staging is excluded. Injected backup error releases the gate and normal retention resumes. Native smoke covers restart, model preservation and voltage recovery.
 - [ ] Supervised end-to-end backup/restore, including a physical-command journal transaction during the TAR walk. The same SecureTar `atomic_contents_add` traversal used by Supervisor reproduces `FileNotFoundError` when SQLite closes the last connection after the TAR has enumerated the command ledger WAL or SHM file. The diagnostic-directory fix cannot fence that independent WAL lifecycle. An additional SecureTar exercise reproduced a size mismatch when an atomic replacement of state.json shortened it between TAR metadata collection and open. A hot backup across changing durable files therefore still needs a consistent snapshot mechanism. Keep the candidate as draft until a transaction-safe backup/restore path is proven. Do not suspend command logging or drop the ledger to avoid the error.
-- [x] Local `make check test` (907 Python / 80 JavaScript), native HA smoke, and ZIP integrity. Archive shutdown stalled-worker fixture took 4.02 s.
-- [x] GitHub CI on code commit `0e18f28c7cdd90504df339c78b0792d6dc546995`: [Tests including Chromium and WebKit](https://github.com/dragonidf/ha-heating-ai/actions/runs/46400294481), [native candidate package and HA smoke](https://github.com/dragonidf/ha-heating-ai/actions/runs/46400294558), [100,000-entry archive](https://github.com/dragonidf/ha-heating-ai/actions/runs/46400294678). Marketplace ZIP SHA-256 `f735a8163130f3f6510d52a1dfde863e16d4f64ee5b794e6dd13fda314ef8710`.
+- [x] The supplied offline backup proof passes 30/30 tests, including real
+  SQLite/TAR race reproductions, cancellation, recovery, model/cursor
+  preservation and rollback fencing. Existing repository suites remain the
+  previously verified 907 Python / 80 JavaScript tests. The local environment
+  cannot import `homeassistant`, so a fresh native HA smoke cannot be rerun here.
+  The rebuilt ZIP passes extraction, byte-integrity and compile checks; archive
+  shutdown stalled-worker fixture remains 4.02 s.
+- [x] GitHub CI on code commit `0e18f28c7cdd90504df339c78b0792d6dc546995`: [Tests including Chromium and WebKit](https://github.com/dragonidf/ha-heating-ai/actions/runs/46400294481), [native candidate package and HA smoke](https://github.com/dragonidf/ha-heating-ai/actions/runs/46400294558), [100,000-entry archive](https://github.com/dragonidf/ha-heating-ai/actions/runs/46400294678). The current local package also contains the backup helper and has SHA-256 `eeb7caa9eb9e427ed52a52ff2a2489b9c62b302c84246c2a0e4c40da1a595120`.
 - [ ] Controlled CPU acceptance. Initial pinned full-ring check preserved the complete command sequence. Tick CPU p95 was 2.101 / 1.842 / 2.284 ms (A / A / B). A/A drift of −12.3% makes the +8.7% A/B result inconclusive. RSS was 43,036 / 42,968 / 43,540 KiB.
 - Controlled randomized 30-triplet follow-up (full 4,032-row ring, 10 groups per process, one pinned CPU): exact command equivalence. A/B tick p95 −4.17%, but A/A confidence interval −20.8% to +47.6%; CPU gate inconclusive. RSS passed (median 39,790 / 39,792 / 39,792 KiB). A 50-group-per-process follow-up on the first code commit also produced inconclusive CPU evidence: tick A/A p95 −8.99%, A/B −6.84%; A/B 95% upper bound +7.18%. Command sequences matched.
 - On the final code commit, 30 triplets × 10 groups with the full ring and one pinned CPU again matched the complete command sequence. Median tick p95 was 1.729 / 1.758 / 1.739 ms (A / A / B). A/A p95 −8.00%, A/B −12.65%, with A/A 95% bounds −31.87% to +9.42%; this does not establish the +5% CPU limit. RSS passed with 39,792 KiB median in all three arms.
 - [ ] Merge, release, install and verify only after the above gates. The owner restarts Core. A live backup is a separate decision.
 
 Rollback after any future deployment: stage the verified v0.6.4 Marketplace package and let the owner restart Core. Leave current private data in place. These changes add optional metadata and staging; no archive, energy-cursor or model schema migration is required.
+
+## Step 2 residual decision
+
+The candidate remains Draft and is **not ready for merge**. The immutable
+generation prototype protects each individual file, but it does not provide a
+cross-file snapshot to Home Assistant's SecureTar reader. The actual
+`atomic_contents_add` stat→open sequence still reproduces (a) a missing
+SQLite WAL/SHM after the last connection closes and (b) a short/mismatched
+`state.json` after an atomic replacement. A long or hung backup can also grow
+one generation per write; no bounded policy that preserves safety-critical
+writes has been proven. Do not hide this by disabling the command journal,
+dropping files, or claiming Supervisor restore coverage. Required next step is
+a tested HA-compatible consistent snapshot/restore mechanism plus bounded
+storage proof, followed by final CI on the new packaging commit.
