@@ -180,7 +180,7 @@ def main() -> None:
         folder = Path(temp)
         archive = folder / "carrier.zip"
         summary = build(archive)
-        assert summary["files"] == 55
+        assert summary["files"] == 56
         with zipfile.ZipFile(archive) as package:
             assert not any(name.startswith("legacy_app/") for name in package.namelist())
         target = folder / "isolated" / "custom_components" / "heating_ai_legacy"

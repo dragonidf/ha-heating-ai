@@ -140,7 +140,9 @@ class HeatingClimate(HeatingRecovery,Hass):
                         'temperature_validation_observation', 'temperature_validation_issued_at',
                         'thermostat_bias_at', 'room_source_check', 'weather_residual', 'floor_observer'):
                 self.memory.pop(key, None)
-        self.decision_journal=DecisionJournal(self.directory)
+        self.decision_journal=DecisionJournal(self.directory,
+            backup_pause=getattr(self,'_backup_pause',None),
+            staging_directory=self.cfg.get('atomic_staging_dir'))
         self.run_every(self.verify_decision_history,self.datetime()+timedelta(seconds=420),600)
         self.memory.pop('morning_observation',None)  # no integration across restart gaps
         # Unobserved downtime invalidates prospective error validation.
