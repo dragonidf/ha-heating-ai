@@ -88,6 +88,8 @@ async def exercise_backup(hass, controller, directory):
     for scenario, before, after in (
         ("shrink", b'{"payload":"' + b'x' * 8192 + b'"}', b'{"payload":"x"}'),
         ("growth", b'{"payload":"x"}', b'{"payload":"' + b'x' * 8192 + b'"}'),
+        ("fixed_size", b'{"payload":"x"}'.ljust(16384),
+         (b'{"payload":"' + b'x' * 8192 + b'"}').ljust(16384)),
     ):
         probe.write_bytes(before)
         injected = False
@@ -133,10 +135,55 @@ async def exercise_backup(hass, controller, directory):
             assert result is not None
             assert not guard.pause.is_set()
             print("HA_BACKUP_RACE_DIAGNOSTIC", scenario, result)
+            if scenario == "fixed_size":
+                assert result in ("valid_old", "valid_new"), result
         finally:
             probe.unlink(missing_ok=True)
             staging.unlink(missing_ok=True)
 
+
+
+    # Exercise actual Core cancellation while its executor still owns the
+    # backup reader. No production controller state or external devices used.
+    from threading import Event
+    entered = asyncio.Event()
+    finished = asyncio.Event()
+    release = Event()
+    loop = asyncio.get_running_loop()
+
+    def blocked_generate(*args, **kwargs):
+        loop.call_soon_threadsafe(entered.set)
+        try:
+            if not release.wait(10):
+                raise TimeoutError("diagnostic release not signalled")
+            return original(*args, **kwargs)
+        finally:
+            loop.call_soon_threadsafe(finished.set)
+
+    cancellation_kwargs = {**kwargs, "backup_id": "heatrace-cancel"}
+    with patch.object(writer, "_mkdir_and_generate_backup_contents", side_effect=blocked_generate):
+        task = asyncio.create_task(writer._async_create_backup(**cancellation_kwargs))
+        try:
+            await asyncio.wait_for(entered.wait(), timeout=5)
+            assert guard.pause.is_set()
+            task.cancel()
+            done, _ = await asyncio.wait({task}, timeout=0.25)
+            early_return = bool(done) and not finished.is_set()
+            early_unpause = not guard.pause.is_set() and not finished.is_set()
+            print("HA_BACKUP_CANCEL_DIAGNOSTIC", "early_return", early_return,
+                  "early_unpause", early_unpause)
+        finally:
+            release.set()
+            try:
+                await asyncio.wait_for(finished.wait(), timeout=15)
+            finally:
+                try:
+                    result = await asyncio.wait_for(task, timeout=15)
+                except asyncio.CancelledError:
+                    pass
+                else:
+                    await result.release_stream()
+    assert not guard.pause.is_set()
 
 
 async def exercise(directory):
