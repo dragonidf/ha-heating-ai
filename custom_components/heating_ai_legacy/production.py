@@ -104,6 +104,7 @@ class NativeController(HeatingClimate):
         self._learning_generation = 0
         self._power_learning_generation = 0
         self._learning_current_ok = False
+        self._learning_current_reasons = ()
         self._learning_job = None
         self._auto_previous = None
         self._auto_interval = None
@@ -120,6 +121,7 @@ class NativeController(HeatingClimate):
             self._learning_tick(power, fire, source, quality, before, gap)
         except Exception as exc:
             self._learning_breaks.add("capture_error")
+            self._learning_current_reasons=('capture_error',)
             self._learning_current_ok = False
             self._learning_generation += 1
             self._power_learning_generation += 1
@@ -249,8 +251,14 @@ class NativeController(HeatingClimate):
             reasons.add("equipment_not_ready")
             if equipment.get("reason") != "kws_link_unknown":
                 self._learning_fit_invalid = True
-        if not quality or source != "Вітальня":
-            reasons.add("unavailable_physical_input")
+        thermal_reasons=getattr(self,'_learning_input_reasons',None)
+        if thermal_reasons is None:
+            # Compatibility for direct callers/fixtures without tick_inner.
+            if not quality or source != 'Вітальня':reasons.add('unavailable_physical_input')
+        else:
+            reasons.update(thermal_reasons)
+            if power is None or number(power) is None or not 0<=number(power)<=10.5:
+                reasons.add('unavailable_physical_input')
         if self._learning_zero_now and not getattr(self,"_learning_thermal_inputs_ok",False):
             reasons.add("unavailable_thermal_input")
         if (self.memory.get("room_source_check") or {}).get("status") in ("pending","room_source_disagreement"):
@@ -273,6 +281,7 @@ class NativeController(HeatingClimate):
             reasons.add("temporary_fallback")
         if (number(fire) or 0.)>.2 or self.memory.get("fire_phase")=="Датчик недоступний":
             reasons.add("fireplace")
+        self._learning_current_reasons=tuple(sorted(reasons))
         self._learning_current_ok = not reasons
         if reasons:
             self._learning_generation += 1
@@ -2204,7 +2213,8 @@ class NativeController(HeatingClimate):
                                                              now,days)
                              for days,_ in learning.DRIFT_LIMITS},
                 rejection_counts=report.get("rejection_counts",{}),
-                current_reasons=report.get("current_reasons",[]),
+                current_reasons=list(self._learning_current_reasons),
+                last_analysis_reasons=report.get('current_reasons',[]),
                 analysis_status=report.get("analysis_status","pending"),
                 analysis_blockers=report.get("analysis_blockers",[]),
                 parameter_support=report.get("parameter_support",{}),

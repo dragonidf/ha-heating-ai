@@ -111,6 +111,19 @@ class QATruthfulnessTests(unittest.TestCase):
             app.memory['thermostat_bias_at']=(at-timedelta(days=2)).timestamp()
             self.assertIsNone(app.source_temperature()[0])
 
+    def test_derived_bias_is_not_used_after_restoring_imported_room_source(self):
+        app = HeatingClimate()
+        at = datetime(2026, 11, 14, 14, tzinfo=ZoneInfo('Europe/Kyiv'))
+        app.cfg = dict(room='room', thermostat='thermostat')
+        app.memory = dict(thermostat_bias=.5, thermostat_bias_at=at.timestamp(),
+                          thermostat_bias_cohort='derived')
+        app.val = lambda key, **kwargs: None if key == 'room' else 22.5
+        app.raw = lambda *args, **kwargs: 'heat'
+        app.get_state = lambda entity, **kwargs: dict(
+            state='unavailable' if entity == 'room' else 'heat', last_reported=at.isoformat())
+        with patch('heating_climate.time.time', return_value=at.timestamp()):
+            self.assertIsNone(app.source_temperature()[0])
+
     def test_T01_four_hour_missing_room_uses_bias_until_fresh_disagreement(self):
         app=HeatingClimate();at=datetime(2026,11,14,14,tzinfo=ZoneInfo('Europe/Kyiv'));stamp=at.timestamp()
         app.cfg=dict(room='room',room_max_age=14400,thermostat='thermostat')
