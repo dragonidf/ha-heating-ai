@@ -34,6 +34,7 @@ from .native_controller.heating_ui import system_fields
 from .native_controller.heating_recovery import wire_values
 from .native_voltage import VoltageGuard, select_phase_voltages
 from .production_migration import load_installation
+from .source_mapping import with_source_metadata
 from .const import DOMAIN, SOURCE_HINTS
 from .critical_ledger import CriticalLedger, LedgerConflict, FILENAME
 from .kws_readiness import KWSReadiness, KWSRestorePolicy
@@ -340,6 +341,56 @@ class NativeController(HeatingClimate):
         self._handles[uuid4().hex] = async_dispatcher_connect(
             self.hass,f"tuya_entry_update_{device}",room_report)
 
+    def source_temperature(self):
+        # Re-check the small set of template definitions before using a derived
+        # source. An edit after approval takes effect only after revalidation.
+        for entry_id, expected in self.cfg.get("observation_templates", {}).items():
+            entry = self.hass.config_entries.async_get_entry(entry_id)
+            if entry is not None:
+                options = entry.options
+                if (options.get("state", entry.data.get("state")),
+                        (options.get("additional_options", entry.data.get("additional_options")) or {}).get("availability")) == expected:
+                    continue
+            self.temperature_quality = dict(primary_status="unknown", primary_usable=False,
+                                            backup_usable=False)
+            return None, "Джерело потребує повторної перевірки", None, None
+        return super().source_temperature()
+
+    def independent_temperature_at(self, stamp, reported, room):
+        """A derived value needs a new physical report near its own state change."""
+        entity = self.cfg.get("room")
+        record = self.raw("room", attribute="all") or {}
+        if reported is None or number(record.get("state")) != room or room is None:
+            return None
+
+        def changed_at(state):
+            try:
+                return datetime.fromisoformat(state["last_changed"]).timestamp()
+            except (KeyError, TypeError, ValueError):
+                return None
+
+        observed = changed_at(record)
+        direct = self._learning_room_report
+        if direct and direct[0] == entity and abs(reported-direct[2]) <= 5 and 0 <= stamp-direct[1] <= 300:
+            return direct[1]
+        if observed is None or not 0 <= stamp-observed <= 300 or observed > reported:
+            return None
+        dependencies = self.cfg.get("room_dependencies", (entity,))
+        if dependencies == (entity,):
+            return observed
+        # Thermostat last_changed can be our own command. Only physical
+        # temperature sensors can witness a new aggregate observation.
+        witnesses = []
+        for dependency in dependencies:
+            if not dependency.startswith("sensor."):
+                continue
+            state = self.get_state(dependency, attribute="all") or {}
+            witness = changed_at(state)
+            if (witness is not None and 0 <= observed-witness <= 70
+                    and number(state.get("state")) is not None):
+                witnesses.append(witness)
+        return max(witnesses, default=None)
+
     def _learning_append(self, row, voltage, reasons, interval_kw):
         fields = ("ts","room","return","outside","power","fire","source","room_valid",
             "room_reported_at","power_source","power_quality","power_estimated","voltage_qualified",
@@ -369,27 +420,19 @@ class NativeController(HeatingClimate):
             compact["manual_measurement_id"] = manual["started_at"]
         record = self.raw("room", attribute="all") or {}
         entity = self.cfg.get("room")
-        try:
-            observed = datetime.fromisoformat(record["last_changed"]).timestamp()
-        except (KeyError,ValueError,TypeError):
-            observed = None
         reported = number(row.get("room_reported_at"))
-        source_report = self._learning_room_report
-        direct = bool(source_report and source_report[0]==entity and reported is not None
-                      and abs(reported-source_report[2])<=5 and 0<=stamp-source_report[1]<=300)
-        if direct:
-            observed = source_report[1]
         temperature = number(record.get("state"))
+        observed = self.independent_temperature_at(stamp, reported, temperature)
         source_changed = entity != self._learning_room_entity
         if source_changed:
             self._learning_room_entity = entity
             self._learning_epoch = uuid4().hex
             self._learning_last_report = observed or 0.
             self._learning_last_value = temperature
-        verified = (temperature is not None and (direct or temperature!=self._learning_last_value)
-                    and observed is not None and reported is not None and observed<=reported<=stamp
-                    and observed>self._learning_last_report and 0<=stamp-observed<=300
-                    and temperature==number(row.get("room"))
+        direct = bool(self._learning_room_report and observed == self._learning_room_report[1])
+        verified = (observed is not None and observed > self._learning_last_report
+                    and (direct or temperature != self._learning_last_value)
+                    and temperature == number(row.get("room"))
                     and row.get("room_valid") is True)
         if verified:
             self._learning_last_report = observed
@@ -428,8 +471,10 @@ class NativeController(HeatingClimate):
             self._monitor_learning(observed)
 
     def _advisory_identity(self):
-        return [self.model.get("version"),self.memory.get("equipment_version",0),
-                self.cfg.get("boiler_power_mode","unconfirmed")]
+        identity = [self.model.get("version"),self.memory.get("equipment_version",0),
+                    self.cfg.get("boiler_power_mode","unconfirmed")]
+        cohort = self.cfg.get("observation_cohort")
+        return [*identity, cohort] if cohort else identity
 
     def advisory_validation_view(self):
         # The ledger is replaced, never mutated, by advisory_validation_update.
@@ -449,13 +494,19 @@ class NativeController(HeatingClimate):
         return result
 
     def remember_advisory_outlook(self, now, outlook):
+        stamp=now.timestamp()
+        quality=getattr(self,"temperature_quality",{})
+        room=self.val("room")
+        observed=self.independent_temperature_at(stamp,quality.get("primary_reported_at"),room)
         self.memory["advisory_validation"]=learning.advisory_validation_update(
-            self.memory.get("advisory_validation"),now.timestamp(),self._advisory_identity(),outlook=outlook)
+            self.memory.get("advisory_validation"),stamp,self._advisory_identity(),outlook=outlook,
+            persistence_temperature=room if observed is not None else None)
 
     def _monitor_learning(self, reported):
         checkpoint=self.memory.get("online_learning") or {}
         monitoring=checkpoint.get("monitoring")
-        if (not monitoring or monitoring["version"]!=self.model.get("version")
+        if (not monitoring or monitoring.get("observation_cohort")!=self.cfg.get("observation_cohort")
+                or monitoring["version"]!=self.model.get("version")
                 or not (self._power_learning_eligible() if monitoring.get("auto_power_only")
                         else self._learning_eligible())):
             return
@@ -580,7 +631,9 @@ class NativeController(HeatingClimate):
         self._learning_job=issued
         self._learning_status.update(status="evaluating",reason="scheduled_evaluation")
         try:
-            self.submit_to_executor(learning.run_learning,self.directory/"online_learning_house_loss.json",
+            cohort = self.cfg.get("observation_cohort")
+            evidence_name = f"online_learning_house_loss-{cohort}.json" if cohort else "online_learning_house_loss.json"
+            self.submit_to_executor(learning.run_learning,self.directory/evidence_name,
                 tuple(self._learning_rows),tuple(self._learning_forecasts),issued["model"],
                 deepcopy(self.memory.get("online_learning") or {}),now,eligible,
                 dict(mode=self.cfg.get("boiler_power_mode","unconfirmed"),equipment=issued["equipment"],
@@ -634,10 +687,10 @@ class NativeController(HeatingClimate):
     def active_solar_risk_certificate(self):
         checkpoint=self.memory.get("online_learning") or {}
         certificate=checkpoint.get("solar_risk_candidate") or {}
-        identity=[self.model.get("version"),self.memory.get("equipment_version",0),
-                  self.cfg.get("boiler_power_mode","unconfirmed")]
+        identity=self._advisory_identity()[:3]
         coefficient=number(certificate.get("coefficient"))
-        if (certificate.get("identity")==identity and certificate.get("status")=="holdout_passed"
+        if (certificate.get("observation_cohort")==self.cfg.get("observation_cohort")
+                and certificate.get("identity")==identity and certificate.get("status")=="holdout_passed"
                 and type(certificate.get("comfort_credit")) is bool
                 and number(certificate.get("stored_at")) is not None
                 and certificate["stored_at"]>=checkpoint.get("evidence_after",0)
@@ -664,12 +717,12 @@ class NativeController(HeatingClimate):
             return
         checkpoint=self.memory.setdefault("online_learning",{})
         old=checkpoint.get("solar_risk_candidate")
-        if old and (old.get("holdout_end",0)>=solar.get("holdout_end",0)
+        if old and old.get("observation_cohort")==self.cfg.get("observation_cohort") and (old.get("holdout_end",0)>=solar.get("holdout_end",0)
                     or self.now().timestamp()<old.get("nominal_frozen_until",0)
                     or old.get("nominal_revoked_at",0)>=solar.get("holdout_end",0)):
             return
         checkpoint["solar_risk_candidate"]={**solar,"comfort_credit":False,
-            "stored_at":self.now().timestamp()}
+            "observation_cohort":self.cfg.get("observation_cohort"),"stored_at":self.now().timestamp()}
         try:
             self.save()
         except (OSError,TypeError,ValueError,MemoryError):
@@ -751,6 +804,7 @@ class NativeController(HeatingClimate):
                 "daily_baseline":old,"prior_model":old,"fingerprint":result["evidence_fingerprint"],
                 "restored_learning_success":deepcopy(self.memory.get("learning_success")),
                 "monitoring":dict(version=version,at=now.timestamp(),strata=result["evidence"]["strata"],
+                                  observation_cohort=self.cfg.get("observation_cohort"),
                                   auto_power_only=bool(auto_power_only)),
                 "metrics":result["metrics"],"last_successful_learning":now.isoformat(),
                 "previous_plan_id":(self.memory.get("plan_reference") or {}).get("plan_id"),
@@ -2231,6 +2285,10 @@ async def async_setup_production(hass, entry):
         raise ValueError("Invalid private installation identity")
     root = Path(hass.config.path("heating_ai_v1", entry.data["installation_id"]))
     cfg, report = await hass.async_add_executor_job(load_installation, root)
+    try:
+        cfg = with_source_metadata(hass, cfg, entry.options)
+    except ValueError as exc:
+        raise ConfigEntryNotReady("Cannot verify the configured observation sources") from exc
     if source_writer_active(hass):
         raise ConfigEntryNotReady("Previous V1 still publishes its heartbeat; stop its app before handoff")
     def acquire():

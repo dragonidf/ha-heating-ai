@@ -394,7 +394,7 @@ def build_observation_windows(samples, tz):
                 idle_minutes=sum(w["idle"] for w in windows)/60)
 
 
-def advisory_validation_update(previous, stamp, identity, *, outlook=None, report=None):
+def advisory_validation_update(previous, stamp, identity, *, outlook=None, report=None, persistence_temperature=None):
     """Small separate prospective ledger, no archive snapshots or fit input.
 
     Issue at most every six hours. Compare a real independent room report
@@ -417,13 +417,15 @@ def advisory_validation_update(previous, stamp, identity, *, outlook=None, repor
     for p in pending:
         due=p["due"];h=str(p["horizon"])
         # A qualified report may arrive at the next existing sample tick.
-        if (observed is not None and actual is not None and due-1800<=observed<=due
+        if (p["identity"]==list(identity) and observed is not None and actual is not None and due-1800<=observed<=due
                 and observed>p["issued"] and observed<=stamp):
             left,right=p["bracket"]
             if left[0]<=observed<=right[0] and right[0]>left[0]:
                 expected=left[1]+(right[1]-left[1])*(observed-left[0])/(right[0]-left[0])
+                baseline=number(p.get("persistence_temperature"))
                 completed.append({k:p[k] for k in ("issued","horizon","identity","basis","weather_known","schedule_known")}
-                    |dict(reported=observed,error=expected-actual,lead_hours=(observed-p["issued"])/3600))
+                    |dict(reported=observed,error=expected-actual,lead_hours=(observed-p["issued"])/3600,
+                          baseline_error=baseline-actual if baseline is not None else None))
                 continue
         if stamp>due+REPORT_ALIGNMENT_SECONDS:
             expired[h]=expired.get(h,0)+1
@@ -443,7 +445,7 @@ def advisory_validation_update(previous, stamp, identity, *, outlook=None, repor
                 continue
             covered=[p for p in curve if p["ts"]<=due]
             added.append(dict(issued=stamp,due=due,horizon=h,identity=list(identity),
-                basis=right["basis"],weather_known=all(p.get("weather_known") is True for p in covered),
+                basis=right["basis"],persistence_temperature=persistence_temperature,weather_known=all(p.get("weather_known") is True for p in covered),
                 schedule_known=all(p.get("schedule_known") is True for p in covered),
                 bracket=[[p["ts"],p["temperature"]] for p in (left,right)]))
         if added:

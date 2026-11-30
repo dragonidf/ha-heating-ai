@@ -850,3 +850,14 @@ main .overview .hero button,main .overview .heat-sources button,main .overview .
 
 /* Circulation is already labelled immediately above the mode chips. */
 .heat-sources .source-fan-modes{margin-top:3px}
+
+/* Compact model history, no additional chart library. */
+.model-accuracy svg{display:block;width:100%;height:auto;max-height:290px}
+.accuracy-legend{display:flex;gap:12px;flex-wrap:wrap;font-size:12px;color:var(--secondary-text-color)}
+.accuracy-points{display:grid;grid-template-columns:repeat(7,minmax(0,1fr));gap:5px;margin-top:10px}
+.accuracy-points>div{display:flex;flex-direction:column;gap:4px;padding:6px;text-align:center;border-radius:8px;background:var(--secondary-background-color)}
+.accuracy-points small{font-size:10px;color:var(--secondary-text-color)}
+.accuracy-points strong{font-size:16px;font-variant-numeric:tabular-nums}
+@media(max-width:520px){.accuracy-points{grid-template-columns:repeat(4,minmax(0,1fr))}.accuracy-points>div{padding:5px}.accuracy-points small{font-size:10px}}
+
+.model-status-head{display:flex;gap:.5rem;align-items:baseline;justify-content:space-between;flex-wrap:wrap}

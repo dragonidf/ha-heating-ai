@@ -316,7 +316,17 @@ def check_compact_tabs(page):
     assert page.evaluate('calls.at(-1).data.value')==65
     page.evaluate('calls=[];panel.hass=mockHass')
     page.locator('nav [data-tab="model"]').click()
-    assert page.locator('.model-page .model-stats .compact-metric').count()==4
+    assert page.locator('.model-page .model-status-new .compact-metric').count()==4
+    assert page.locator(".model-accuracy svg").is_visible()
+    original_size = page.viewport_size
+    for scheme in ("light", "dark"):
+        page.emulate_media(color_scheme=scheme)
+        for width in (320, 1440):
+            page.set_viewport_size({"width": width, "height": 900})
+            assert page.locator(".model-accuracy svg").is_visible()
+            assert page.evaluate("document.documentElement.scrollWidth<=innerWidth")
+    page.emulate_media(color_scheme="light")
+    page.set_viewport_size(original_size)
     page.locator('.model-tools>summary').click()
     assert page.locator('.modulation-details').get_attribute('open') is None
     page.locator('.modulation-details>summary').click()
@@ -490,7 +500,7 @@ def check_equipment(page):
     page.evaluate('panel.hass=mockHass')
     page.locator('nav [data-tab="settings"]').click()
     headings=page.locator('.settings-grid>.card h2').all_text_contents()
-    assert headings==['Керування опаленням','Комфорт','Години нагріву','Циркуляція','Котел'],headings
+    assert headings==['Керування опаленням','Комфорт','Джерела даних','Години нагріву','Циркуляція','Котел'],headings
     page.locator('.additional-settings>summary').click()
     assert page.locator('[data-system-key="floor_air"]').evaluate('el=>el.validity.stepMismatch')
     page.evaluate("mockHass.states={...mockHass.states,'switch.recuperator':{state:'on',attributes:{friendly_name:'Рекуператор вітальні'}},'fan.bath':{state:'unavailable',attributes:{friendly_name:'Витяжка ванної'}}};panel.hass={...mockHass}")

@@ -132,6 +132,14 @@ class HeatingClimate(HeatingRecovery,Hass):
         self.memory=self.load_state()
         self.migrate_equipment_state()
         self.model=self.memory.get("model",dict(DEFAULT_MODEL))
+        cohort = self.cfg.get('observation_cohort')
+        if self.memory.get('observation_cohort') != cohort:
+            self.memory['observation_cohort'] = cohort
+            # A pending comparison or cached plan cannot span a source change.
+            for key in ('plan_reference', 'planned_heat_segments', 'temperature_checks',
+                        'temperature_validation_observation', 'temperature_validation_issued_at',
+                        'thermostat_bias_at', 'room_source_check', 'weather_residual', 'floor_observer'):
+                self.memory.pop(key, None)
         self.decision_journal=DecisionJournal(self.directory)
         self.run_every(self.verify_decision_history,self.datetime()+timedelta(seconds=420),600)
         self.memory.pop('morning_observation',None)  # no integration across restart gaps
@@ -862,7 +870,11 @@ class HeatingClimate(HeatingRecovery,Hass):
               callable(getattr(self,'render_template',None)))
         readings=self.live_source_snapshot(stamp) if live else {}
         if stamp-getattr(self,'room_limits_at',0)>3600 or not hasattr(self,'room_limits'):
-            self.room_limits=room_reporting_limits(getattr(self,'samples',[]),self.cfg.get('room_max_age',14400));self.room_limits_at=stamp
+            cohort=self.cfg.get('observation_cohort')
+            room_samples=getattr(self,'samples',[])
+            if self.cfg.get('original_room'):
+                room_samples=[r for r in room_samples if r.get('observation_cohort')==cohort]
+            self.room_limits=room_reporting_limits(room_samples,self.cfg.get('room_max_age',14400));self.room_limits_at=stamp
         def age(entity):
             if live:
                 reported=number((readings.get(entity) or {}).get('at'))
@@ -930,6 +942,7 @@ class HeatingClimate(HeatingRecovery,Hass):
         prior=self.samples[-1] if self.samples else None
         row['return_slope_c_per_hour']=((probe-prior['return'])*3600/(stamp-prior['ts']) if prior and probe is not None and number(prior.get('return')) is not None and stamp>prior['ts'] else None)
         self.stage_totals={}
+        row['observation_cohort']=self.cfg.get('observation_cohort')
         row['floor_estimate']=(self.memory.get('floor_observer') or {}).get('estimate')
         row['daylight_weight']=daylight(self.now(),getattr(self,'solar_geometry',{}))
         row['astronomy_valid']=bool(getattr(self,'solar_geometry',{}))
@@ -2007,7 +2020,7 @@ class HeatingClimate(HeatingRecovery,Hass):
                      friendly_name="Клімат — оцінка інерційного піку",unit_of_measurement="°C",
                      device_class="temperature",validated=accuracy_confirmed and not environment_quality['degraded'],
                      upper_risk_peak=round(upper_peak,2) if upper_peak is not None else None,
-                     room_source_check=room_check['status'])
+                     room_source_check=room_check['status'],primary_entity=self.cfg.get('room'))
         if forecast:self.memory['plan_execution'].update(
             status='advisory' if action in ('observe','release') else 'fallback' if action=='fallback' else 'intended',
             intended_action=action)
