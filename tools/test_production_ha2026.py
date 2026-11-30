@@ -2,6 +2,10 @@
 from __future__ import annotations
 
 import asyncio
+import gzip
+import io
+import os
+import tarfile
 import json
 from pathlib import Path
 import sys
@@ -11,6 +15,175 @@ import zipfile
 from unittest.mock import patch
 
 from build_marketplace import build, ROOT
+
+
+async def exercise_backup(hass, controller, directory):
+    """Use Core's real backup writer; restore representative private files locally."""
+    from homeassistant.components.backup.manager import BackupManager, CoreBackupReaderWriter, DATA_MANAGER
+    from custom_components.heating_ai_legacy import backup
+
+    writer = CoreBackupReaderWriter(hass)
+    manager = BackupManager(hass, writer)
+    hass.data[DATA_MANAGER] = manager
+    await manager._add_platform(hass, "heating_ai_legacy", backup)
+    guard = backup.backup_state(hass)
+    guard.controllers[id(controller)] = controller
+    journal = controller.decision_journal
+    journal.directory.mkdir(exist_ok=True)
+    assert journal._backup_pause is guard.pause
+    (Path(controller.cfg["atomic_staging_dir"]) / "pending.tmp").write_text("test staging")
+    journal.auto_capacity = False
+    journal.max_bytes = 20_000
+    past = time.time() - 20 * 86400
+    old = journal.directory / "backup-regression.json.gz"
+    old.write_bytes(gzip.compress(b'{"test":true}'))
+    os.utime(old, (past, past))
+    (journal.directory / "recent.log.jsonl").write_bytes(b' ' * 15_000)
+    journal.used_bytes = None
+    gate_hit = False
+    original = writer._mkdir_and_generate_backup_contents
+
+    def generate(*args):
+        nonlocal gate_hit
+        gate_hit = guard.pause.is_set()
+        # Rotate would remove the input file while the backup walks it.
+        journal.append({"reason": "during backup"}, snapshot={"synthetic": True}, stamp=time.time())
+        return original(*args)
+
+    kwargs = dict(agent_ids=[], backup_id="heating065", backup_name="Heating smoke",
+                  extra_metadata={}, include_database=False, date_str="2026-11-30T00:00:00+00:00",
+                  on_progress=lambda event: None, password=None)
+    with patch.object(writer, "_mkdir_and_generate_backup_contents", side_effect=generate):
+        archive = await writer._async_create_backup(**kwargs)
+    assert gate_hit and old.is_file() and not guard.pause.is_set()
+    archive_path = writer.temp_backup_dir / "heating065.tar"
+    with tarfile.open(archive_path) as outer:
+        inner = outer.extractfile(next(m for m in outer if m.name.endswith("homeassistant.tar.gz")))
+        with tarfile.open(fileobj=io.BytesIO(inner.read()), mode="r:gz") as core:
+            restored = {m.name: core.extractfile(m).read() for m in core if m.isfile()}
+    assert gzip.decompress(restored["data/" + str(old.relative_to(directory))]) == b'{"test":true}'
+    state_path = "data/" + str(controller.statefile.relative_to(directory))
+    assert json.loads(restored[state_path])["model"] == controller.model
+    assert not any(name.startswith("data/.cache/heating-ai/") for name in restored)
+    await archive.release_stream()
+
+    with patch.object(writer, "_mkdir_and_generate_backup_contents", side_effect=OSError("simulated disk failure")):
+        try:
+            await writer._async_create_backup(**kwargs)
+        except Exception as exc:
+            assert "simulated disk failure" in str(exc)
+        else:
+            raise AssertionError("Expected backup failure")
+    assert not guard.pause.is_set()
+    journal.append({"reason": "after backup"}, stamp=time.time())
+    assert not old.exists()
+    print("PASS: real HA backup callbacks, archive and model restored from tar; maintenance resumes after failure")
+
+    # Diagnostic on the actual Core/SecureTar writer, not a release acceptance.
+    # This probe uses synthetic JSON; no real controller state is modified.
+    # A valid old/new snapshot is safe; a short read or invalid JSON is not.
+    probe = controller.statefile.parent / "heating-ai-backup-race-probe.json"
+    staging = Path(controller.cfg["atomic_staging_dir"]) / "backup-race-probe.tmp"
+    original_gettarinfo = tarfile.TarFile.gettarinfo
+    for scenario, before, after in (
+        ("shrink", b'{"payload":"' + b'x' * 8192 + b'"}', b'{"payload":"x"}'),
+        ("growth", b'{"payload":"x"}', b'{"payload":"' + b'x' * 8192 + b'"}'),
+        ("fixed_size", b'{"payload":"x"}'.ljust(16384),
+         (b'{"payload":"' + b'x' * 8192 + b'"}').ljust(16384)),
+    ):
+        probe.write_bytes(before)
+        injected = False
+        result = None
+
+        def replace_after_stat(tar, name=None, arcname=None, fileobj=None):
+            nonlocal injected
+            info = original_gettarinfo(tar, name, arcname, fileobj)
+            if (not injected and info is not None
+                    and Path(info.name).name == probe.name):
+                staging.write_bytes(after)
+                os.replace(staging, probe)
+                injected = True
+            return info
+
+        diagnostic_id = "heatrace-" + scenario
+        diagnostic_kwargs = {**kwargs, "backup_id": diagnostic_id}
+        try:
+            with patch.object(tarfile.TarFile, "gettarinfo", replace_after_stat):
+                try:
+                    diagnostic_archive = await writer._async_create_backup(**diagnostic_kwargs)
+                except Exception as exc:
+                    if not injected:
+                        raise
+                    result = "writer_error:" + type(exc).__name__ + ":" + str(exc)
+                else:
+                    try:
+                        with tarfile.open(writer.temp_backup_dir / (diagnostic_id + ".tar")) as outer:
+                            inner = outer.extractfile(next(m for m in outer if m.name.endswith("homeassistant.tar.gz")))
+                            with tarfile.open(fileobj=io.BytesIO(inner.read()), mode="r:gz") as core:
+                                member = "data/" + str(probe.relative_to(directory))
+                                captured = core.extractfile(member).read()
+                        try:
+                            json.loads(captured)
+                        except (ValueError, UnicodeError):
+                            result = "invalid_json"
+                        else:
+                            result = ("valid_old" if captured == before else
+                                      "valid_new" if captured == after else "unexpected_contents")
+                    finally:
+                        await diagnostic_archive.release_stream()
+            assert injected, "Core backup did not exercise the targeted stat/open boundary"
+            assert result is not None
+            assert not guard.pause.is_set()
+            print("HA_BACKUP_RACE_DIAGNOSTIC", scenario, result)
+            if scenario == "fixed_size":
+                assert result in ("valid_old", "valid_new"), result
+        finally:
+            probe.unlink(missing_ok=True)
+            staging.unlink(missing_ok=True)
+
+
+
+    # Exercise actual Core cancellation while its executor still owns the
+    # backup reader. No production controller state or external devices used.
+    from threading import Event
+    entered = asyncio.Event()
+    finished = asyncio.Event()
+    release = Event()
+    loop = asyncio.get_running_loop()
+
+    def blocked_generate(*args, **kwargs):
+        loop.call_soon_threadsafe(entered.set)
+        try:
+            if not release.wait(10):
+                raise TimeoutError("diagnostic release not signalled")
+            return original(*args, **kwargs)
+        finally:
+            loop.call_soon_threadsafe(finished.set)
+
+    cancellation_kwargs = {**kwargs, "backup_id": "heatrace-cancel"}
+    with patch.object(writer, "_mkdir_and_generate_backup_contents", side_effect=blocked_generate):
+        task = asyncio.create_task(writer._async_create_backup(**cancellation_kwargs))
+        try:
+            await asyncio.wait_for(entered.wait(), timeout=5)
+            assert guard.pause.is_set()
+            task.cancel()
+            done, _ = await asyncio.wait({task}, timeout=0.25)
+            early_return = bool(done) and not finished.is_set()
+            early_unpause = not guard.pause.is_set() and not finished.is_set()
+            print("HA_BACKUP_CANCEL_DIAGNOSTIC", "early_return", early_return,
+                  "early_unpause", early_unpause)
+        finally:
+            release.set()
+            try:
+                await asyncio.wait_for(finished.wait(), timeout=15)
+            finally:
+                try:
+                    result = await asyncio.wait_for(task, timeout=15)
+                except asyncio.CancelledError:
+                    pass
+                else:
+                    await result.release_stream()
+    assert not guard.pause.is_set()
 
 
 async def exercise(directory):
@@ -66,7 +239,12 @@ async def exercise(directory):
     hass.services.async_register("climate", "set_hvac_mode", hvac)
     hass.services.async_register("persistent_notification", "create", lambda call: None)
     hass.services.async_register("persistent_notification", "dismiss", lambda call: None)
+    from custom_components.heating_ai_legacy.backup import backup_state
+    staging = directory / ".cache/heating-ai/test"
+    staging.mkdir(parents=True)
+    cfg["atomic_staging_dir"] = str(staging)
     controller = NativeController(hass,cfg)
+    controller._backup_pause = backup_state(hass).pause
     # Production never receives command authority without the same durable,
     # boot-fenced journal used by the config-entry runtime.  Keep the smoke
     # test on that real safety path instead of injecting a permissive fake.
@@ -108,6 +286,7 @@ async def exercise(directory):
                           side_effect=AssertionError("Heating must only read its bound entities")):
             await asyncio.to_thread(read_dynamic_input)
         assert controller.samples == [archived], controller.samples
+        await exercise_backup(hass, controller, directory)
         assert hass.states.get("sensor.heating_ui").attributes["release_verified"] is True
         assert hass.states.get("sensor.heating_ui").attributes["runtime"] == "native_v1"
         # Exercise the packaged spawn import under real HA, not only a stub.
