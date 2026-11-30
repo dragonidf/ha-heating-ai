@@ -917,7 +917,7 @@ class HeatingClimate(HeatingRecovery,Hass):
         primary_ok=plausible and primary_age is not None and primary_age<=self.room_limits['critical_seconds']
         thermostat=number((readings.get(self.cfg['thermostat']) or {}).get('temperature')) if live else self.val("thermostat",attribute="current_temperature")
         bias=number(self.memory.get("thermostat_bias"));bias_at=number(self.memory.get('thermostat_bias_at'))
-        if self.cfg.get('original_room') and self.memory.get('thermostat_bias_cohort') != self.cfg.get('observation_cohort'):
+        if self.memory.get('thermostat_bias_cohort') != self.cfg.get('observation_cohort'):
             bias = bias_at = None
             self.memory.pop('thermostat_bias_at', None)
         thermostat_state=(readings.get(self.cfg['thermostat']) or {}).get('value') if live else self.raw('thermostat')

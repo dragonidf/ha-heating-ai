@@ -1,6 +1,6 @@
 {
   "module_hashes": {
-    "heating_climate.py": "4ab3a222816293d0b337ab0ccfb1d08230975d9d5a821b7be4ee45e788117693",
+    "heating_climate.py": "5eef37cc1709c349a958284bd8fabcf6d17e30097bd5b18733f6571089a1477a",
     "heating_environment.py": "c281942d4e50249f0f95a33346456b38b54f284e158858cd712e6a5cd9d898e3",
     "heating_fallback.py": "da872cbf269bbae62eb2ee79dd2b4ace6fe00cce9e23f8a2a792024ac8c34389",
     "heating_learning_windows.py": "761b8d0819ad42cf666de637d7fe2c128c2993ad9f741f9f825edbb72a991ab6",
