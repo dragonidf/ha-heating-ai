@@ -76,8 +76,11 @@ class FullNightReplayTests(unittest.TestCase):
         limited=dict(self.settings,cycle_energy_budget=budget)
         result=refine_night_plan(*self.args[:-1],limited,3.,self.baseline)
         self.assertLessEqual(result["energy"],3.01)
-        stopped=dict(self.settings,actuator=dict(safety_stop=True))
-        self.assertIs(refine_night_plan(*self.args[:-1],stopped,3.,self.baseline),self.baseline)
+        stopped=dict(self.settings,actuator=dict(safety_stop=True,safety_stop_reason='temporary_supply'))
+        with patch('heating_stability.replay', wraps=replay) as replay_call:
+            result=refine_night_plan(*self.args[:-1],stopped,3.,self.baseline)
+        self.assertGreater(replay_call.call_count,0)
+        self.assertTrue(all(s["start"]>=self.start+300 for s in result["heat_segments"]))
 
 
 if __name__ == "__main__":

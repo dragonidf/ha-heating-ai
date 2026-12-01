@@ -528,10 +528,16 @@
     const r=this.attrs('forecast').morning_reserve||{},a=numeric(r.available_cycle_minutes),p=numeric(r.planned_cycle_minutes);
     if(a===null||p===null)return '';
     const o=r.adaptive_auto_opportunity||{},extra=isTrue(o.conditional)?Math.min(Math.max(0,a-p),Math.max(0,numeric(o.minutes)??0)):0;
+    const remaining=Math.max(0,a-p-extra);
+    const reason=o.remainder_reason||r.adaptive_auto_rejection_reason||
+      (remaining>.5?'Окремого допустимого сценарію не знайдено':'Увесь доступний час розподілено');
     const bars=this.historyBars([{label:'Основний план',value:p},{label:'Умовний резерв AUTO',value:extra,tone:'secondary'},
-      {label:'Решта доступного часу',value:Math.max(0,a-p-extra),tone:'warning'}],'хв',a||1,0);
+      {label:'Решта доступного часу',value:remaining,tone:'warning'}],'хв',a||1,0);
     return this.section('Нічне вікно · '+fmt(a,0)+' хв',bars+
-      '<p class="muted note">Доступність після завершення графіка умовна. Резерв AUTO — не гарантія нагріву; потрібні безпечні фактичні виміри.</p>','night-opportunity');
+      '<p class="muted note">Очікуваний мінімум умовного сценарію: '+fmt(o.expected_minimum,2)+' °C. '+
+      'Доступність після завершення графіка умовна; резерв AUTO — не гарантія нагріву.</p>'+
+      '<p class="muted note">Залишок: '+fmt(remaining,0)+' хв. Причина невикористання: '+h(reason)+'.</p>',
+      'night-opportunity');
   }
   cycleHistory() {
     const metric=(label,value,unit='')=>this.compactMetric(label,value,unit,'plan_history');

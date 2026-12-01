@@ -382,7 +382,9 @@ def refine_night_plan(now, room, floor, outside, fire, model, weather, settings,
     start = now.timestamp()
     if (not until or before.get('deficit_degree_hours',0.) <= .01
             or not settings.get('split_comfort') or 'night_target' not in settings
-            or (settings.get('actuator') or {}).get('safety_stop')):
+            or ((settings.get('actuator') or {}).get('safety_stop') and
+                (settings.get('actuator') or {}).get('safety_stop_reason') not in
+                ('temporary_supply','temporary_equipment'))):
         return baseline
     left, right = max(start,reserve['cycle_start']), reserve['cycle_end']
     if right-left < 900:
@@ -476,53 +478,181 @@ def provisional_auto(profile):
             and forecast_upper_power(profile) is not None)
 
 
+def _interval_difference(chosen, base):
+    """Return the portions of chosen intervals not already in the main plan."""
+    extras=[]
+    for start,end in chosen:
+        cursor=start
+        for base_start,base_end in base:
+            if base_end<=cursor:continue
+            if base_start>=end:break
+            if base_start>cursor:extras.append((cursor,min(base_start,end)))
+            cursor=max(cursor,base_end)
+            if cursor>=end:break
+        if cursor<end:extras.append((cursor,end))
+    return tuple((a,b) for a,b in extras if b-a>=.001)
+
+
 def attach_auto_opportunity(now,room,floor,outside,fire,model,weather,settings,power_kw,result):
-    """Separate advisory nominal scenario, never a relaxed executable plan."""
+    """Attach the best bounded nominal AUTO scenario, never an executable plan."""
     reserve=result.get('morning_reserve') or {}
     profile=settings.get('modulation_profile') or {}
-    if (not provisional_auto(profile) or not model.get('validated')
-            or reserve.get('deficit_degree_hours',0.)<=.01
-            or reserve.get('unused_cycle_minutes',0.)<1.):
+    reserve.pop('adaptive_auto_opportunity',None)
+    reserve.pop('adaptive_auto_rejection_reason',None)
+    if not provisional_auto(profile) or not model.get('validated'):
+        reserve['adaptive_auto_rejection_reason']='Недостатньо перевірених даних AUTO для умовного резерву'
+        return result
+    if reserve.get('deficit_degree_hours',0.)<=.01:
+        reserve['adaptive_auto_rejection_reason']='Дефіциту до наступного дозволеного нагріву немає'
+        return result
+    if reserve.get('unused_cycle_minutes',0.)<1.:
+        reserve['adaptive_auto_rejection_reason']='Немає доступного невикористаного нічного проміжку'
         return result
     left=max(now.timestamp(),reserve['cycle_start']);right=reserve['cycle_end']
     if right<=left:
+        reserve['adaptive_auto_rejection_reason']='Немає доступного невикористаного нічного проміжку'
         return result
     data=availability(settings.get('outage_schedule') or {},now.timestamp(),right)
     outages=data.get('outages',[]) if data.get('valid') else []
     runs=heat_runs(s for row in result.get('_calculation_curve',result['curve']) for s in row['heat_segments'])
     full=full_night_variant(runs,left,right,outages)
     extras=full_night_variant((),left,right,[*outages,*[dict(start=a,end=b) for a,b in runs]])
-    if not extras:
+    if not extras or full==runs:
+        reserve['adaptive_auto_rejection_reason']='Немає доступного невикористаного нічного проміжку'
         return result
+
     # Only the hypothetical nominal temperature/energy projection omits the
     # continuous-max-power assumption. The real conservative plan is unchanged.
     nominal_profile=dict(profile)
     nominal_profile.pop('assumption',None)
     nominal_settings=dict(settings,modulation_profile=nominal_profile)
-    candidate=replay(now,room,floor,outside,fire,model,weather,nominal_settings,
-                     [dict(start=a,end=b) for a,b in full],result['split_comfort_applied'],power_kw,
-                     reserve_checked=True,context_override=reserve,
-                     window_extensions=approved_extensions(settings,result),
-                     reserve_needed=reserve['morning_required_minutes']>0,strict_upper=True,
-                     day_window=result.get('day_insurance_window'))
-    if candidate is None:
+    replay_options=dict(reserve_checked=True,context_override=reserve,
+                        window_extensions=approved_extensions(settings,result),
+                        reserve_needed=reserve['morning_required_minutes']>0,strict_upper=True,
+                        day_window=result.get('day_insurance_window'))
+    nominal_base=replay(now,room,floor,outside,fire,model,weather,nominal_settings,
+                        [dict(start=a,end=b) for a,b in runs],result['split_comfort_applied'],power_kw,
+                        **replay_options)
+    if nominal_base is None:
+        reserve['adaptive_auto_rejection_reason']='Немає допустимого номінального основного сценарію'
         return result
-    simulated=[s for row in candidate['_calculation_curve'] for s in row['heat_segments']]
-    metrics=candidate['morning_reserve']
-    if (heat_runs(simulated)!=full or metrics['deficit_degree_hours']>=reserve['deficit_degree_hours']-.01
-            or metrics['day_deficit_degree_hours']>reserve['day_deficit_degree_hours']+.001
-            or metrics['night_deficit_degree_hours']>reserve['night_deficit_degree_hours']+.001):
-        return result
+    base_metrics=(nominal_base.get('morning_reserve') or {}).get('comfort_deficit') or {}
     budget=settings.get('cycle_energy_budget')
-    if budget and sum(s['power_kw']*max(0.,min(s['end'],budget['end'])-
-                   max(s['start'],budget['start']))/3600 for s in simulated)>budget['remaining_kwh']+.001:
+    rejected=set()
+    rejection_evidence=[]
+    deadline=monotonic()+.25
+    best=None;best_extra=();best_metrics=None;best_energy=None
+
+    def evaluate(proposal,extra):
+        nonlocal best,best_extra,best_metrics,best_energy
+        candidate_minutes=sum(b-a for a,b in extra)/60.
+        def reject(reason):
+            rejected.add(reason)
+            rejection_evidence.append((candidate_minutes,reason))
+            return False
+        if monotonic()>=deadline:
+            return reject('timeout')
+        if any(c-b<900 and ((a,b) not in runs or (c,d) not in runs)
+               for (a,b),(c,d) in zip(proposal,proposal[1:])):
+            return reject('pause')
+        candidate=replay(now,room,floor,outside,fire,model,weather,nominal_settings,
+                         [dict(start=a,end=b) for a,b in proposal],result['split_comfort_applied'],
+                         power_kw,**replay_options)
+        if candidate is None:
+            return reject('safety')
+        simulated=[s for row in candidate['_calculation_curve'] for s in row['heat_segments']]
+        if heat_runs(simulated)!=proposal:
+            return reject('retention')
+        # A short boundary fragment can be a safe extension of an existing
+        # session (for example the plan begins one minute after the window).
+        # The combined physical session remains above the minimum. An
+        # isolated short session, however, is never accepted.
+        report_extra=[]
+        for extra_start,extra_end in extra:
+            if extra_end-extra_start>=600:
+                report_extra.append((extra_start,extra_end));continue
+            if not any(abs(extra_end-base_start)<=.001 or abs(extra_start-base_end)<=.001
+                       for base_start,base_end in runs):
+                return reject('minimum_session')
+            report_extra.append((extra_start,extra_end))
+        extra=tuple(report_extra)
+        if not extra:
+            return reject('minimum_session')
+        metrics=(candidate.get('morning_reserve') or {}).get('comfort_deficit') or {}
+        if metrics.get('deficit_degree_hours',float('inf'))>=base_metrics.get('deficit_degree_hours',float('inf'))-.01:
+            return reject('no_deficit_reduction')
+        if metrics.get('day_deficit_degree_hours',float('inf'))>base_metrics.get('day_deficit_degree_hours',float('inf'))+.001:
+            return reject('day_deficit')
+        if metrics.get('night_deficit_degree_hours',float('inf'))>base_metrics.get('night_deficit_degree_hours',float('inf'))+.001:
+            return reject('night_deficit')
+        if metrics.get('comfort_minutes',0.)<base_metrics.get('comfort_minutes',0.)-.01:
+            return reject('comfort')
+        if metrics.get('day_max_shortfall',float('inf'))>base_metrics.get('day_max_shortfall',float('inf'))+.001:
+            return reject('day_shortfall')
+        if metrics.get('minimum_before_next_heat',float('-inf'))<base_metrics.get('minimum_before_next_heat',float('-inf'))-.001:
+            return reject('minimum')
+        if budget:
+            used=sum(s['power_kw']*max(0.,min(s['end'],budget['end'])-
+                      max(s['start'],budget['start']))/3600 for s in simulated)
+            if used>budget['remaining_kwh']+.001:
+                return reject('budget')
+        minutes=sum(b-a for a,b in extra)/60
+        score=(metrics['deficit_degree_hours'],-minutes)
+        if best is None or score<(best_metrics['deficit_degree_hours'],-sum(b-a for a,b in best_extra)/60):
+            best,best_extra,best_metrics,best_energy=candidate,extra,metrics,candidate['energy']
+        return True
+
+    # Try the complete available scenario before accepting any partial one.
+    full_extra=_interval_difference(full,runs)
+    full_accepted=evaluate(full,full_extra)
+    if not full_accepted:
+        gaps=sorted(extras,key=lambda gap:(gap[1]-gap[0],gap[1]),reverse=True)
+        for gap_start,gap_end in gaps:
+            if monotonic()>=deadline:break
+            gap_minutes=(gap_end-gap_start)/60
+            variants=[(gap_start,gap_end)]
+            step=15 if gap_minutes>=30 else 5
+            max_minutes=int(gap_minutes//step)*step
+            durations=range(max_minutes-step,9,-step) if max_minutes>=step else ()
+            for minutes in durations:
+                duration=minutes*60
+                variants.extend(((gap_start,gap_start+duration),(gap_end-duration,gap_end)))
+            for a,b in variants:
+                if b-a<600:continue
+                proposal=heat_runs([dict(start=x,end=y) for x,y in (*runs,(a,b))])
+                extra=_interval_difference(proposal,runs)
+                evaluate(proposal,extra)
+                if monotonic()>=deadline:break
+
+    if best is None:
+        last_reason=max(rejection_evidence,key=lambda item:item[0])[1] if rejection_evidence else None
+        reason=('Бюджет циклу не дозволяє безпечно використати весь залишок' if last_reason=='budget' else
+                'Доступна пауза між сеансами менша за 15 хвилин' if last_reason=='pause' else
+                'Доступні частини коротші за мінімальну тривалість сеансу' if last_reason=='minimum_session' else
+                'Перевірені кандидати не зменшують прогнозований тепловий дефіцит' if 'no_deficit_reduction' in rejected else
+                'Кандидати порушують чинні температурні або часові обмеження')
+        reserve['adaptive_auto_rejection_reason']=reason
         return result
+    remaining=max(0.,reserve.get('available_cycle_minutes',0.)-
+                     reserve.get('planned_cycle_minutes',0.)-
+                     sum(b-a for a,b in best_extra)/60.)
+    remainder_reason=None
+    if remaining>.5:
+        last_reason=max(rejection_evidence,key=lambda item:item[0])[1] if rejection_evidence else None
+        remainder_reason=('Бюджет циклу' if last_reason=='budget' else
+                          'Пауза між сеансами менша за 15 хвилин' if last_reason=='pause' else
+                          'Мінімальна тривалість сеансу' if last_reason=='minimum_session' else
+                          'Ліміт часу пошуку' if last_reason=='timeout' else
+                          'Немає іншого сценарію, що зменшує дефіцит без погіршення нічного або денного результату'
+                          if last_reason in {'no_deficit_reduction','day_deficit','night_deficit','comfort','day_shortfall','minimum'} else
+                          'Немає іншого допустимого сценарію за чинними обмеженнями')
     reserve['adaptive_auto_opportunity']=dict(conditional=True,created_at=now.timestamp(),
         cycle_start=reserve['cycle_start'],cycle_end=right,model_version=model.get('version'),
-        equipment_version=settings.get('equipment_version'),
-        upper_kw=forecast_upper_power(profile),intervals=[dict(start=a,end=b) for a,b in extras],
-        minutes=round(sum(b-a for a,b in extras)/60,2),expected_total_kwh=candidate['energy'],
-        expected_minimum=candidate['minimum'],expected_deficit_degree_hours=metrics['deficit_degree_hours'],
+        equipment_version=settings.get('equipment_version'),upper_kw=forecast_upper_power(profile),
+        intervals=[dict(start=a,end=b) for a,b in best_extra],minutes=round(sum(b-a for a,b in best_extra)/60,2),
+        expected_total_kwh=best_energy,expected_minimum=best['minimum'],
+        expected_deficit_degree_hours=best_metrics['deficit_degree_hours'],
+        remainder_reason=remainder_reason,
         reason='Умовний AUTO: додатковий нагрів лише за безпечними фактичними вимірами')
     return result
 

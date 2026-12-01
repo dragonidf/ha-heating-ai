@@ -844,11 +844,14 @@ test('accuracy period table compares the same cohort, preserves gaps and signed 
 test('history night opportunity is conditional and missing measurements are not zero',()=>{
   const p=Object.create(HeatingAIPanel.prototype);
   p.attrs=()=>({morning_reserve:{available_cycle_minutes:450,planned_cycle_minutes:334,
-    adaptive_auto_opportunity:{conditional:true,minutes:116}}});
+    adaptive_auto_opportunity:{conditional:true,minutes:116,expected_minimum:18.23,
+      remainder_reason:'Бюджет циклу'}}});
   p.section=(name,body)=>name+body;
   let html=p.nightOpportunity();
   assert.match(html,/Умовний резерв AUTO/);
   assert.match(html,/116/);
+  assert.match(html,/18,23/);
+  assert.match(html,/Бюджет циклу/);
   assert.match(html,/не гарантія/);
   p.attrs=()=>({morning_reserve:{}});assert.equal(p.nightOpportunity(),'');
   assert.match(p.historyBars([{label:'Немає виміру',value:null}]),/—/);
