@@ -129,6 +129,8 @@ class KWSRestorePolicy:
         self.inflight = False
         self.manual_hold = False
         self.status = 'waiting_observation'
+        self.unknown_since = None
+        self.unknown_grace_seconds = 120
 
     def cancel(self, reason):
         self.outage_at = None
@@ -136,6 +138,7 @@ class KWSRestorePolicy:
         self.inflight = False
         self.previous_ready = False
         self.status = reason
+        self.unknown_since = None
 
     def manual_intent(self, action):
         if action in ('turn_off', 'toggle'):
@@ -154,7 +157,23 @@ class KWSRestorePolicy:
         elif self.manual_hold:
             self.cancel('manual_hold')
         elif grid == 'unknown':
-            self.cancel('grid_unknown')
+            # A brief OFF -> unknown -> ON transport gap must not erase a
+            # witnessed undervoltage trip. Unknown is NEVER permission to close.
+            if (self.outage_at is not None and self.outage_fault_seen
+                    and not self.attempted and self.previous_grid in ('off', 'unknown')):
+                if self.unknown_since is None:
+                    self.unknown_since = now
+                if 0 <= now-self.unknown_since <= self.unknown_grace_seconds:
+                    self.status = 'waiting_grid_confirmation'
+                else:
+                    self.cancel('grid_unknown_timeout')
+            else:
+                self.cancel('grid_unknown')
+        elif self.unknown_since is not None:
+            if not 0 <= now-self.unknown_since <= self.unknown_grace_seconds:
+                self.cancel('grid_unknown_timeout')
+            else:
+                self.unknown_since = None
         elif grid == 'off' and self.previous_grid != 'off':
             self.outage_at = now if self.previous_grid == 'on' and self.previous_ready else None
             self.attempted = self.inflight = False
@@ -180,11 +199,11 @@ class KWSRestorePolicy:
         self.previous_ready = bool(enabled and not self.manual_hold and grid == 'on' and report.get('ready'))
 
     def eligible(self, now, report, voltage, delay, *, claimed=False):
-        if (self.manual_hold or self.outage_at is None or not self.outage_fault_seen or
+        if (self.manual_hold or self.unknown_since is not None or self.outage_at is None or not self.outage_fault_seen or
                 (self.attempted and not (claimed and self.inflight)) or
                 report.get('grid_state') != 'on' or
                 not report.get('voltage_qualified') or not report.get('kws_link_fresh') or
-                report.get('kws_relay_state') != 'off' or report.get('kws_status') != 'off' or
+                report.get('kws_relay_state') != 'off' or report.get('kws_status') not in ('off', 'standby') or
                 report.get('kws_fault_state') != 'off' or report.get('kws_fault') not in (0, '0', 'off', 'none')):
             return False
         if not isinstance(delay, (int, float)) or not isfinite(delay) or not 0 <= delay <= 500:
@@ -193,6 +212,10 @@ class KWSRestorePolicy:
         if (not isinstance(grid_at, (int, float)) or not isinstance(stable_at, (int, float)) or
                 grid_at <= self.outage_at or now-grid_at < max(120, delay) or now-stable_at < 30
                 or now-grid_at > max(600, delay+180)):
+            return False
+        # Standby may be a hardware reset countdown; wait a full reset period
+        # after both grid and safe voltage recovery before accepting it.
+        if report.get('kws_status') == 'standby' and now-stable_at < max(120, delay):
             return False
         # Fresh post-return OFF and cleared-fault reports are required, not
         # stale values from before a power failure or before a trip.

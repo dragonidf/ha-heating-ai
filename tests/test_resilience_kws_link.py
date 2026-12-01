@@ -160,6 +160,32 @@ class KWSRestorePolicyTests(unittest.TestCase):
         p.observe(1031, {"grid_state": "unknown"}, True)
         self.assertFalse(p.eligible(1150, self.restored(), self.voltage, 120))
 
+    def test_short_unknown_gap_preserves_only_witnessed_outage(self):
+        p = self.outage()
+        p.observe(1030, {"grid_state": "unknown"}, True)
+        self.assertFalse(p.eligible(1150, self.restored(), self.voltage, 120))
+        p.observe(1040, self.restored(grid_since=1040), True)
+        report = self.restored(grid_since=1040, stable_since=1040,
+                               kws_relay_at=1160, kws_status_at=1160, kws_fault_at=1160)
+        self.assertTrue(p.eligible(1161, report, self.voltage, 120))
+        p = self.outage()
+        p.observe(1030, {"grid_state": "unknown"}, True)
+        p.observe(1151, {"grid_state": "unknown"}, True)
+        self.assertFalse(p.eligible(1300, self.restored(grid_since=1152), self.voltage, 120))
+        self.assertFalse(p.claim())
+
+    def test_standby_requires_cleared_fault_and_full_stable_reset_delay(self):
+        p = self.outage()
+        r = self.restored(kws_status="standby", stable_since=1100)
+        self.assertFalse(p.eligible(1150, r, self.voltage, 120))
+        r = self.restored(kws_status="standby", stable_since=1030)
+        self.assertTrue(p.eligible(1150, r, self.voltage, 120))
+        self.assertFalse(p.eligible(1150, self.restored(kws_status="standby",
+                        kws_fault_state="on", kws_fault=2), self.voltage, 120))
+        self.assertFalse(KWSRestorePolicy().eligible(1150, r, self.voltage, 120))
+        p.manual_intent("turn_off")
+        self.assertFalse(p.eligible(1150, r, self.voltage, 120))
+
     def test_no_reclose_without_witnessed_undervoltage_trip(self):
         p = KWSRestorePolicy()
         p.observe(1000, {"grid_state": "on", "ready": True,

@@ -351,6 +351,20 @@ def night_variants(runs, left, right, step):
             yield (*runs, (start,start+step))
 
 
+def full_night_variant(runs, left, right, outages):
+    """One maximum-duration candidate, retaining all other planned sessions."""
+    available = [(left, right)]
+    for outage in sorted(outages, key=lambda item: item["start"]):
+        available = [(a, b) for lo, hi in available
+                     for a, b in ((lo, min(hi, outage["start"])),
+                                  (max(lo, outage["end"]), hi)) if b > a]
+    # Existing intervals outside the cycle are left intact, including any
+    # previously authorised preheat. Replay checks every safety/hold constraint.
+    outside = [(a, min(b, left)) for a, b in runs if a < left]
+    outside += [(max(a, right), b) for a, b in runs if b > right]
+    return heat_runs(dict(start=a, end=b) for a, b in (*outside, *available))
+
+
 def refine_night_plan(now, room, floor, outside, fire, model, weather, settings, power_kw, baseline,
                       *, forecast_context=None):
     """Bounded search on the same physical forecast and confirmed execution rules."""
@@ -374,13 +388,28 @@ def refine_night_plan(now, room, floor, outside, fire, model, weather, settings,
     seen = {runs}
     checked = 0
     best, best_runs, best_metrics = baseline, runs, before
-    for step, limit in ((900,16),(300,8)):
+    schedule = availability(settings.get('outage_schedule') or {}, start, right)
+    outages = schedule.get('outages', []) if schedule.get('valid') else []
+    full = full_night_variant(runs,left,right,outages)
+    # Try exactly one all-available-night replay first, not a larger beam.
+    # If thermal risk forbids it, keep the existing bounded local search.
+    for step, limit in ((0,1),(900,16),(300,8)):
         changed = 0
-        for variant in night_variants(best_runs,left,right,step):
+        variants = (full,) if step == 0 else night_variants(best_runs,left,right,step)
+        for variant in variants:
             if monotonic() >= deadline:
-                fallback=dict(baseline,morning_reserve=dict(reserve),local_search_status='timeout',
+                # Do not discard an already fully validated improvement just
+                # because the bounded search has exhausted its time budget.
+                result = dict(baseline,local_search_status='timeout' if best is baseline else 'improved',
                               local_alternatives_evaluated=checked)
-                return apply_search_diagnostics(now,settings,fallback)
+                if best is not baseline:
+                    result.update(best,outage_shifted=baseline.get('outage_shifted',False),
+                                  outage_preheat=baseline.get('outage_preheat',False))
+                    result['local_deficit_reduction_degree_hours'] = round(
+                        before['deficit_degree_hours']-best_metrics['deficit_degree_hours'],5)
+                else:
+                    result['morning_reserve'] = dict(reserve)
+                return apply_search_diagnostics(now,settings,result)
             proposal = heat_runs(dict(start=a,end=b) for a,b in variant)
             if proposal in seen:
                 continue

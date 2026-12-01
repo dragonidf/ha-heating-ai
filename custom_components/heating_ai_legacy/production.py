@@ -595,7 +595,14 @@ class NativeController(HeatingClimate):
 
     @staticmethod
     def _historical_room_windows(hass, sources, now, latitude, longitude):
+        from homeassistant.components.recorder import get_instance
         from homeassistant.components.recorder.history import get_significant_states
+
+        async def read_history(start, end):
+            return await get_instance(hass).async_add_executor_job(partial(
+                get_significant_states, hass, start, end, entity_ids=list(sources),
+                include_start_time_state=False, no_attributes=True))
+
         windows=[]
         for offset in range(10,0,-1):
             start=(now-timedelta(days=offset)).replace(hour=22,minute=0,second=0,microsecond=0)
@@ -608,8 +615,15 @@ class NativeController(HeatingClimate):
                 return bool(day and (at<=day["sunrise"] or at>=day["sunset"]))
             if not geometry:
                 continue
-            records=get_significant_states(hass,start-timedelta(hours=2),end,
-                entity_ids=list(sources),include_start_time_state=False,no_attributes=True)
+            # This loader is called from the learning worker, not the HA loop.
+            # Route SQLite work to Recorder's executor, never the general pool.
+            pending=asyncio.run_coroutine_threadsafe(
+                read_history(start-timedelta(hours=2),end),hass.loop)
+            try:
+                records=pending.result(timeout=10)
+            except Exception:
+                pending.cancel()
+                raise
             series=[[(row.last_updated.timestamp(),number(row.state)) for row in records.get(entity,())]
                     for entity in sources]
             windows.extend(learning.historical_room_windows(series,start.timestamp(),end.timestamp(),night,now.tzinfo))
