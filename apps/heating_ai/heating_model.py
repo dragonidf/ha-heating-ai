@@ -547,7 +547,8 @@ def attach_reserve(now, room, model, weather, settings, result, context=None):
 SEARCH_FIELDS=('search_policy_version','search_status','alternatives_evaluated','search_passes',
     'expanded_search_performed','early_heat_rejected_reason','terminal_reserve_checked',
     'initial_deficit_degree_hours','alternative_deficit_degree_hours','search_check_key',
-    'local_search_status','local_alternatives_evaluated','local_deficit_reduction_degree_hours')
+    'local_search_status','local_alternatives_evaluated','local_deficit_reduction_degree_hours',
+    'night_fill_alternatives','night_fill_safety_rejections','night_fill_search_timed_out')
 
 
 def search_input_key(now,room,floor,outside,fire,model,weather,settings):
