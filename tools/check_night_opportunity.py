@@ -84,6 +84,7 @@ def measure(root, case):
         cpu_samples_s=times,upper_kw=forecast_upper_power(settings.get("modulation_profile")),
         full_replay_safe=full is not None,
         diagnostic_only_full_without_auto_upper_safe=diagnostic is not None if not cold else None,
+        adaptive_opportunity=p["morning_reserve"].get("adaptive_auto_opportunity"),
         local_search_status=p.get("local_search_status"),full_replay_deficit=(
             full["morning_reserve"]["deficit_degree_hours"] if full else None))
 
@@ -114,6 +115,11 @@ def main():
         if case=="cold_fixed" and b["full_replay_safe"]:
             if b["unused_minutes"]>.01:
                 raise AssertionError("Safe full-night opportunity still unused")
+        if case=="reconstructed_auto" and not b["full_replay_safe"] and b["diagnostic_only_full_without_auto_upper_safe"]:
+            offer=b["adaptive_opportunity"] or {}
+            if (not offer.get("conditional") or abs(offer["minutes"]-b["unused_minutes"])>.02
+                    or offer["expected_deficit_degree_hours"]>=b["deficit_degree_hours"]):
+                raise AssertionError("AUTO adaptive opportunity missing or not improving the expected deficit")
 
 
 if __name__=="__main__":

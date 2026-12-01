@@ -19,7 +19,7 @@ from heating_model import (DEFAULT_MODEL, BOUNDS, number, in_window, plan, coast
                            nominal_mode, decide, learn, validate_candidate, transitions, HeatingPowerEstimator,advisory_outlook_48,
                            learn_modulation, modulation_power,comfort_at,coast_exceeds_profile,coast_trajectory,learn_power_modes,power_profile,retain_kws_profile,outdoor_at,SEARCH_FIELDS,night_priority_settings)
 from heating_recovery import HeatingRecovery,DecisionJournal,confirmed_morning,cycle_energy_allowance,wire_values
-from heating_stability import stable_plan,replay,stress_scenarios,recommend_power,policy as planning_policy,expected as expected_thermal,reference as plan_reference,approved_extensions,apply_search_diagnostics,day_insurance_window
+from heating_stability import stable_plan,replay,stress_scenarios,recommend_power,policy as planning_policy,expected as expected_thermal,reference as plan_reference,approved_extensions,apply_search_diagnostics,day_insurance_window,adaptive_auto_safe
 from heating_environment import (observe_floor,observe_gain,reliability,daylight,anchor_weather,room_reporting_limits,gain_at,
                                  solar_context,room_source_check,observe_residual,residual_at,ENVIRONMENT_POLICY_VERSION)
 from heating_ui import (install_panel, project_fireplace, verify_installation,
@@ -1570,9 +1570,30 @@ class HeatingClimate(HeatingRecovery,Hass):
                 return False
         return True
 
+    def confirm_adaptive_night(self,context):
+        """Dispatch-time recheck after the existing fresh HA state snapshot."""
+        if (not getattr(self,'runtime_ready',False) or self.grid_state()!='on'
+                or self.raw('armed')!='on' or self.raw('mode')!='Автоматичне керування'
+                or not self.cfg.get('allow_actuation',False)
+                or (self.memory.get('manual_energy') or {}).get('status')=='active'):
+            return False
+        settings=context.get('settings') or {}
+        measurement=context.get('measurements') or {}
+        room=self.source_temperature()[0]
+        probe=self.val('return')
+        if (not self.heartbeat_fresh(self.cfg['return_heartbeat'],self.cfg.get('return_max_age',1200))
+                or getattr(self,'power_source',None)!='kws_phases'
+                or getattr(self,'power_quality',None)!='measured'):
+            return False
+        return adaptive_auto_safe(self.now(),room,measurement.get('estimated_floor'),probe,
+            measurement.get('outside'),measurement.get('fire'),self.model,
+            settings.get('environment_weather',[]),settings,context.get('adaptive_night_offer'),
+            self.cfg.get('return_limit',50.))
+
     def supply_recovered(self, stamp):
         self._supply_recovered_at = stamp
         self.memory.pop('plan_reference', None)
+        self.memory.pop('planned_adaptive_night',None)
         self.next_compute = 0
 
     def tick_inner(self):
@@ -1896,6 +1917,15 @@ class HeatingClimate(HeatingRecovery,Hass):
             control_power_basis=settings['control_power_basis'] if reserve_active else getattr(self,'power_source','unknown'),
             model_ready=self.model.get('validated',False),model_version=self.model['version'],
             calculation_pending=bool((getattr(self,'calculation_jobs',{}).get('plan') or {}).get('id')))
+        def adaptive_request(offer):
+            return (bool(getattr(self,'runtime_ready',False)) and permitted and valid and quality
+                and forecast_quality and grid=='on' and equipment.get('ready') is True
+                and not outage_now and not coast_overheat and not once and not manual_ending
+                and manual_session.get('status')!='active' and measured_power is not None
+                and self.power_source=='kws_phases' and getattr(self,'power_quality',None)=='measured'
+                and self.raw('mode')=='Автоматичне керування'
+                and adaptive_auto_safe(now,room,floor,probe,outside,fire,self.model,usable_weather,
+                                      settings,offer,self.cfg.get('return_limit',50.)))
         if time.time()<self.next_compute or background and forecast_quality and valid and ready is None:
             segments=self.memory.get("planned_heat_segments",[])
             planned_now=any(s["start"] <= now.timestamp() < s["end"] for s in segments)
@@ -1904,7 +1934,9 @@ class HeatingClimate(HeatingRecovery,Hass):
                     now,settings,self.memory.get('planned_day_insurance')):
                 planned_now=demand=committed_heat=False
             if manual_ending and not planned_now:committed_heat=False
-            if once or committed_heat:
+            offer=self.memory.get('planned_adaptive_night')
+            adaptive=bool(not demand and getattr(self,'decision_context',None) and adaptive_request(offer))
+            if adaptive or once or committed_heat:
                 demand=True
             if outage_now or (room is not None and room>=upper) or coast_overheat and not once:
                 demand=False
@@ -1914,10 +1946,12 @@ class HeatingClimate(HeatingRecovery,Hass):
             if getattr(self,'decision_context',None):
                 self.decision_context.update(planned_demand=bool(any(s['start']<=now.timestamp()<s['end'] for s in segments)),
                     coast_peak=peak,coast_upper_peak=upper_peak,coast_overheat=coast_overheat and not once,
-                    demand=demand,action=action,
+                    demand=demand,action=action,settings=settings,
+                    adaptive_night_opportunity=adaptive,adaptive_night_offer=offer if adaptive else None,
                     reason='Немає мережі' if grid=='off' else 'Стан мережі не підтверджено' if grid=='unknown' else
                         'Досягнуто верхню межу' if room is not None and room>=upper else
-                        'Планове відключення' if outage_now else self.decision_context.get('reason'),
+                        'Планове відключення' if outage_now else
+                        'Адаптивний нагрів AUTO у нічному вікні' if adaptive else self.decision_context.get('reason'),
                     measurements=dict(room=room,raw_return=probe,estimated_floor=floor,outside=outside,fire=fire),
                     inhibitions=[key for key,value in dict(grid=grid!='on',upper=room is not None and room>=upper,
                         outage=outage_now,manual=not permitted or self.raw('mode')!='Автоматичне керування').items() if value])
@@ -1927,12 +1961,13 @@ class HeatingClimate(HeatingRecovery,Hass):
                     'Досягнуто верхню межу' if room is not None and room>=upper else
                     'Планове відключення' if outage_now else
                     'Недостатньо актуальних вимірювань' if not quality else
+                    'Адаптивний нагрів AUTO у нічному вікні' if adaptive and demand else
                     'Мінімальний сеанс — утримуємо 10 хв' if committed_heat and demand else
                     'Заплановано нагрів' if demand else
                     'Розрахунок безпечного нагріву після відновлення живлення'
                     if settings.get('recovery_deficit') else 'Очікування за поточним планом')
             self.publish_control_decision(action,reason,demand,thermostat,**control_attrs,
-                minimum_heat_commit=committed_heat)
+                minimum_heat_commit=committed_heat,adaptive_night_opportunity=adaptive and demand)
             self.apply_action(action,False)
             self.fan_tick(grid,fire_active)
             self.publish("sensor.heating_heartbeat",now.isoformat(),friendly_name="Клімат — останній цикл",device_class="timestamp")
@@ -2046,7 +2081,9 @@ class HeatingClimate(HeatingRecovery,Hass):
         if planned_heat and not manual_requested and not self.allow_insurance_now(
                 now,settings,forecast.get('day_insurance_window')):
             planned_heat=committed_heat=False
-        demand=planned_heat or manual_requested
+        offer=((forecast or {}).get('morning_reserve') or {}).get('adaptive_auto_opportunity')
+        adaptive=bool(not planned_heat and not manual_requested and adaptive_request(offer))
+        demand=planned_heat or manual_requested or adaptive
         # The optimiser already balances comfort, stored heat and tariff.
         # Reaching the soft air target must not cancel its scheduled session.
         # Actual upper limits, coast overheating and outages still veto heat.
@@ -2058,7 +2095,7 @@ class HeatingClimate(HeatingRecovery,Hass):
         morning_comfort=bool(demand and forecast and forecast['split_comfort_applied'] and
                              in_window(now,'05:00','07:00'))
         if (peak is not None and room is not None and room>=lower and
-                (coast_overheat or peak>=target and not planned_heat and not preheat and not morning_comfort and not manual_requested)):
+                (coast_overheat or peak>=target and not (planned_heat or adaptive) and not preheat and not morning_comfort and not manual_requested)):
             demand=False
         if outage_now:
             demand=False
@@ -2073,6 +2110,7 @@ class HeatingClimate(HeatingRecovery,Hass):
                 "Некоректні межі температури або часу" if not valid else
                 "Недостатньо актуальних вимірювань" if not quality else
                 "Планове відключення 3.1 — нагрів не планується" if outage_now else
+                "Адаптивний нагрів AUTO у нічному вікні" if adaptive and demand else
                 "Мінімальний сеанс — утримуємо 10 хв" if committed_heat and demand and not planned_heat else
                 "Завчасний нагрів перед відключенням 3.1" if demand and preheat else
                 "Ранковий підігрів підлоги" if demand and morning_comfort else
@@ -2097,7 +2135,7 @@ class HeatingClimate(HeatingRecovery,Hass):
                      outage_preheat=preheat,outage_shifted=bool(forecast and forecast["outage_shifted"]),
                      outside_minutes=forecast["outside_minutes"] if forecast else 0,
                      comfort_shortfall=bool(forecast and forecast["comfort_shortfall"]),
-                     minimum_heat_commit=committed_heat)
+                     minimum_heat_commit=committed_heat,adaptive_night_opportunity=adaptive and demand)
         self.publish("sensor.heating_model","Точність знижена" if environment_quality['degraded'] else "Є короткострокові перевірки" if accuracy_confirmed else "Збір даних",
                      reliability=environment_quality,environment_version=1,
                      friendly_name="Клімат — модель",parameters=self.model,samples=len(self.samples),
@@ -2115,11 +2153,13 @@ class HeatingClimate(HeatingRecovery,Hass):
         self.run_diagnostic('plan_history_publish',self.publish_plan_history)
         self.run_diagnostic('ai_summary',self.publish_ai_summary,refresh=True)
         self.memory["planned_heat_segments"]=forecast["heat_segments"] if forecast else []
+        self.memory["planned_adaptive_night"]=offer
         self.memory["planned_day_insurance"]=(forecast or {}).get('day_insurance_window')
         self.memory["demand"]=demand
         self.decision_context=dict(settings=settings,forecast=forecast,action=action,reason=reason,
             coast_overheat=coast_overheat and not once,
             planned_demand=planned_heat,demand=demand,coast_peak=peak,coast_upper_peak=upper_peak,
+            adaptive_night_opportunity=adaptive and demand,adaptive_night_offer=offer if adaptive else None,
             measurements=dict(room=room,raw_return=probe,estimated_floor=floor,outside=outside,fire=fire,
                               external_gain=((settings.get('environment') or {}).get('solar') or {}).get('observed_gain')),
             previous_reserve=(previous_reference or {}).get('morning_reserve'),

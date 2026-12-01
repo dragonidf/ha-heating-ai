@@ -570,6 +570,7 @@ class HeatingRecovery:
                 parent_plan_id=forecast.get('parent_plan_id'),cycle_id=reserve.get('cycle_id'),
                 reason=reason or context.get('reason') or event,
                 action=action or context.get('action'),planned_demand=context.get('planned_demand'),
+                adaptive_night_opportunity=context.get('adaptive_night_opportunity',False),
                 demand=context.get('demand'),inhibitions=context.get('inhibitions',[]),
                 mode=mode,armed=armed,permitted=bool(self.cfg.get('allow_actuation')) and armed,
                 grid=self.grid_state(),grid_evidence='existing inverter connection, input voltage and heartbeat guards',
@@ -1437,15 +1438,23 @@ class HeatingRecovery:
         if action=='heat' and (scheduled_off or self.grid_state()!='on' or
                               room is None or room>=self.active_upper()):
             action="off"
-        plan_forecast=(getattr(self,'decision_context',None) or {}).get('forecast')
+        context=getattr(self,'decision_context',None) or {}
+        plan_forecast=context.get('forecast')
         committed=self.minimum_heat_commit(time.time(),grid,scheduled_off,room,
-            (getattr(self,'decision_context',None) or {}).get('coast_overheat',False))
+            context.get('coast_overheat',False))
+        adaptive_veto=False
+        if action=='heat' and not once and context.get('adaptive_night_opportunity') is True:
+            adaptive_veto=not getattr(self,'confirm_adaptive_night',lambda _:False)(context)
+            if adaptive_veto:action='off'
         if action=='heat' and not once and isinstance(plan_forecast,dict) and 'heat_segments' in plan_forecast:
-            if not committed and not getattr(self,'manual_energy_demand',False) and not any(s['start']<=time.time()<s['end'] for s in plan_forecast['heat_segments']):action='off'
+            if (not committed and not getattr(self,'manual_energy_demand',False)
+                    and not context.get('adaptive_night_opportunity') is True
+                    and not any(s['start']<=time.time()<s['end'] for s in plan_forecast['heat_segments'])):
+                action='off'
         outside_window=(action=='off' and not once and
             self.raw('strategy')=='Тільки в дозволені години' and not
             in_window(self.now(),self.raw('start') or '23:00',self.raw('end') or '07:00'))
-        urgent=release or (action=="off" and getattr(self,'_manual_energy_ending',False)) or action=="fallback" or (action=="off" and (
+        urgent=adaptive_veto or release or (action=="off" and getattr(self,'_manual_energy_ending',False)) or action=="fallback" or (action=="off" and (
             scheduled_off or grid!='on' or room is None or room>=self.active_upper() or
             (getattr(self,'decision_context',None) or {}).get('coast_overheat',False) or
             (not once and outside_window and not committed)))
