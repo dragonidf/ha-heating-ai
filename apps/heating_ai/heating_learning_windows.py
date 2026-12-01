@@ -131,6 +131,8 @@ def row_reasons(row, *, strict, physics=False):
         reasons.add("missing_solar_context")
     if row.get("interpolated") or row.get("duplicate"):
         reasons.add("interpolation_or_duplicate")
+    if physics and row.get("astronomical_night") is True:
+        reasons.difference_update(("missing_weather_issue", "stale_weather", "missing_solar_context"))
     if physics and fit_evidence(row):
         reasons.difference_update(FIT_SOFT_REASONS)
     if physics and proven_outage_row(row):
@@ -267,7 +269,9 @@ def _continuous(rows, times, start, end, identity, *, physics=False, fit_meta=No
                 kw = measured if measured is not None else a.get("power")
             if number(kw) is None or not 0<=kw<=10.5:
                 reasons.add("invalid_interval_energy")
-            steps.append([right-left,a.get("outside"),kw,a.get("solar_factor"),a.get("return")])
+            steps.append([right-left,a.get("outside"),kw,
+                          0. if physics and a.get("astronomical_night") is True else a.get("solar_factor"),
+                          a.get("return")])
     if sum(step[0] for step in steps)<.95*(end-start):
         reasons.add("coverage_below_95_percent")
     if physics and missing_seconds>min(90.,.05*(end-start)):
@@ -276,6 +280,40 @@ def _continuous(rows, times, start, end, identity, *, physics=False, fit_meta=No
         fit_meta.update(fit_only=True,fit_missing_seconds=missing_seconds,
                         fit_energy_uncertainty_kwh=10.5*missing_seconds/3600.)
     return steps, reasons
+
+
+def _return_conditioned_steps(rows, times, start, end, first, last):
+    """A measured return trajectory constrains the room equation only."""
+    pairs = _spans(rows, times, start, end)
+    if pairs is None:
+        return []
+    identity = tuple(first.get(k) for k in ("epoch", "source", "equipment_version", "boiler_power_mode"))
+
+    def qualified(row):
+        return (row.get("thermal_inputs_ok") is True and row.get("astronomical_night") is True
+                and row.get("room_valid") is True and row.get("fire_valid") is True
+                and not row.get("fire_active") and number(row.get("fire")) is not None
+                and row["fire"] <= 1.5 and not row.get("room_source_disagreement")
+                and not row.get("room_sources_suspect") and not row.get("interpolated")
+                and not row.get("duplicate") and row.get("power_quality") != "contradictory"
+                and "tick_gap_or_restart" not in (row.get("shadow_reasons") or ())
+                and abs(number(row.get("external_gain")) or 0.) <= .1
+                and abs(number(row.get("residual_gain")) or 0.) <= .1
+                and number(row.get("outside")) is not None
+                and (probe := number(row.get("return"))) is not None and 0 < probe < 65
+                and tuple(row.get(k) for k in ("epoch", "source", "equipment_version", "boiler_power_mode")) == identity)
+
+    if not qualified(first) or not qualified(last):
+        return []
+    steps = []
+    for a, b in pairs:
+        if (not 0 < b["ts"] - a["ts"] <= 600 or not qualified(a) or not qualified(b)
+                or abs(b["return"] - a["return"]) > 5):
+            return []
+        seconds = min(end, b["ts"]) - max(start, a["ts"])
+        if seconds > 0:
+            steps.append([seconds, a["outside"], None, 0., a["return"]])
+    return steps
 
 
 def _solar_only_window(first, last, steps, reasons, duration):
@@ -326,9 +364,7 @@ def build_observation_windows(samples, tz):
             counts["anchor_expired"] += 1
             continue
         day = _local_day(start, tz)
-        if day != _local_day(end, tz):
-            counts["local_midnight"] += 1
-            continue
+        midnight = day != _local_day(end, tz)
         identity = tuple(first.get(k) for k in IDENTITY)
         fit_meta={}
         steps, reasons = _continuous(rows,times,start,end,identity,physics=True,fit_meta=fit_meta)
@@ -338,8 +374,19 @@ def build_observation_windows(samples, tz):
         solar_only = not fit_meta and _solar_only_window(first,row,steps,reasons,end-start)
         if fit_meta and any(step[3] is None or step[3]>.02 for step in steps):
             reasons.add("fit_only_solar_context")
+        if midnight:
+            reasons.add("local_midnight")
+            solar_only=False
         if reasons and not solar_only:
-            counts.update(reasons)
+            conditioned = _return_conditioned_steps(rows, times, start, end, first, row)
+            if conditioned and "room_jump" not in reasons:
+                windows.append(dict(start=start, end=end, day=day, room_start=first["room"],
+                    room_end=row["room"], floor=conditioned[0][4], steps=conditioned,
+                    heat=0., idle=0., sun=0., manual=False, equipment=list(identity[2:]),
+                    return_conditioned=True, off_grid=first.get("grid")==row.get("grid")=="off"))
+                anchor = None
+            else:
+                counts.update(reasons)
             continue
         heating = sum(seconds for seconds, _, kw, _, _ in steps if kw >= 1.5)
         idle = sum(seconds for seconds, _, kw, _, _ in steps if kw <= .05)
@@ -372,6 +419,8 @@ def build_observation_windows(samples, tz):
                               automatic_physics_windows=sum(not w["manual"] and not w.get("solar_only") for w in windows),
                               outage_physics_windows=sum(bool(w.get("outage_physics")) for w in windows),
                               outage_physics_minutes=round(sum((w["end"]-w["start"])/60 for w in windows if w.get("outage_physics")),1),
+                              return_conditioned_windows=sum(bool(w.get("return_conditioned")) for w in windows),
+                              return_conditioned_off_grid_windows=sum(bool(w.get("off_grid")) for w in windows),
                               solar_only_windows=sum(bool(w.get("solar_only")) for w in windows),
                               solar_windows=sum(w["sun"]>.05 and w["idle"]>=w["end"]-w["start"] for w in windows),
                               fit_only_windows=sum(bool(w.get("fit_only")) for w in windows),
@@ -508,11 +557,14 @@ def _errors(windows, coefficients, solar=0.):
     heat_gain, decay = coefficients["heat_gain"], coefficients["floor_decay"]
     for window in windows:
         room, floor = window["room_start"], window["floor"]
-        for seconds, outside, kw, sun, _ in window["steps"]:
+        for seconds, outside, kw, sun, measured_return in window["steps"]:
+            if window.get("return_conditioned"):
+                floor = measured_return
             hours = seconds/3600
             difference = floor-room
             room += (floor_air*difference-loss*(room-outside)+solar*sun)*hours
-            floor += (heat_gain*kw-decay*difference)*hours
+            if kw is not None:
+                floor += (heat_gain*kw-decay*difference)*hours
         errors.append(room-window["room_end"])
     return errors
 
@@ -617,15 +669,195 @@ def thermal_parameter_support(thermal, train=(), holdout=(), selected=(), blocke
     return result
 
 
-def evaluate_windows(windows, model):
+def evaluate_cooling(windows, model, *, validation_windows=None):
+    """Select on cooling training windows; veto regression on later evidence."""
+    validation_windows = list(windows if validation_windows is None else validation_windows)
+    windows = sorted((w for w in windows if w["end"]-w["start"] >= 900
+                      and not w.get("fit_only") and abs(w["floor"]-w["room_start"]) <= 1.5
+                      and all(w["room_start"]-step[1] >= 5. for step in w["steps"])),
+                     key=lambda w: w["start"])
+    holdout, seconds = [], 0.
+    while windows and (len(holdout) < 2 or seconds < 3600):
+        window = windows.pop()
+        holdout.append(window)
+        seconds += window["end"]-window["start"]
+    if not holdout:
+        return None
+    train = [w for w in windows if w["end"] <= holdout[-1]["start"]]
+    if len(train) < 4 or _coverage(train)["seconds"] < 7200 or seconds < 3600 or len(holdout) < 2:
+        return None
+    low, high = BOUNDS["room_loss"]
+    candidates = [{**model, "room_loss": model["room_loss"]*ratio} for ratio in (1., .99, 1.01)
+                  if low <= model["room_loss"]*ratio <= high]
+    best = min(candidates, key=lambda candidate: _score(train, candidate)["mae"])
+    old, new = _score(holdout,model), _score(holdout,best)
+    persistence = _metrics([w["room_start"]-w["room_end"] for w in holdout])
+    # Require a measurable change and forbid an increased warm bias.
+    accepted = (old["mae"]-new["mae"] >= .001 and new["p95"] <= old["p95"]
+                and max(0.,new["bias"]) <= max(0.,old["bias"]))
+    # A narrow cooling holdout may improve while other later physical
+    # observations regress. Do not tune on the broader holdout, or mix
+    # measured-return and simulated-floor trajectories in the same score.
+    boundary=max(w["end"] for w in train)
+    conditioned=bool(train[0].get("return_conditioned"))
+    broad=[]
+    for w in sorted(validation_windows,key=lambda w:w["start"]):
+        if (w["start"]>=boundary and w["end"]>w["start"]
+                and bool(w.get("return_conditioned"))==conditioned
+                and not w.get("fit_only") and not w.get("solar_only") and w["sun"]<=.02
+                and (not broad or w["start"]>=broad[-1]["end"])):
+            broad.append(w)
+    broad_old,broad_new=_score(broad,model),_score(broad,best)
+    broad_ok=(bool(broad) and broad_new["mae"]<=broad_old["mae"]
+              and broad_new["p95"]<=broad_old["p95"]
+              and max(0.,broad_new["bias"])<=max(0.,broad_old["bias"]))
+    blockers=[] if accepted else ["held_out_no_improvement"]
+    if accepted and not broad_ok:
+        blockers.append("broader_holdout_regression")
+    accepted=accepted and broad_ok
+    return dict(status="holdout_passed" if accepted else "holdout_rejected",
+                blockers=blockers,
+                coefficients={"room_loss":best["room_loss"]} if accepted else None,
+                old=old, shadow=new, persistence=persistence,
+                broader_holdout={"old":broad_old,"shadow":broad_new},
+                holdout_start=holdout[-1]["day"], cooling_preview=True,
+                parameter_support=thermal_parameter_support(
+                    train+holdout, train, holdout, ("room_loss",)))
+
+
+def historical_room_windows(series, start, end, night, tz):
+    """Use the configured room sensor as recorded, without inspecting its sources.
+
+    series: room, return, outdoor, fireplace, each (timestamp, value).
+    Values are held only within their physical freshness limit. No power or
+    equipment identity is invented. Unknown samples invalidate only a span.
+    """
+    if len(series)!=4 or any(not rows for rows in series):
+        return []
+    times=[[item[0] for item in rows] for rows in series]
+    def reading(i,at,age):
+        idx=bisect_right(times[i],at)-1
+        if idx<0 or not 0<=at-times[i][idx]<=age:
+            return None
+        return number(series[i][idx][1])
+    def room(at):
+        value=reading(0,at,7200.)
+        return value if value is not None and 5<=value<=40 else None
+    events=sorted({t for t in times[0] if start<=t<=end})
+    windows=[]; index=0
+    while index<len(events):
+        a=events[index]; j=bisect_left(events,a+1800.,lo=index+1)
+        if j>=len(events):
+            break
+        b=events[j]; index=j+1
+        ra,rb=room(a),room(b)
+        if b-a>7200 or ra is None or rb is None or abs(rb-ra)>.6:
+            continue
+        steps=[]; cursor=a
+        while cursor<b-1e-6:
+            dt=min(300.,b-cursor)
+            probe,outside,fire=(reading(i,cursor,age) for i,age in ((1,1200.),(2,5400.),(3,7200.)))
+            current=room(cursor)
+            if (current is None or probe is None or outside is None or fire is None
+                    or not 0<probe<65 or not -70<=outside<=80 or not 5<=fire<=50
+                    or fire-current>1.5 or not night(cursor) or not night(cursor+dt-1e-6)):
+                steps=[]; break
+            steps.append([dt,outside,None,0.,probe]); cursor+=dt
+        if steps:
+            windows.append(dict(start=a,end=b,day=_local_day(a,tz),room_start=ra,room_end=rb,
+                floor=steps[0][4],steps=steps,heat=0.,idle=0.,sun=0.,manual=False,
+                equipment=[None,None,"unknown"],return_conditioned=True,historical_room=True))
+    return windows
+
+
+def adapt_room_coefficients(windows, model, checkpoint, now, equipment=None):
+    """One bounded, duration-weighted update from new measured temperature spans.
+
+    Return is a measured proxy for floor temperature, not measured boiler kW.
+    In near-room spans the loss term dominates; warmer spans identify transfer.
+    Do not use the same span to estimate both coefficients. Unknown heat input
+    stays unknown. Existing physical qualification/solar exclusions are retained.
+    """
+    stamp=now.timestamp()
+    marks=checkpoint.get("adaptive_watermarks") or {}
+    if stamp < (number(checkpoint.get("last_incremental_at")) or 0.)+7200:
+        return None
+    sums={key: [0.,0.,0.,0] for key in BASE_FIT_FIELDS}
+    used={key:[] for key in BASE_FIT_FIELDS}
+    ends={key: max(number(marks.get(key)) or 0.,number(checkpoint.get("evidence_after")) or 0.)
+          for key in BASE_FIT_FIELDS}
+    # At most the existing retained evidence (500 windows / 4800 steps).
+    # Each window contributes once per relevant coefficient, across restarts.
+    for w in sorted(windows,key=lambda row:row["start"]):
+        start,end=w["start"],w["end"]
+        duration=end-start
+        if (not 900<=duration<=7200 or end>stamp or w.get("fit_only")
+                or w.get("solar_only") or w.get("sun",1.)>.02
+                or equipment is not None and not w.get("historical_room") and w["equipment"][1:]!=list(equipment)):
+            continue
+        steps=w.get("steps") or []
+        if not steps or any(number(s[1]) is None or number(s[4]) is None
+                           or not 0<s[4]<65 or not 0<s[0]<=600 for s in steps):
+            continue
+        if abs(sum(s[0] for s in steps)-duration)>1 or abs(w["room_end"]-w["room_start"])>.6:
+            continue
+        room=w["room_start"]
+        mean_gap=sum(s[0]*(room-s[1]) for s in steps)/duration
+        mean_return=sum(s[0]*(s[4]-room) for s in steps)/duration
+        if mean_gap<5.:
+            continue
+        key="room_loss" if abs(mean_return)<=2. else "floor_air" if mean_return>=3. else None
+        if key is None or start<ends[key] or start< sums[key][2]:
+            continue
+        # Condition on the observed return throughout; don't simulate heat
+        # from an unavailable meter or confuse loss with commanded power.
+        observed={**w,"return_conditioned":True,"steps":[[s[0],s[1],None,0.,s[4]] for s in steps]}
+        error=_errors([observed],model)[0]
+        test={**model,key:model[key]*1.1}
+        sensitivity=(_errors([observed],test)[0]-error)/.1
+        if abs(sensitivity)<.1:
+            continue
+        # A single sensor-quantized endpoint cannot dominate the estimate.
+        # New evidence receives more weight, with a 48-hour half-life.
+        adjustment=max(-.2,min(.2,-error/sensitivity))
+        weight=duration*2**(-max(0.,stamp-end)/172800.)
+        item=sums[key]
+        item[0]+=weight*adjustment; item[1]+=weight; item[2]=end; item[3]+=duration
+        used[key].append(observed)
+    proposed,watermarks,metrics={},{},{}
+    for key,(total,weight,end,seconds) in sums.items():
+        if not weight or seconds<1800:
+            continue
+        # Blend the weighted estimate with the accepted coefficient.
+        # A two-hour analysis moves at most 1%, and cannot cross physical bounds.
+        change=max(-.01,min(.01,.2*total/weight))
+        low,high=BOUNDS[key]
+        value=max(low,min(high,model[key]*(1+change)))
+        if abs(value-model[key])<.001*model[key]:
+            continue
+        proposed[key]=value; watermarks[key]=end
+        metrics[key]={"windows":len(used[key]),"minutes":round(seconds/60,1),
+                      "old":_score(used[key],model),
+                      "new":_score(used[key],{**model,key:value})}
+    if not proposed:
+        return None
+    return dict(proposed=proposed,metrics={"incremental":metrics},
+                evidence=dict(status="accepted",strata={},incremental=True,
+                              watermarks=watermarks),
+                evidence_fingerprint=sha256(_encode(["incremental_room_v1",proposed,watermarks])).hexdigest())
+
+
+def evaluate_windows(windows, model, equipment=None):
     """Bounded offline fit. Holdout is selected by whole, later local days."""
-    # Fit v6 only with one current equipment and mode identity.
+    # Raw physical windows survive a thermal model revision.
     if not windows or any(number(model.get(k)) is None for k in BOUNDS):
         return dict(status="insufficient_data", blockers=["no_windows"],
                     parameter_support=thermal_parameter_support([],blockers=["no_windows"]))
-    latest = windows[-1]["equipment"]
-    windows = [w for w in windows if w["equipment"] == latest and latest[0] == model.get("version")]
-    thermal = [w for w in windows if not w.get("solar_only") and w["sun"]<=.02]
+    latest = windows[-1]["equipment"][1:] if equipment is None else list(equipment)
+    windows = [w for w in windows if w["equipment"][1:] == latest]
+    return_conditioned = [w for w in windows if w.get("return_conditioned")]
+    thermal = [w for w in windows if not w.get("return_conditioned") and not w.get("solar_only") and w["sun"]<=.02]
+    broad_thermal=thermal
     # Over short intervals sensor rounding can dominate the thermal response.
     # Prefer longer observations when they already cover both regimes and days.
     longer = [w for w in thermal if w["end"]-w["start"] >= 900]
@@ -648,18 +880,14 @@ def evaluate_windows(windows, model):
         blockers.append("independent_holdout")
     fields = BASE_FIT_FIELDS
     if blockers:
-        cooling = [w for w in thermal if w["idle"]>=w["end"]-w["start"]
-                   and abs(w["floor"]-w["room_start"])<=1.5
-                   and all(w["room_start"]-step[1]>=5. for step in w["steps"])]
-        train,holdout = _split(cooling)
-        holdout=[w for w in holdout if not w.get("fit_only")]
-        outside = [w["steps"][0][1] for w in cooling]
-        support = _coverage(train)
-        if (len({w["day"] for w in holdout})<2 or support["seconds"]<8*3600 or support["days"]<2
-                or not outside or max(outside)-min(outside)<2.):
-            return dict(status="insufficient_data", blockers=blockers, coverage=coverage,
-                        parameter_support=thermal_parameter_support(thermal,blockers=blockers))
-        fields = ("room_loss",)
+        cooling = [w for w in thermal if w["idle"]>=w["end"]-w["start"]]
+        preview = (evaluate_cooling(cooling,model,validation_windows=broad_thermal)
+                   or evaluate_cooling(return_conditioned,model))
+        if preview:
+            return {**preview, "coverage":coverage,
+                    "equipment":[model.get("version"), *latest]}
+        return dict(status="insufficient_data", blockers=blockers, coverage=coverage,
+                    parameter_support=thermal_parameter_support(thermal+return_conditioned,blockers=blockers))
     # Bound both the grid and per-candidate displacement; widening belongs to a
     # separate qualification for equipment gain and decay.
     old = _score(train,model)
@@ -699,7 +927,7 @@ def evaluate_windows(windows, model):
                 coverage=coverage, train_windows=len(train), holdout_days=len({w["day"] for w in holdout}),
                 holdout_start=min(w["day"] for w in holdout),
                 old=baseline,shadow=shadow, coefficients={k:best[k] for k in fields} if qualified else None,
-                equipment=latest,
+                equipment=[model.get("version"), *latest],
                 parameter_support=thermal_parameter_support(thermal,train,holdout,fields,blockers))
 
 
@@ -750,7 +978,9 @@ def solar_weather_evidence(stamp, tz, weather, issue, geometry, current_state=No
         if condition in ("sunny","clear","clear-night","partlycloudy","cloudy","rainy","pouring","snowy"):
             return sun*weather_factor(condition,None),"condition"
         return (0.,"astronomical_night") if sun==0. else (None,"unknown")
-    if weather and issue is not None and 0<=stamp-issue<=MAX_WEATHER_AGE:
+    if sun == 0.:
+        result.update(forecast_factor=0., forecast_basis="astronomical_night")
+    if weather and issue is not None and 0<=stamp-issue<=MAX_WEATHER_AGE and sun > 0.:
         current=next((r for r in reversed(weather) if 0<=stamp-r["ts"]<3600),None)
         if current is not None:
             cloud=number(current.get("cloud_coverage"))
@@ -975,7 +1205,7 @@ def freeze_forecast(now, room, floor, outside, fire, weather, issue, settings, f
     last = min(max(p[0] for p in points.values())+REPORT_ALIGNMENT_SECONDS,known,fine[-1]["ts"])
     segments = [[max(start,s["start"]),min(last,s["end"]),s["power_kw"]]
                 for s in forecast.get("heat_segments",[]) if s["end"]>start and s["start"]<last]
-    climate = {k:settings[k] for k in ("environment","thermal_model_version","modulation_return_offset") if k in settings}
+    climate = {k:settings[k] for k in ("environment","thermal_model_version","modulation_return_offset","fire_upper_delta") if k in settings}
     # Forecast/reference settings are immutable to the controller after issue.
     # Round-trip the small selected fields to keep the sidecar independent.
     climate = json.loads(_encode(climate))
@@ -1022,7 +1252,8 @@ def _frozen_predictions(snapshot, tz, finish, *, evaluated_targets=()):
             "solar":{**solar,"validated":True,"coefficient":solar_candidate}}}
     prior_upper=number(snapshot.get("power_upper_kw"))
     next_upper=certified_upper_power(profile) if profile else prior_upper
-    risk=prior_upper is not None or next_upper is not None
+    fire_upper=settings.get("fire_upper_delta",snapshot["fire"])
+    risk=prior_upper is not None or next_upper is not None or fire_upper>snapshot["fire"]
     upper_states=[(room,floor),(room,floor)]
     upper_peaks=[room,room]
     storage_ok=True
@@ -1030,7 +1261,8 @@ def _frozen_predictions(snapshot, tz, finish, *, evaluated_targets=()):
         when = datetime.fromtimestamp(a,tz)
         segment=next((kw for lo,hi,kw in segments if lo<=a and b<=hi),None)
         kw=segment if segment is not None else 0.
-        fire = snapshot["fire"]*math.exp(-(a-start)/7200)
+        decay = math.exp(-(a-start)/7200)
+        fire = snapshot["fire"]*decay
         outside = outdoor_at(weather,when,snapshot["outside"])
         for i,(model, (r,f)) in enumerate(zip(models,states)):
             power=(modulation_power(f,profile,ahead_minutes=(a-start)/60,
@@ -1043,7 +1275,7 @@ def _frozen_predictions(snapshot, tz, finish, *, evaluated_targets=()):
                 bound=(prior_upper,next_upper)[i]
                 upper_kw=max(power,bound) if segment is not None and bound is not None else power
                 ur,uf=upper_states[i]
-                upper_states[i]=forecast_step(ur,uf,outside,upper_kw,fire,model,(b-a)/3600,
+                upper_states[i]=forecast_step(ur,uf,outside,upper_kw,fire_upper*decay,model,(b-a)/3600,
                                               when,weather,context,upper=True)
                 upper_peaks[i]=max(upper_peaks[i],upper_states[i][0])
                 if i==1 and segment is not None and upper_states[i][1]>50:
@@ -1461,6 +1693,17 @@ def model_drift_allowed(active, proposed, state, now):
 
 
 def promotion_allowed(active, fitted_base, proposed, evidence, state, now, *, legacy_day=None):
+    if evidence.get("incremental"):
+        marks=state.get("adaptive_watermarks") or {}
+        watermarks=evidence.get("watermarks") or {}
+        stamp=now.timestamp()
+        return (active==fitted_base and active.get("validated") is True and bool(proposed)
+                and evidence.get("status")=="accepted" and set(proposed)==set(watermarks)
+                and stamp>=max(state.get("frozen_until",0), (state.get("last_incremental_at") or 0)+7200)
+                and all(k in BASE_FIT_FIELDS and number(proposed[k]) is not None
+                        and BOUNDS[k][0]<=proposed[k]<=BOUNDS[k][1]
+                        and 0<abs(proposed[k]-active[k])<=.01*abs(active[k])+1e-12
+                        and (number(marks.get(k)) or 0.)<watermarks[k]<=stamp for k in proposed))
     date=now.date().isoformat()
     baseline=(legacy_day or {}).get("baseline",active) if (legacy_day or {}).get("date")==date else active
     return (active==fitted_base and active.get("validated") is True and bool(proposed)
@@ -1499,16 +1742,41 @@ def rollback_reason(rows, strata):
     return None
 
 
-def run_learning(path, rows, forecasts, model, checkpoint, now, eligible, power_context=None):
+def monitored_snapshot(snapshot, checkpoint):
+    """Replay the same prospective plan with the pre-update loss coefficient."""
+    prior = checkpoint.get("prior_model") or {}
+    if (checkpoint.get("monitoring") or {}).get("incremental"):
+        return {**snapshot, "candidate":{"coefficients":{k:prior[k] for k in BASE_FIT_FIELDS if k in prior}}}
+    if (checkpoint.get("monitoring") or {}).get("cooling_update") and number(prior.get("room_loss")) is not None:
+        return {**snapshot, "candidate":{"coefficients":{"room_loss":prior["room_loss"]}}}
+    return snapshot
+
+
+def monitored_rollback(checks, monitoring):
+    if not (monitoring.get("cooling_update") or monitoring.get("incremental")):
+        return rollback_reason(checks, monitoring["strata"])
+    thresholds=((1,2,1),(3,2,1)) if monitoring.get("incremental") else ((1,12,3),(3,6,2))
+    for horizon, minimum, days in thresholds:
+        cohort = list(independent_checks(checks, horizon))
+        if len(cohort) < minimum or len({r["day"] for r in cohort}) < days:
+            continue
+        current, prior = (_metrics([r[key] for r in cohort]) for key in ("old_error","shadow_error"))
+        if (current["mae"] > 1.15*prior["mae"] and current["mae"]-prior["mae"] > .1
+                or current["bias"]-max(prior["bias"],0.) > .15):
+            return "forecast_degradation"
+    return None
+
+
+def run_learning(path, rows, forecasts, model, checkpoint, now, eligible, power_context=None, history_loader=None):
     """One bounded executor task; return a proposal and never touch HA state."""
     with _JOB_LOCK:
         try:
-            return _run_learning(path,rows,forecasts,model,checkpoint,now,eligible,power_context)
+            return _run_learning(path,rows,forecasts,model,checkpoint,now,eligible,power_context,history_loader)
         except Exception as exc:
             return dict(status="frozen",reason="learning_storage_or_data_error",fault=type(exc).__name__)
 
 
-def _run_learning(path, rows, forecasts, model, checkpoint, now, eligible, power_context=None):
+def _run_learning(path, rows, forecasts, model, checkpoint, now, eligible, power_context=None, history_loader=None):
     try:
         saved=load_evidence(path)
     except FileNotFoundError:
@@ -1519,7 +1787,19 @@ def _run_learning(path, rows, forecasts, model, checkpoint, now, eligible, power
     latest=windows[-1]["end"] if windows else cutoff
     fresh=[dict(r,report_verified=False) if (report_time(r) or math.inf)<=latest else r for r in rows]
     window_report=build_observation_windows(fresh,now.tzinfo)
-    windows=(windows+window_report["windows"])[-500:]
+    windows=windows+window_report["windows"]
+    history_seed=saved["report"].get("history_seed")
+    if history_loader is not None and history_seed is None:
+        # Private Recorder history, no extra store and no startup I/O.
+        try:
+            boundary=min((w["start"] for w in windows),default=stamp)
+            imported=[w for w in history_loader() if cutoff<=w["start"]<w["end"]<=boundary]
+            windows=imported+windows
+            history_seed={"status":"imported","windows":len(imported),
+                          "minutes":round(sum(w["end"]-w["start"] for w in imported)/60,1)}
+        except Exception as exc:
+            history_seed={"status":"unavailable","fault":type(exc).__name__,"windows":0}
+    windows=windows[-500:]
     steps=sum(len(w["steps"]) for w in windows)
     trim=0
     while steps>4800:
@@ -1545,6 +1825,7 @@ def _run_learning(path, rows, forecasts, model, checkpoint, now, eligible, power
     coverage=_coverage(windows)
     cooldown=stamp<checkpoint.get("frozen_until",0)
     power_eligible=(power_context or {}).get("eligible",eligible)
+    incremental_eligible=eligible and not cooldown
     result=dict(status="frozen" if not eligible or cooldown else "insufficient_data",
                 reason="rollback_cooldown" if cooldown else
                        "current_conditions_unqualified" if not eligible else "qualified_inputs_required",
@@ -1557,8 +1838,8 @@ def _run_learning(path, rows, forecasts, model, checkpoint, now, eligible, power
                 current_reasons=window_report["current_observation_quality"]["reasons"],
                 solar_weather=window_report.get("solar_weather",{}),
                 analysis_status="pending", analysis_blockers=[])
-    evidence_key = sha256(_encode(["whole_house_loss_v1",now.date().isoformat(),model,eligible,cooldown,power_context,
-                                  [(w['start'],w['end']) for w in windows],
+    evidence_key = sha256(_encode(["whole_house_loss_v3",now.date().isoformat(),model,eligible,cooldown,power_context,
+                                  history_seed,[(w['start'],w['end']) for w in windows],
                                   [(f['snapshot']['start'],f['checks']) for f in archive]])).hexdigest()
     previous_report = saved["report"]
     if previous_report.get("evidence_key")==evidence_key:
@@ -1566,6 +1847,8 @@ def _run_learning(path, rows, forecasts, model, checkpoint, now, eligible, power
                     analysis_status=previous_report.get("analysis_status","pending"),
                     analysis_blockers=previous_report.get("analysis_blockers",[]),
                     parameter_support=previous_report.get("parameter_support",{}),
+                    history_seed=history_seed,
+                    metrics=previous_report.get("metrics",{}),
                     power_learning=previous_report.get("power_learning"),
                     solar=previous_report.get("solar"),
                     solar_prospective=previous_report.get("solar_prospective"))
@@ -1574,18 +1857,19 @@ def _run_learning(path, rows, forecasts, model, checkpoint, now, eligible, power
         assessments={(r["start"],r["horizon"]):r for r in monitoring.get("checks",())}
         assessed=[r for item in archive
                   if item["snapshot"]["model"]==model and item["snapshot"]["start"]>=monitoring["at"]
-                  for r in score_frozen(item["snapshot"],item["checks"],now.tzinfo)]
+                  for r in score_frozen(monitored_snapshot(item["snapshot"],checkpoint),item["checks"],now.tzinfo)]
         assessments.update({(r["start"],r["horizon"]):r for r in assessed if r["valid"]})
         assessed=list(assessments.values())
         monitor_eligible=power_eligible if monitoring.get("auto_power_only") else eligible
-        reason=rollback_reason(assessed,monitoring["strata"]) if monitor_eligible else None
+        reason=monitored_rollback(assessed,monitoring) if monitor_eligible else None
         if reason:
             result.update(status="rolled_back",reason=reason,rollback=True)
-        elif eligible or power_eligible:
+        elif (eligible or power_eligible) and not monitoring.get("incremental"):
             result.update(status="collecting",reason="post_promotion_monitoring")
             # Allow further updates only after accumulating comparable checks.
             for horizon,min_count,days in ((1,12,3),(3,6,2)):
-                same=[r for r in independent_checks(assessed,horizon) if f"{horizon}:{r['stratum']}" in monitoring["strata"]]
+                same=[r for r in independent_checks(assessed,horizon) if monitoring.get("cooling_update")
+                      or f"{horizon}:{r['stratum']}" in monitoring["strata"]]
                 if len(same)<min_count or len({r["day"] for r in same})<days:
                     eligible=power_eligible=False
     if (not result.get("rollback") and model.get("validated") is True
@@ -1593,14 +1877,18 @@ def _run_learning(path, rows, forecasts, model, checkpoint, now, eligible, power
             and checkpoint.get("promotion_day")!=now.date().isoformat()):
         # Scheduled analysis can examine historical data during a blackout.
         # Promotion still needs the unchanged real-time eligibility gate.
-        thermal=evaluate_windows(windows,model)
+        context=power_context or {}
+        equipment=(context["equipment"],context["mode"]) if "equipment" in context and "mode" in context else None
+        thermal=evaluate_windows(windows,model,equipment)
         blockers=thermal.get("blockers",[])
         result.update(analysis_status=thermal["status"],analysis_blockers=blockers,
                       parameter_support=thermal.get("parameter_support",{}))
         if eligible:
             result.update(status=thermal["status"] if thermal["status"]=="insufficient_data" else "rejected",
                           reason=",".join(blockers) or "holdout_forecasts_required")
-        if thermal.get("coefficients"):
+        if thermal.get("cooling_preview"):
+            result["metrics"]={"cooling":{key:thermal[key] for key in ("old","shadow","persistence","broader_holdout")}}
+        if thermal.get("coefficients") and not thermal.get("cooling_preview"):
             scored=[r for item in archive if item["snapshot"]["model"]==model
                     and item["snapshot"]["start"]>=checkpoint.get("evidence_after",0)
                     and _local_day(item["snapshot"]["start"],now.tzinfo)>=thermal["holdout_start"]
@@ -1608,7 +1896,7 @@ def _run_learning(path, rows, forecasts, model, checkpoint, now, eligible, power
                     for r in score_frozen(dict(item["snapshot"],candidate={"coefficients":thermal["coefficients"]}),
                                           [r for r in item["checks"] if r[0] in (1,3)],now.tzinfo)]
             gate=promotion_evidence(scored)
-            result["metrics"]=gate.get("metrics",{})
+            result["metrics"]={**result.get("metrics",{}), **gate.get("metrics",{})}
             result["analysis_status"]=gate["status"]
             result["analysis_blockers"]=[] if gate["status"]=="accepted" else [gate.get("reason","holdout_forecasts_required")]
             if eligible:
@@ -1635,13 +1923,23 @@ def _run_learning(path, rows, forecasts, model, checkpoint, now, eligible, power
             if power_eligible and power.get("profile"):
                 result.update(status="accepted",reason=power["reason"],proposed_power=power["profile"],
                               evidence=power["gate"],metrics=power["gate"]["metrics"],evidence_fingerprint=power["fingerprint"])
+    if (incremental_eligible and model.get("validated") is True and not result.get("rollback")
+            and not result.get("proposed_power") and not result.get("proposed")):
+        context=power_context or {}
+        equipment=(context["equipment"],context["mode"]) if "equipment" in context and "mode" in context else None
+        update=adapt_room_coefficients(windows,model,checkpoint,now,equipment)
+        if update:
+            result.update(update,status="accepted",reason="incremental_temperature_update",
+                          analysis_status="accepted",analysis_blockers=[])
+    result["history_seed"]=history_seed
     payload=dict(windows=windows,forecasts=archive,comparisons=[],report={
-        "status":result["status"], "reason":result["reason"], "updated_at":stamp,
+        "history_seed":history_seed,"status":result["status"], "reason":result["reason"], "updated_at":stamp,
         "evidence_key":None if result.get("proposed") or result.get("proposed_power") or result.get("rollback") else evidence_key,
         "power_learning":result.get("power_learning"),"solar":result.get("solar"),
         "solar_prospective":result.get("solar_prospective"),
         "analysis_status":result["analysis_status"],"analysis_blockers":result["analysis_blockers"],
         "parameter_support":result.get("parameter_support",{}),
+        "metrics":result.get("metrics",{}),
         "independent_windows":len(windows), "qualified_minutes":result["qualified_minutes"]})
     # Keep more than a week of compact issue snapshots where the byte cap permits.
     while len(_encode(payload))>MAX_BYTES-256:

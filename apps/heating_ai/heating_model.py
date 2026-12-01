@@ -97,6 +97,8 @@ def coast(room, floor, outside, fire_delta, model, hours=3):
 
 def coast_trajectory(now,room,floor,outside,fire_delta,model,settings,hours=3,upper=False):
     rows=[dict(ts=now.timestamp(),temperature=room)]
+    if upper:
+        fire_delta = settings.get('fire_upper_delta',fire_delta)
     for i in range(int(hours*12)):
         when=now+timedelta(minutes=5*i)
         weather=settings.get('environment_weather',[])
@@ -554,7 +556,7 @@ def search_input_key(now,room,floor,outside,fire,model,weather,settings):
           'sleep_end','strategy','split_comfort','morning_min_minutes','upper_margin','day_price','night_price',
           'budget_multiplier','reserve_errors','cycle_energy_budget','outage_advance_limit',
           'morning_elapsed_minutes','confirmed_completed_minutes','confirmed_morning_kwh',
-          'manual_completed_minutes')
+          'manual_completed_minutes','fire_upper_delta','recovery_deficit')
     outage=settings.get('outage_schedule') or {}
     solar=(settings.get('environment') or {}).get('solar',{})
     data=dict(version=SEARCH_POLICY_VERSION,environment_policy_version=ENVIRONMENT_POLICY_VERSION,
@@ -642,14 +644,15 @@ def _plan(now, room, floor, outside, fire_delta, model, forecast, settings, powe
     start_stamp=now.timestamp()
     actuator=settings.get('actuator') or {};actuator_enabled=bool(actuator)
     upper_power=forecast_upper_power(settings.get('modulation_profile'))
-    risk_enabled=upper_power is not None or has_upper_risk(settings)
+    fire_upper_delta=settings.get('fire_upper_delta',fire_delta)
+    risk_enabled=upper_power is not None or fire_upper_delta>fire_delta or has_upper_risk(settings)
     beams = [(0., room, floor, [], [], 0., room, room, 0.,actuator.get('action'),actuator.get('changed_at',0.),0.,room,floor,0.,0.,0.)]
     budget=settings.get('cycle_energy_budget') or {}
     def rank(value):
         excess=max(0.,value[11]-budget['remaining_kwh']) if budget else 0.
         if prefer_night:
             return (round(value[8],5),round(value[16],4),round(excess,4),value[0])
-        return (round(value[8],5),round(excess,4),value[0]) if cycle_policy else (value[0],)
+        return (round(value[8],5),round(excess,4),value[0]) if cycle_policy or settings.get('recovery_deficit') else (value[0],)
     night_target=max(settings["lower"], settings["target"]-.5)
     profile=settings.get('modulation_profile')
     anchor=settings.get('modulation_anchor')
@@ -710,10 +713,12 @@ def _plan(now, room, floor, outside, fire_delta, model, forecast, settings, powe
             if 'night_target' in settings:
                 desired=(limit_low+.05 if zone=='Сон' else
                          min(limit_high-.1,wanted+.5*(limit_high-wanted)))
-            fire_gain=model['fire_gain']*max(0.,fire_delta*math.exp(-elapsed_minutes/120))
+            decay=model['fire_gain']*math.exp(-elapsed_minutes/120)
+            fire_gain=max(0.,fire_delta)*decay
+            fire_upper_gain=max(0.,fire_upper_delta)*decay
             minutes=tm.hour*60+tm.minute
             values=(stamp,elapsed_minutes,out,gains,limit_low,limit_high,desired,middle,
-                    morning,evening,morning_bucket,fire_gain,in_window(tm,settings["start"],settings["end"]),
+                    morning,evening,morning_bucket,fire_gain,fire_upper_gain,in_window(tm,settings["start"],settings["end"]),
                     (420-minutes)%1440)
             time_inputs[key]=values
         return values
@@ -785,7 +790,7 @@ def _plan(now, room, floor, outside, fire_delta, model, forecast, settings, powe
                                     (deadline,finish,deadline_inputs,end_stamp))
                     for tm,end,values,stop_stamp in pieces:
                         (stamp,elapsed_minutes,out,gains,limit_low,limit_high,desired,middle,
-                         morning,evening,morning_bucket,fire_gain,inside,until_morning)=values
+                         morning,evening,morning_bucket,fire_gain,fire_upper_gain,inside,until_morning)=values
                         dt=(stop_stamp-stamp)/3600
                         reserved_here=reserved_exact and reserved_exact[0]<=tm and end<=reserved_exact[1]
                         active = (heat or reserved_here) and masks[j]
@@ -819,7 +824,7 @@ def _plan(now, room, floor, outside, fire_delta, model, forecast, settings, powe
                         delivered_kw=effective_kw
                         nr,nf=integrate(nr,nf,out,delivered_kw,fire_gain,dt,gains[0])
                         risk_kw=max(delivered_kw,upper_power) if active and upper_power is not None else delivered_kw
-                        ur,uf=(integrate(ur,uf,out,risk_kw,fire_gain,dt,gains[1])
+                        ur,uf=(integrate(ur,uf,out,risk_kw,fire_upper_gain,dt,gains[1])
                                if risk_enabled else (nr,nf))
                         # A session remains unsafe if its stored heat overshoots
                         # later, after the boiler has stopped (including daytime).
@@ -1486,9 +1491,25 @@ def learn_kws_auto(samples,equipment,tz):
     completed=[(t,s['intervals']) for t,s in sorted(sessions.items()) if s['closed'] and s['intervals']]
     day=lambda at:datetime.fromtimestamp(at,tz).date()
     days=sorted({day(t) for t,_ in completed})
-    split=days[-2] if len(days)>=3 else None
-    train=[row for t,rows in completed if split is None or day(t)<split for row in rows]
-    test=[row for t,rows in completed if split is not None and day(t)>=split for row in rows]
+    split_day=days[-2] if len(days)>=3 else None
+    split=next((i for i,(at,_) in enumerate(completed) if day(at)==split_day),len(completed))
+    if split_day is not None:
+        # Keep two later holdout days. If the preceding sessions are short,
+        # move only whole sessions, before looking at any prediction error.
+        seconds=[sum(band['seconds'] for _,bands,_ in rows for band in bands.values())
+                 for _,rows in completed]
+        train_seconds, holdout_seconds=sum(seconds[:split]),sum(seconds[split:])
+        holdout_rows=sum(len(rows) for _,rows in completed[split:])
+        while (split<2 or train_seconds<3600) and split+1<len(completed):
+            if (day(completed[split+1][0])!=split_day or holdout_seconds-seconds[split]<3600
+                    or holdout_rows-len(completed[split][1])<6):
+                break
+            train_seconds+=seconds[split]
+            holdout_seconds-=seconds[split]
+            holdout_rows-=len(completed[split][1])
+            split+=1
+    train=[row for _,rows in completed[:split] for row in rows]
+    test=[row for _,rows in completed[split:] for row in rows]
     profile=learn_modulation([],power_source='kws_phases',observations=(
         (band['seconds']/60,int(lo)+1,int(lo)+1,0.,band['kw_seconds']/band['seconds'])
         for _,bands,_ in train for lo,band in bands.items() if band['seconds']>0))
@@ -1516,10 +1537,10 @@ def learn_kws_auto(samples,equipment,tz):
             energy_delta+=(prediction-actual)*duration/3600
             seconds+=duration
         energy_errors.append(abs(energy_delta))
-    count_days=len({day(t) for t,rows in completed if split is not None and day(t)>=split})
+    count_days=len({day(t) for t,_ in completed[split:]})
     if not open_count:
         reason='no_confirmed_kws_intervals'
-    elif split is None or sum(day(t)<split for t,_ in completed)<2:
+    elif split_day is None or split<2:
         reason='separate_sessions_required'
     elif profile['minutes']<60:
         reason='insufficient_auto_training_minutes'
@@ -1655,8 +1676,8 @@ def forecast_upper_power(profile):
     certified=certified_upper_power(profile)
     if certified is not None:
         return certified
-    if (profile or {}).get('assumption')=='conservative_auto_prior' and profile.get('physical_mode')=='auto':
-        return 9.
+    if (profile or {}).get('assumption') in ('conservative_auto_prior','electrical_auto_estimate') and profile.get('physical_mode')=='auto':
+        return max(9.,min(10.5,number(profile.get('observed_upper_kw')) or 9.))
     return None
 
 
@@ -1679,6 +1700,17 @@ def power_profile(mode,calibrations,legacy,equipment_version=None,*,kws=False):
     accepted=((calibrations or {}).get('profiles') or {}).get(mode)
     if accepted and (equipment_version is None or accepted.get('equipment_version')==equipment_version):return dict(accepted,physical_mode=mode,assumed=False)
     if mode=='auto' and kws:
+        candidate=((calibrations or {}).get('candidates') or {}).get('auto') or {}
+        bands=candidate.get('bands') or []
+        if (candidate.get('source_schema')=='kws_auto_v1' and candidate.get('power_source')=='kws_phases'
+                and candidate.get('equipment_version')==equipment_version and candidate.get('electrical_validated') is True
+                and (number(candidate.get('electrical_holdout_days')) or 0)>=2
+                and (number(candidate.get('holdout_minutes')) or 0)>=60 and 0<len(bands)<=33
+                and all(number(b.get('return_min')) is not None and number(b.get('return_max')) is not None
+                        and 0<=b['return_min']<b['return_max']<=66 and b['return_max']-b['return_min']==2
+                        and number(b.get('power_kw')) is not None and 0<=b['power_kw']<=9. for b in bands)):
+            return {**candidate,'physical_mode':mode,'assumed':True,'validated':False,
+                    'assumption':'electrical_auto_estimate'}
         return dict(physical_mode=mode,bands=[],intervals=0,minutes=0,prior_kw=3.,
                     assumed=True,validated=False,assumption='conservative_auto_prior')
     return dict(legacy or {},physical_mode=mode,assumed=True,validated=False,

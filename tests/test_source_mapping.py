@@ -32,6 +32,15 @@ class SourceTests(unittest.TestCase):
         result=source_overrides(original, {'room_source':'sensor.mean','thermostat_source':'climate.other','grid_source':'binary_sensor.other'})
         self.assertEqual(result,{**original,'room':'sensor.mean'})
         self.assertEqual(original['room'],'sensor.room')
+    def test_room_override_is_opaque(self):
+        # No registry or template access is necessary, even for an aggregate.
+        cfg=source_mapping["with_source_metadata"](None,{"room":"sensor.original"},
+                                                    {"room_source":"sensor.house_mean"})
+        self.assertEqual(cfg["room"],"sensor.house_mean")
+        self.assertEqual(cfg["observation_templates"],{})
+        self.assertNotIn("room_dependencies",cfg)
+        self.assertEqual(cfg["original_room"],"sensor.original")
+
     def test_weather(self):
         self.assertTrue(validate_source('weather','weather.local',self.state('cloudy')))
     def test_static_template_references_include_inactive_branches(self):

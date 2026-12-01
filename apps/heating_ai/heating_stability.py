@@ -150,7 +150,8 @@ def replay(now, room, floor, outside, fire, model, weather, settings, segments, 
     return_offset=settings.get('modulation_return_offset',0.)
     rows=[]; r,f=room,floor; ur,uf=room,floor;low=high=room; energy=0.; all_segments=[]
     upper_power=forecast_upper_power(profile)
-    risk_enabled=upper_power is not None or has_upper_risk(settings)
+    fire_upper_delta=settings.get('fire_upper_delta',fire)
+    risk_enabled=upper_power is not None or fire_upper_delta>fire or has_upper_risk(settings)
     actuator=settings.get('actuator') or {};command=actuator.get('action');command_at=actuator.get('changed_at',0.)
     for block in range(count):
         a=start+1800*block; b=a+1800
@@ -179,11 +180,12 @@ def replay(now, room, floor, outside, fire, model, weather, settings, segments, 
                 if active and (r>=hi or f>=50):
                     return None
                 _,_,out,gains=forecast.at(tm)
-                fire_gain=model['fire_gain']*max(0.,fire*math.exp(-(t-start)/7200))
+                fire_decay=model['fire_gain']*math.exp(-(t-start)/7200)
+                fire_gain=max(0.,fire)*fire_decay
                 delivered_kw=kw if active else 0.
                 r,f=forecast.integrate(r,f,out,delivered_kw,fire_gain,dt,gains[0])
                 risk_kw=max(delivered_kw,upper_power) if active and upper_power is not None else delivered_kw
-                ur,uf=(forecast.integrate(ur,uf,out,risk_kw,fire_gain,dt,gains[1])
+                ur,uf=(forecast.integrate(ur,uf,out,risk_kw,max(0.,fire_upper_delta)*fire_decay,dt,gains[1])
                        if risk_enabled else (r,f))
                 low=min(low,r); high=max(high,r)
                 fine.append(dict(ts=u,temperature=r,upper_temperature=max(r,ur),**{'return':f}))

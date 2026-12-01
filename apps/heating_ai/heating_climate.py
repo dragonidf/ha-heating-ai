@@ -414,10 +414,15 @@ class HeatingClimate(HeatingRecovery,Hass):
             try:return datetime.fromisoformat((record.get('last_reported') or record.get('last_updated')).replace('Z','+00:00')).timestamp()
             except (AttributeError,ValueError,TypeError):return None
         temperatures=getattr(self,'temperature_quality',{})
-        checked=room_source_check(self.memory.get('room_source_check'),now.timestamp(),[
-            (primary,temperatures.get('primary_reported_at',reported('room'))),
-            (self.val('fireplace'),reported('fireplace')),
-            (thermostat,temperatures.get('thermostat_reported_at',reported('thermostat')))])
+        # The configured aggregate is the room temperature authority. Its
+        # constituent sensors must not serve as independent corroboration.
+        if self.cfg.get('original_room'):
+            checked={'status':'unconfirmed'}
+        else:
+            checked=room_source_check(self.memory.get('room_source_check'),now.timestamp(),[
+                (primary,temperatures.get('primary_reported_at',reported('room'))),
+                (self.val('fireplace'),reported('fireplace')),
+                (thermostat,temperatures.get('thermostat_reported_at',reported('thermostat')))])
         self.memory['room_source_check']=checked
         config=getattr(getattr(self,'hass',None),'config',None)
         latitude,longitude=getattr(config,'latitude',None),getattr(config,'longitude',None)
@@ -771,7 +776,7 @@ class HeatingClimate(HeatingRecovery,Hass):
     def background_plan(self,now,room,floor,outside,fire,weather,settings,signature):
         policy=planning_policy(settings)
         schedule_key=signature[:2]+signature[3:] if isinstance(signature,(tuple,list)) and len(signature)==5 else signature
-        key=(self.model,policy,schedule_key,self.raw('mode'),self.raw('armed'),self.planning_grid_state)
+        key=(self.model,policy,schedule_key,self.raw('mode'),self.raw('armed'),self.planning_grid_state,getattr(self,'_supply_recovered_at',None))
         args=(now,room,floor,outside,fire,self.model,weather,settings)
         try:job=self.poll_calculation('plan',key,stable_plan,*args,power_kw=3.,previous=self.memory.get('plan_reference'))
         except Exception:
@@ -781,7 +786,8 @@ class HeatingClimate(HeatingRecovery,Hass):
         original,reference=job['result'];issued=job['args'];stamp=now.timestamp()
         small=(abs(room-expected_thermal(reference,stamp,'temperature','room'))<.25 and
                abs(floor-expected_thermal(reference,stamp,'return','floor'))<1. and
-               abs(outside-issued[3])<1. and abs(fire-issued[4])<1.)
+               abs(outside-issued[3])<1. and abs(fire-issued[4])<1. and
+               abs(settings.get('fire_upper_delta',fire)-issued[7].get('fire_upper_delta',issued[4]))<1.)
         changed_weather=(bool(weather)!=bool(issued[6]) or any(abs(row['temperature']-
             outdoor_at(issued[6],datetime.fromtimestamp(row['ts'],now.tzinfo),issued[3]))>=1.
             for row in weather if row['ts']>=stamp))
@@ -1564,6 +1570,11 @@ class HeatingClimate(HeatingRecovery,Hass):
                 return False
         return True
 
+    def supply_recovered(self, stamp):
+        self._supply_recovered_at = stamp
+        self.memory.pop('plan_reference', None)
+        self.next_compute = 0
+
     def tick_inner(self):
         now=self.now()
         self.schedule_learning(now)
@@ -1576,14 +1587,24 @@ class HeatingClimate(HeatingRecovery,Hass):
             outside=self.val("weather",attribute="temperature")
         outside_fresh=bool(self.cfg.get(outside_source) and self.fresh(self.cfg[outside_source],1800))
         grid=self.grid_state()
-        if grid!=getattr(self,'planning_grid_state',grid):self.next_compute=0
+        if grid!=getattr(self,'planning_grid_state',grid):
+            if grid=='on':
+                self.supply_recovered(now.timestamp())
+            else:
+                self.next_compute=0
         self.planning_grid_state=grid
         power=self.update_heating_power()
         self.stage_update(power/1000 if power is not None else None)
         measured_power=power
         reserve_active=grid=='on' and power is None and getattr(self,'control_power_prior',None) is not None
         if reserve_active:power=self.control_power_prior
+        previous_fire_phase=self.memory.get('fire_phase')
         fire,fire_active=self.fireplace(room)
+        fire_phase=self.memory.get('fire_phase')
+        if previous_fire_phase in ('Горить','Інтенсивно горить','Розпалювання') and fire_phase in (
+                'Згасає','Неактивний','Датчик недоступний'):
+            self.next_compute=0
+            self.memory.pop('plan_reference',None)
         permitted=bool(self.cfg.get("allow_actuation",False)) and self.raw("armed")=="on"
         self.publish("binary_sensor.heating_actuation_permitted","on" if permitted else "off",
                      friendly_name="Клімат — дозвіл команд обладнанню")
@@ -1695,6 +1716,10 @@ class HeatingClimate(HeatingRecovery,Hass):
             room,source,probe_ok,outside,outside_source,outside_fresh)
         self._learning_thermal_inputs_ok=not self._learning_input_reasons
         self._sample_return_qualified=probe_ok
+        if grid=='on' and room is not None and room<lower:
+            recovered=getattr(self,'_supply_recovered_at',0.)
+            if 0<=now.timestamp()-recovered<=2700:
+                settings['recovery_deficit']=True
         self.sample(room,probe,outside,None if measured_power is None else measured_power/1000,fire,source,primary,thermostat,quality and outside_fresh and not reserve_active,settings)
         self.energy_tick()
         self.run_diagnostic('cycle_energy',self.observe_cycle_energy,now,settings,measured_power,self.val('energy'),grid,automatic,
@@ -1831,6 +1856,12 @@ class HeatingClimate(HeatingRecovery,Hass):
             usable_weather,settings)
         self.memory['weather_residual']=residual
         settings.setdefault('environment',{})['residual']={k:residual[k] for k in ('at','rate') if k in residual}
+        # An observed fireplace delta is a heat-risk scenario. Without a
+        # calibrated contribution it cannot promise future comfort.
+        fireplace_delta=fire
+        if fire>0.:
+            settings['fire_upper_delta']=fire
+            fire=0.
         peak=upper_peak=None;coast_overheat=False
         if forecast_quality and valid:
             guard_floor=max(floor,probe) if reserve_active else floor
@@ -1897,7 +1928,9 @@ class HeatingClimate(HeatingRecovery,Hass):
                     'Планове відключення' if outage_now else
                     'Недостатньо актуальних вимірювань' if not quality else
                     'Мінімальний сеанс — утримуємо 10 хв' if committed_heat and demand else
-                    'Заплановано нагрів' if demand else 'Очікування за поточним планом')
+                    'Заплановано нагрів' if demand else
+                    'Розрахунок безпечного нагріву після відновлення живлення'
+                    if settings.get('recovery_deficit') else 'Очікування за поточним планом')
             self.publish_control_decision(action,reason,demand,thermostat,**control_attrs,
                 minimum_heat_commit=committed_heat)
             self.apply_action(action,False)
@@ -1971,7 +2004,7 @@ class HeatingClimate(HeatingRecovery,Hass):
                          outage_preheat=forecast["outage_preheat"],outside_minutes=forecast["outside_minutes"],
                          comfort_shortfall=forecast["comfort_shortfall"],outage_status=forecast["outage_status"],
                          heat_segments=panel_forecast["heat_segments"],schedule_updated=forecast["schedule_updated"],
-                         fireplace_segments=project_fireplace(now.timestamp(),fire,fire_active),
+                         fireplace_segments=project_fireplace(now.timestamp(),fireplace_delta,fire_active),
                          schedule_known_until=forecast["schedule_known_until"],
                          weather_known_until=forecast["weather_known_until"],
                          conditional_heat_minutes=forecast["conditional_heat_minutes"],
