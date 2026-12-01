@@ -19,13 +19,38 @@ from heating_model import (DEFAULT_MODEL, BOUNDS, number, in_window, plan, coast
                            nominal_mode, decide, learn, validate_candidate, transitions, HeatingPowerEstimator,advisory_outlook_48,
                            learn_modulation, modulation_power,comfort_at,coast_exceeds_profile,coast_trajectory,learn_power_modes,power_profile,retain_kws_profile,outdoor_at,SEARCH_FIELDS,night_priority_settings)
 from heating_recovery import HeatingRecovery,DecisionJournal,confirmed_morning,cycle_energy_allowance,wire_values
-from heating_stability import stable_plan,replay,stress_scenarios,recommend_power,policy as planning_policy,expected as expected_thermal,reference as plan_reference,approved_extensions,apply_search_diagnostics,day_insurance_window,adaptive_auto_safe
+from heating_stability import (stable_plan,replay,stress_scenarios,recommend_power,
+                               policy as planning_policy,expected as expected_thermal,
+                               reference as plan_reference,approved_extensions,
+                               apply_search_diagnostics,day_insurance_window,
+                               adaptive_auto_safe,attach_auto_opportunity)
 from heating_environment import (observe_floor,observe_gain,reliability,daylight,anchor_weather,room_reporting_limits,gain_at,
                                  solar_context,room_source_check,observe_residual,residual_at,ENVIRONMENT_POLICY_VERSION)
 from heating_ui import (install_panel, project_fireplace, verify_installation,
                         system_fields, system_values, validate_system_settings,forecast_for_panel,forecast_outlook_for_panel)
 
 _RETIRED_VENTILATION_SETTINGS = {'ventilation','recuperator_entity','bath_entity','grid_only_ventilation_entities'}
+
+
+def background_plan_worker(now,room,floor,outside,fire,model,weather,settings,*,power_kw=3.,previous=None):
+    """Calculate and revalidate the published plan entirely in the executor."""
+    original,reference=stable_plan(now,room,floor,outside,fire,model,weather,settings,
+                                    power_kw=power_kw,previous=previous)
+    fresh=replay(now,room,floor,outside,fire,model,weather,settings,reference['segments'],
+                 reference['split'],power_kw,reserve_checked=True,
+                 window_extensions=approved_extensions(settings,reference),
+                 day_window=reference.get('day_insurance_window'))
+    if fresh is None:
+        return dict(status='replay_rejected',original=original,reference=reference)
+    fresh['plan_fact_reporting_only']=True
+    for name in (*SEARCH_FIELDS,'candidate_rejections','plan_id','parent_plan_id',
+                 'plan_stable','outage_shifted','outage_preheat','split_reason'):
+        if name in original:fresh[name]=original[name]
+    apply_search_diagnostics(now,settings,fresh)
+    fresh=attach_auto_opportunity(now,room,floor,outside,fire,model,weather,settings,power_kw,fresh)
+    return dict(status='ready',forecast=fresh,
+                reference=plan_reference(now,room,floor,outside,fire,model,weather,settings,fresh),
+                original=original)
 
 
 class HeatingClimate(HeatingRecovery,Hass):
@@ -778,12 +803,16 @@ class HeatingClimate(HeatingRecovery,Hass):
         schedule_key=signature[:2]+signature[3:] if isinstance(signature,(tuple,list)) and len(signature)==5 else signature
         key=(self.model,policy,schedule_key,self.raw('mode'),self.raw('armed'),self.planning_grid_state,getattr(self,'_supply_recovered_at',None))
         args=(now,room,floor,outside,fire,self.model,weather,settings)
-        try:job=self.poll_calculation('plan',key,stable_plan,*args,power_kw=3.,previous=self.memory.get('plan_reference'))
+        try:job=self.poll_calculation('plan',key,background_plan_worker,*args,power_kw=3.,previous=self.memory.get('plan_reference'))
         except Exception:
             self.next_compute=time.time()+300
             raise
         if job is None:return None
-        original,reference=job['result'];issued=job['args'];stamp=now.timestamp()
+        worker=job['result'];issued=job['args'];stamp=now.timestamp()
+        if not isinstance(worker,dict) or worker.get('status') not in ('ready','replay_rejected'):
+            self.calculation_rejection('plan','worker_error',job_id=job['id'])
+            return None
+        original=worker['original'];reference=worker['reference']
         small=(abs(room-expected_thermal(reference,stamp,'temperature','room'))<.25 and
                abs(floor-expected_thermal(reference,stamp,'return','floor'))<1. and
                abs(outside-issued[3])<1. and abs(fire-issued[4])<1. and
@@ -795,25 +824,17 @@ class HeatingClimate(HeatingRecovery,Hass):
             gain_at(now+timedelta(hours=h),issued[6],issued[7]))>=.1 for h in (0,3,12,18))
         if not small or changed_weather or changed_gain:
             self.calculation_rejection('plan','changed_inputs',job_id=job['id'])
-            self.poll_calculation('plan',key,stable_plan,*args,power_kw=3.,previous=self.memory.get('plan_reference'))
+            self.poll_calculation('plan',key,background_plan_worker,*args,power_kw=3.,previous=self.memory.get('plan_reference'))
             return None
-        fresh=replay(now,room,floor,outside,fire,self.model,weather,settings,reference['segments'],
-                     reference['split'],3.,reserve_checked=True,window_extensions=approved_extensions(settings,reference),
-                     day_window=reference.get('day_insurance_window'))
-        if fresh is None:
+        if worker.get('status')=='replay_rejected':
             self.calculation_rejection('plan','replay_rejected',job_id=job['id'])
-            self.poll_calculation('plan',key,stable_plan,*args,power_kw=3.,previous=self.memory.get('plan_reference'))
+            self.poll_calculation('plan',key,background_plan_worker,*args,power_kw=3.,previous=self.memory.get('plan_reference'))
             return None
-        # Record the replay baseline for analysis, not as a new control budget.
-        fresh['plan_fact_reporting_only']=True
-        for name in (*SEARCH_FIELDS,'candidate_rejections','plan_id','parent_plan_id',
-                     'plan_stable','outage_shifted','outage_preheat','split_reason'):
-            if name in original:fresh[name]=original[name]
-        apply_search_diagnostics(now,settings,fresh)
+        fresh=worker['forecast']
         fresh.update(calculation_started_at=job['at'],calculation_seconds=job['seconds'],
                      stability_reason='План розраховано у фоні та перевірено за поточними вимірами')
         self.calculation_rejection('plan')
-        return fresh,plan_reference(now,room,floor,outside,fire,self.model,weather,settings,fresh)
+        return fresh,worker['reference']
 
     def publish_equipment(self):
         # AppDaemon's nested attribute transport drops numeric zero/false.
@@ -1898,9 +1919,14 @@ class HeatingClimate(HeatingRecovery,Hass):
             now.timestamp(),grid,outage_now,room,upper,coast_overheat,permitted))
         manual_ending=bool(getattr(self,'_manual_energy_ending',False)
                            and self.memory.get('manual_energy',{}).get('origin_was_idle'))
+        safety_stop=(grid!='on' or not permitted or self.raw('mode')!='Автоматичне керування' or
+                    room is not None and room>=upper or coast_overheat and not once)
+        safety_stop_reason=('temporary_supply' if grid!='on' else
+            'manual_hold' if not permitted or self.raw('mode')!='Автоматичне керування' else
+            'temperature_upper' if room is not None and room>=upper else
+            'inertia_upper' if coast_overheat and not once else None)
         settings['actuator']=dict(action=self.memory.get('last_command'),changed_at=command_at or 0.,
-            safety_stop=grid!='on' or not permitted or self.raw('mode')!='Автоматичне керування' or
-                        room is not None and room>=upper or coast_overheat and not once)
+            safety_stop=safety_stop,safety_stop_reason=safety_stop_reason)
         committed_heat=self.minimum_heat_commit(now.timestamp(),grid,outage_now,room,coast_overheat and not once)
         prior_insurance=self.memory.get('planned_day_insurance')
         if (prior_insurance and 0<=now.timestamp()-prior_insurance[1]<600 and command_at
