@@ -1676,8 +1676,8 @@ def forecast_upper_power(profile):
     certified=certified_upper_power(profile)
     if certified is not None:
         return certified
-    if (profile or {}).get('assumption')=='conservative_auto_prior' and profile.get('physical_mode')=='auto':
-        return 9.
+    if (profile or {}).get('assumption') in ('conservative_auto_prior','electrical_auto_estimate') and profile.get('physical_mode')=='auto':
+        return max(9.,min(10.5,number(profile.get('observed_upper_kw')) or 9.))
     return None
 
 
@@ -1700,6 +1700,17 @@ def power_profile(mode,calibrations,legacy,equipment_version=None,*,kws=False):
     accepted=((calibrations or {}).get('profiles') or {}).get(mode)
     if accepted and (equipment_version is None or accepted.get('equipment_version')==equipment_version):return dict(accepted,physical_mode=mode,assumed=False)
     if mode=='auto' and kws:
+        candidate=((calibrations or {}).get('candidates') or {}).get('auto') or {}
+        bands=candidate.get('bands') or []
+        if (candidate.get('source_schema')=='kws_auto_v1' and candidate.get('power_source')=='kws_phases'
+                and candidate.get('equipment_version')==equipment_version and candidate.get('electrical_validated') is True
+                and (number(candidate.get('electrical_holdout_days')) or 0)>=2
+                and (number(candidate.get('holdout_minutes')) or 0)>=60 and 0<len(bands)<=33
+                and all(number(b.get('return_min')) is not None and number(b.get('return_max')) is not None
+                        and 0<=b['return_min']<b['return_max']<=66 and b['return_max']-b['return_min']==2
+                        and number(b.get('power_kw')) is not None and 0<=b['power_kw']<=9. for b in bands)):
+            return {**candidate,'physical_mode':mode,'assumed':True,'validated':False,
+                    'assumption':'electrical_auto_estimate'}
         return dict(physical_mode=mode,bands=[],intervals=0,minutes=0,prior_kw=3.,
                     assumed=True,validated=False,assumption='conservative_auto_prior')
     return dict(legacy or {},physical_mode=mode,assumed=True,validated=False,

@@ -821,13 +821,21 @@ class NativeController(HeatingClimate):
                 "monitoring":dict(version=version,at=now.timestamp(),strata=result["evidence"]["strata"],
                                   observation_cohort=self.cfg.get("observation_cohort"),
                                   auto_power_only=bool(auto_power_only),
-                                  cooling_update=result["evidence"].get("cooling_update",False)),
+                                  cooling_update=result["evidence"].get("cooling_update",False),
+                                  incremental=result["evidence"].get("incremental",False)),
                 "metrics":result["metrics"],"last_successful_learning":now.isoformat(),
                 "previous_plan_id":(self.memory.get("plan_reference") or {}).get("plan_id"),
                 "rollback_reason":None}
             if result.get("proposed_power"):
                 next_checkpoint["pending_kws_profile"]=result["proposed_power"]
+            if result["evidence"].get("incremental"):
+                next_checkpoint["adaptive_watermarks"]={**(checkpoint.get("adaptive_watermarks") or {}),
+                                                         **result["evidence"]["watermarks"]}
+                next_checkpoint["last_incremental_at"]=now.timestamp()
+                # A regular update isn't the daily full-model certification.
+                next_checkpoint["promotion_day"]=checkpoint.get("promotion_day")
             self._commit_learning_model(new,next_checkpoint,"accepted",
+                "incremental_temperature_update" if result["evidence"].get("incremental") else
                 "kws_independent_thermal_holdout" if result.get("proposed_power") else "independent_holdout_passed")
         else:
             self._learning_status.update(status="rejected",reason="promotion_limits_or_prior_evidence")
@@ -854,6 +862,8 @@ class NativeController(HeatingClimate):
             checkpoint["prior_kws_profile"]=deepcopy(self.memory.get("kws_forecast_profile"))
         values={**self.memory,"model":model,"weather":self.weather,"online_learning":checkpoint,
                 "previous_model":dict(self.model),"predictions":[],"hour_errors":[]}
+        if status=="accepted" and (checkpoint.get("monitoring") or {}).get("incremental"):
+            values["hour_errors"]=list(self.memory.get("hour_errors",()))[-48:]
         profile=self.memory.get("kws_forecast_profile")
         if status=="accepted":
             profile=checkpoint.pop("pending_kws_profile",profile)

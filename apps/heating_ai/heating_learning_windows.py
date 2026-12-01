@@ -293,7 +293,7 @@ def _return_conditioned_steps(rows, times, start, end, first, last):
         return (row.get("thermal_inputs_ok") is True and row.get("astronomical_night") is True
                 and row.get("room_valid") is True and row.get("fire_valid") is True
                 and not row.get("fire_active") and number(row.get("fire")) is not None
-                and row["fire"] <= .2 and not row.get("room_source_disagreement")
+                and row["fire"] <= 1.5 and not row.get("room_source_disagreement")
                 and not row.get("room_sources_suspect") and not row.get("interpolated")
                 and not row.get("duplicate") and row.get("power_quality") != "contradictory"
                 and "tick_gap_or_restart" not in (row.get("shadow_reasons") or ())
@@ -364,9 +364,6 @@ def build_observation_windows(samples, tz):
             counts["anchor_expired"] += 1
             continue
         day = _local_day(start, tz)
-        if day != _local_day(end, tz):
-            counts["local_midnight"] += 1
-            continue
         identity = tuple(first.get(k) for k in IDENTITY)
         fit_meta={}
         steps, reasons = _continuous(rows,times,start,end,identity,physics=True,fit_meta=fit_meta)
@@ -722,6 +719,83 @@ def evaluate_cooling(windows, model, *, validation_windows=None):
                 holdout_start=holdout[-1]["day"], cooling_preview=True,
                 parameter_support=thermal_parameter_support(
                     train+holdout, train, holdout, ("room_loss",)))
+
+
+def adapt_room_coefficients(windows, model, checkpoint, now, equipment=None):
+    """One bounded, duration-weighted update from new measured temperature spans.
+
+    Return is a measured proxy for floor temperature, not measured boiler kW.
+    In near-room spans the loss term dominates; warmer spans identify transfer.
+    Do not use the same span to estimate both coefficients. Unknown heat input
+    stays unknown. Existing physical qualification/solar exclusions are retained.
+    """
+    stamp=now.timestamp()
+    marks=checkpoint.get("adaptive_watermarks") or {}
+    if stamp < (number(checkpoint.get("last_incremental_at")) or 0.)+7200:
+        return None
+    sums={key: [0.,0.,0.,0] for key in BASE_FIT_FIELDS}
+    used={key:[] for key in BASE_FIT_FIELDS}
+    ends={key: max(number(marks.get(key)) or 0.,number(checkpoint.get("evidence_after")) or 0.)
+          for key in BASE_FIT_FIELDS}
+    # At most the existing retained evidence (500 windows / 4800 steps).
+    # Each window contributes once per relevant coefficient, across restarts.
+    for w in sorted(windows,key=lambda row:row["start"]):
+        start,end=w["start"],w["end"]
+        duration=end-start
+        if (not 900<=duration<=7200 or end>stamp or w.get("fit_only")
+                or w.get("solar_only") or w.get("sun",1.)>.02
+                or equipment is not None and w["equipment"][1:]!=list(equipment)):
+            continue
+        steps=w.get("steps") or []
+        if not steps or any(number(s[1]) is None or number(s[4]) is None
+                           or not 0<s[4]<65 or not 0<s[0]<=600 for s in steps):
+            continue
+        if abs(sum(s[0] for s in steps)-duration)>1 or abs(w["room_end"]-w["room_start"])>.6:
+            continue
+        room=w["room_start"]
+        mean_gap=sum(s[0]*(room-s[1]) for s in steps)/duration
+        mean_return=sum(s[0]*(s[4]-room) for s in steps)/duration
+        if mean_gap<5.:
+            continue
+        key="room_loss" if abs(mean_return)<=2. else "floor_air" if mean_return>=3. else None
+        if key is None or start<ends[key] or start< sums[key][2]:
+            continue
+        # Condition on the observed return throughout; don't simulate heat
+        # from an unavailable meter or confuse loss with commanded power.
+        observed={**w,"return_conditioned":True,"steps":[[s[0],s[1],None,0.,s[4]] for s in steps]}
+        error=_errors([observed],model)[0]
+        test={**model,key:model[key]*1.1}
+        sensitivity=(_errors([observed],test)[0]-error)/.1
+        if abs(sensitivity)<.1:
+            continue
+        # A single sensor-quantized endpoint cannot dominate the estimate.
+        # New evidence receives more weight, with a 48-hour half-life.
+        adjustment=max(-.2,min(.2,-error/sensitivity))
+        weight=duration*2**(-max(0.,stamp-end)/172800.)
+        item=sums[key]
+        item[0]+=weight*adjustment; item[1]+=weight; item[2]=end; item[3]+=duration
+        used[key].append(observed)
+    proposed,watermarks,metrics={},{},{}
+    for key,(total,weight,end,seconds) in sums.items():
+        if not weight or seconds<1800:
+            continue
+        # Blend the weighted estimate with the accepted coefficient.
+        # A two-hour analysis moves at most 1%, and cannot cross physical bounds.
+        change=max(-.01,min(.01,.2*total/weight))
+        low,high=BOUNDS[key]
+        value=max(low,min(high,model[key]*(1+change)))
+        if abs(value-model[key])<.001*model[key]:
+            continue
+        proposed[key]=value; watermarks[key]=end
+        metrics[key]={"windows":len(used[key]),"minutes":round(seconds/60,1),
+                      "old":_score(used[key],model),
+                      "new":_score(used[key],{**model,key:value})}
+    if not proposed:
+        return None
+    return dict(proposed=proposed,metrics={"incremental":metrics},
+                evidence=dict(status="accepted",strata={},incremental=True,
+                              watermarks=watermarks),
+                evidence_fingerprint=sha256(_encode(["incremental_room_v1",proposed,watermarks])).hexdigest())
 
 
 def evaluate_windows(windows, model, equipment=None):
@@ -1570,6 +1644,17 @@ def model_drift_allowed(active, proposed, state, now):
 
 
 def promotion_allowed(active, fitted_base, proposed, evidence, state, now, *, legacy_day=None):
+    if evidence.get("incremental"):
+        marks=state.get("adaptive_watermarks") or {}
+        watermarks=evidence.get("watermarks") or {}
+        stamp=now.timestamp()
+        return (active==fitted_base and active.get("validated") is True and bool(proposed)
+                and evidence.get("status")=="accepted" and set(proposed)==set(watermarks)
+                and stamp>=max(state.get("frozen_until",0), (state.get("last_incremental_at") or 0)+7200)
+                and all(k in BASE_FIT_FIELDS and number(proposed[k]) is not None
+                        and BOUNDS[k][0]<=proposed[k]<=BOUNDS[k][1]
+                        and 0<abs(proposed[k]-active[k])<=.01*abs(active[k])+1e-12
+                        and (number(marks.get(k)) or 0.)<watermarks[k]<=stamp for k in proposed))
     date=now.date().isoformat()
     baseline=(legacy_day or {}).get("baseline",active) if (legacy_day or {}).get("date")==date else active
     return (active==fitted_base and active.get("validated") is True and bool(proposed)
@@ -1611,15 +1696,18 @@ def rollback_reason(rows, strata):
 def monitored_snapshot(snapshot, checkpoint):
     """Replay the same prospective plan with the pre-update loss coefficient."""
     prior = checkpoint.get("prior_model") or {}
+    if (checkpoint.get("monitoring") or {}).get("incremental"):
+        return {**snapshot, "candidate":{"coefficients":{k:prior[k] for k in BASE_FIT_FIELDS if k in prior}}}
     if (checkpoint.get("monitoring") or {}).get("cooling_update") and number(prior.get("room_loss")) is not None:
         return {**snapshot, "candidate":{"coefficients":{"room_loss":prior["room_loss"]}}}
     return snapshot
 
 
 def monitored_rollback(checks, monitoring):
-    if not monitoring.get("cooling_update"):
+    if not (monitoring.get("cooling_update") or monitoring.get("incremental")):
         return rollback_reason(checks, monitoring["strata"])
-    for horizon, minimum, days in ((1,12,3),(3,6,2)):
+    thresholds=((1,2,1),(3,2,1)) if monitoring.get("incremental") else ((1,12,3),(3,6,2))
+    for horizon, minimum, days in thresholds:
         cohort = list(independent_checks(checks, horizon))
         if len(cohort) < minimum or len({r["day"] for r in cohort}) < days:
             continue
@@ -1676,6 +1764,7 @@ def _run_learning(path, rows, forecasts, model, checkpoint, now, eligible, power
     coverage=_coverage(windows)
     cooldown=stamp<checkpoint.get("frozen_until",0)
     power_eligible=(power_context or {}).get("eligible",eligible)
+    incremental_eligible=eligible and not cooldown
     result=dict(status="frozen" if not eligible or cooldown else "insufficient_data",
                 reason="rollback_cooldown" if cooldown else
                        "current_conditions_unqualified" if not eligible else "qualified_inputs_required",
@@ -1688,7 +1777,7 @@ def _run_learning(path, rows, forecasts, model, checkpoint, now, eligible, power
                 current_reasons=window_report["current_observation_quality"]["reasons"],
                 solar_weather=window_report.get("solar_weather",{}),
                 analysis_status="pending", analysis_blockers=[])
-    evidence_key = sha256(_encode(["whole_house_loss_v2",now.date().isoformat(),model,eligible,cooldown,power_context,
+    evidence_key = sha256(_encode(["whole_house_loss_v3",now.date().isoformat(),model,eligible,cooldown,power_context,
                                   [(w['start'],w['end']) for w in windows],
                                   [(f['snapshot']['start'],f['checks']) for f in archive]])).hexdigest()
     previous_report = saved["report"]
@@ -1713,7 +1802,7 @@ def _run_learning(path, rows, forecasts, model, checkpoint, now, eligible, power
         reason=monitored_rollback(assessed,monitoring) if monitor_eligible else None
         if reason:
             result.update(status="rolled_back",reason=reason,rollback=True)
-        elif eligible or power_eligible:
+        elif (eligible or power_eligible) and not monitoring.get("incremental"):
             result.update(status="collecting",reason="post_promotion_monitoring")
             # Allow further updates only after accumulating comparable checks.
             for horizon,min_count,days in ((1,12,3),(3,6,2)):
@@ -1737,10 +1826,6 @@ def _run_learning(path, rows, forecasts, model, checkpoint, now, eligible, power
                           reason=",".join(blockers) or "holdout_forecasts_required")
         if thermal.get("cooling_preview"):
             result["metrics"]={"cooling":{key:thermal[key] for key in ("old","shadow","persistence","broader_holdout")}}
-            if eligible and thermal["status"]=="holdout_passed":
-                result.update(status="accepted",reason="cooling_holdout_passed",proposed=thermal["coefficients"],
-                    evidence=dict(status="accepted",strata={},cooling_update=True),
-                    evidence_fingerprint=evidence_key)
         if thermal.get("coefficients") and not thermal.get("cooling_preview"):
             scored=[r for item in archive if item["snapshot"]["model"]==model
                     and item["snapshot"]["start"]>=checkpoint.get("evidence_after",0)
@@ -1776,6 +1861,14 @@ def _run_learning(path, rows, forecasts, model, checkpoint, now, eligible, power
             if power_eligible and power.get("profile"):
                 result.update(status="accepted",reason=power["reason"],proposed_power=power["profile"],
                               evidence=power["gate"],metrics=power["gate"]["metrics"],evidence_fingerprint=power["fingerprint"])
+    if (incremental_eligible and model.get("validated") is True and not result.get("rollback")
+            and not result.get("proposed_power") and not result.get("proposed")):
+        context=power_context or {}
+        equipment=(context["equipment"],context["mode"]) if "equipment" in context and "mode" in context else None
+        update=adapt_room_coefficients(windows,model,checkpoint,now,equipment)
+        if update:
+            result.update(update,status="accepted",reason="incremental_temperature_update",
+                          analysis_status="accepted",analysis_blockers=[])
     payload=dict(windows=windows,forecasts=archive,comparisons=[],report={
         "status":result["status"], "reason":result["reason"], "updated_at":stamp,
         "evidence_key":None if result.get("proposed") or result.get("proposed_power") or result.get("rollback") else evidence_key,
