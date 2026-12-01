@@ -192,6 +192,37 @@ class ProductionTests(unittest.IsolatedAsyncioTestCase):
             boot_id="fixture-boot",owner_epoch=1,fenced=False))
         return hass, app
 
+    async def test_historical_room_seed_uses_recorder_executor_not_generic_worker(self):
+        with package(self.root / "package") as (component, _):
+            hass = FakeHA()
+            sources = ("sensor.room","sensor.return","sensor.outside","sensor.fire")
+            history = Mock(return_value={})
+            async def database_job(function):
+                self.assertIs(asyncio.get_running_loop(),hass.loop)
+                return await asyncio.to_thread(function)
+            recorder = SimpleNamespace(async_add_executor_job=AsyncMock(side_effect=database_job))
+            get_instance = Mock(return_value=recorder)
+            modules = {
+                "homeassistant.components.recorder": module("homeassistant.components.recorder",
+                                                            get_instance=get_instance),
+                "homeassistant.components.recorder.history": module(
+                    "homeassistant.components.recorder.history",get_significant_states=history),
+            }
+            now = datetime(2026,1,20,12,tzinfo=timezone.utc)
+            with patch.dict(sys.modules,modules), patch.object(component,"solar_context",
+                    return_value={"days":{"synthetic":{}}}), patch.object(component.learning,
+                    "historical_room_windows",return_value=[]):
+                windows = await asyncio.to_thread(component.NativeController._historical_room_windows,
+                    hass,sources,now,50.,30.)
+            self.assertEqual(windows,[])
+            self.assertEqual(recorder.async_add_executor_job.await_count,10)
+            self.assertEqual(get_instance.call_count,10)
+            self.assertEqual(history.call_count,10)
+            for call in history.call_args_list:
+                self.assertEqual(call.kwargs["entity_ids"],list(sources))
+                self.assertTrue(call.kwargs["no_attributes"])
+                self.assertFalse(call.kwargs["include_start_time_state"])
+
     async def test_outage_zero_heat_needs_exact_topology_and_no_conflicting_evidence(self):
         with package(self.root / "package") as (component, _):
             hass,app=self.controller(component)

@@ -70,3 +70,33 @@ class DeficitFillTests(TestCase):
         self.assertEqual(result['heat_segments'],baseline['heat_segments'])
         self.assertGreaterEqual(result['night_fill_safety_rejections'],1)
         self.assertLessEqual(result['local_alternatives_evaluated'],24)
+
+    def test_unsafe_auto_upper_bound_is_not_relaxed(self):
+        # Synthetic unvalidated AUTO: worst-case continuous 9.84 kW must
+        # remain unsafe even though nominal expected delivery is much lower.
+        profile=dict(physical_mode='auto',assumption='electrical_auto_estimate',
+                     observed_upper_kw=9.84,source_schema='kws_auto_v1',
+                     bands=[dict(return_min=lo,return_max=lo+2,power_kw=4.)
+                            for lo in range(10,50,2)])
+        settings=dict(self.settings,modulation_profile=profile)
+        model=dict(self.model,heat_gain=1.8,floor_decay=.25)
+        baseline=replay(self.now,19.,20.,-8.,0.,model,self.weather,settings,
+                        [],True,3.,reserve_checked=True)
+        self.assertIsNotNone(baseline)
+        self.assertIsNone(replay(self.now,19.,20.,-8.,0.,model,self.weather,settings,
+            [dict(start=self.left,end=self.right)],True,3.,reserve_checked=True,
+            strict_upper=True))
+        result=refine_night_plan(self.now,19.,20.,-8.,0.,model,self.weather,
+                                 settings,3.,baseline)
+        self.assertGreaterEqual(result['night_fill_safety_rejections'],1)
+        self.assertLessEqual(result['morning_reserve']['deficit_degree_hours'],
+                             baseline['morning_reserve']['deficit_degree_hours'])
+
+    def test_energy_budget_is_not_bypassed_by_gap_filling(self):
+        baseline=self.baseline()
+        budget=dict(start=self.left,end=self.right,remaining_kwh=6.)
+        settings=dict(self.settings,cycle_energy_budget=budget)
+        result=self.refine(baseline,settings)
+        total=sum(s['kwh'] for s in result['heat_segments']
+                  if self.left<=s['start']<self.right)
+        self.assertLessEqual(total,6.001)
