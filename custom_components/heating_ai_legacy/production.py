@@ -9,6 +9,7 @@ import logging
 import os
 from tempfile import NamedTemporaryFile
 from datetime import datetime, timedelta
+from functools import partial
 import fcntl
 from math import isfinite
 from hashlib import sha256
@@ -28,7 +29,7 @@ from homeassistant.helpers import entity_registry
 from homeassistant.helpers.dispatcher import async_dispatcher_connect
 
 from .native_controller.heating_climate import HeatingClimate
-from .native_controller.heating_environment import reliability
+from .native_controller.heating_environment import reliability, solar_context
 from .native_controller import heating_learning_windows as learning
 from .native_controller.heating_model import comfort_at, number, retain_kws_profile
 from .native_controller.heating_ui import system_fields
@@ -612,6 +613,28 @@ class NativeController(HeatingClimate):
                      or auto_evidence > previous.get("auto_evidence", 0.))):
             self.run_diagnostic("learning", self.daily_learn, slot="adaptive")
 
+    @staticmethod
+    def _historical_room_windows(hass, sources, now, latitude, longitude):
+        from homeassistant.components.recorder.history import get_significant_states
+        windows=[]
+        for offset in range(10,0,-1):
+            start=(now-timedelta(days=offset)).replace(hour=22,minute=0,second=0,microsecond=0)
+            end=(start+timedelta(days=1)).replace(hour=7)
+            if end>now:
+                continue
+            geometry=solar_context(latitude,longitude,start).get("days",{})
+            def night(at):
+                day=geometry.get(datetime.fromtimestamp(at,now.tzinfo).date().isoformat())
+                return bool(day and (at<=day["sunrise"] or at>=day["sunset"]))
+            if not geometry:
+                continue
+            records=get_significant_states(hass,start-timedelta(hours=2),end,
+                entity_ids=list(sources),include_start_time_state=False,no_attributes=True)
+            series=[[(row.last_updated.timestamp(),number(row.state)) for row in records.get(entity,())]
+                    for entity in sources]
+            windows.extend(learning.historical_room_windows(series,start.timestamp(),end.timestamp(),night,now.tzinfo))
+        return windows
+
     def daily_learn(self, kwargs=None, *, slot=None, **extra):
         if self._learning_job is not None or self.memory.get("state_load_error") or (not self._learning_rows and
                 not (self.memory.get("power_calibrations") or {}).get("candidates")):
@@ -644,13 +667,20 @@ class NativeController(HeatingClimate):
         try:
             cohort = self.cfg.get("observation_cohort")
             evidence_name = f"online_learning_house_loss-{cohort}.json" if cohort else "online_learning_house_loss.json"
+            room_sources=learning.fixed_mean_sources(self.cfg)
+            history_loader=None
+            if room_sources:
+                config=self.hass.config
+                history_loader=partial(self._historical_room_windows,self.hass,
+                    (*room_sources,self.cfg["return"],self.cfg["outside"],self.cfg["fireplace"]),
+                    now,config.latitude,config.longitude)
             self.submit_to_executor(learning.run_learning,self.directory/evidence_name,
                 tuple(self._learning_rows),tuple(self._learning_forecasts),issued["model"],
                 deepcopy(self.memory.get("online_learning") or {}),now,eligible,
                 dict(mode=self.cfg.get("boiler_power_mode","unconfirmed"),equipment=issued["equipment"],
                      eligible=power_eligible,calibrations=deepcopy(self.memory.get("power_calibrations") or {}),
                      active=deepcopy(self.memory.get("kws_forecast_profile")),
-                     solar_risk=issued["solar_risk"]),
+                     solar_risk=issued["solar_risk"]),history_loader,
                 callback=self._learning_finished,job_id=issued["id"])
         except Exception as exc:
             self._learning_job=None
@@ -669,7 +699,7 @@ class NativeController(HeatingClimate):
         self._learning_status={k:v for k,v in result.items()
                                if k in ("status","reason","metrics","independent_windows","qualified_minutes",
                                         "verified_reports","rejection_counts","current_reasons","eligibility_counts",
-                                        "analysis_status","analysis_blockers","parameter_support","solar","solar_prospective","solar_weather")}
+                                        "analysis_status","analysis_blockers","parameter_support","solar","solar_prospective","solar_weather","history_seed")}
         if result.get("power_learning") is not None:
             self.memory.setdefault("online_learning",{})["power_learning"]=result["power_learning"]
         self._apply_learning_result(issued,result)
@@ -2237,6 +2267,8 @@ class NativeController(HeatingClimate):
                 analysis_status=report.get("analysis_status","pending"),
                 analysis_blockers=report.get("analysis_blockers",[]),
                 parameter_support=report.get("parameter_support",{}),
+                historical_import=report.get("history_seed"),
+                incremental_metrics=metrics.get("incremental",accepted_metrics.get("incremental",{})),
                 thermal_holdout=metrics.get("cooling",accepted_metrics.get("cooling",{})),
                 thermal_learning_available=self._learning_eligible(),
                 thermal_evidence_fingerprint=checkpoint.get("fingerprint"),

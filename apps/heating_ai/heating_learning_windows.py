@@ -364,6 +364,7 @@ def build_observation_windows(samples, tz):
             counts["anchor_expired"] += 1
             continue
         day = _local_day(start, tz)
+        midnight = day != _local_day(end, tz)
         identity = tuple(first.get(k) for k in IDENTITY)
         fit_meta={}
         steps, reasons = _continuous(rows,times,start,end,identity,physics=True,fit_meta=fit_meta)
@@ -373,6 +374,9 @@ def build_observation_windows(samples, tz):
         solar_only = not fit_meta and _solar_only_window(first,row,steps,reasons,end-start)
         if fit_meta and any(step[3] is None or step[3]>.02 for step in steps):
             reasons.add("fit_only_solar_context")
+        if midnight:
+            reasons.add("local_midnight")
+            solar_only=False
         if reasons and not solar_only:
             conditioned = _return_conditioned_steps(rows, times, start, end, first, row)
             if conditioned and "room_jump" not in reasons:
@@ -721,6 +725,66 @@ def evaluate_cooling(windows, model, *, validation_windows=None):
                     train+holdout, train, holdout, ("room_loss",)))
 
 
+def fixed_mean_sources(config):
+    sources=tuple(config.get("room_dependencies") or ())
+    if len(sources)!=2 or not all(s.startswith("sensor.") for s in sources):
+        return ()
+    for state,_ in (config.get("observation_templates") or {}).values():
+        compact="".join(state.split()).replace('"',"'")
+        for a,b in (sources,sources[::-1]):
+            expected=("{%seta=states('"+a+"')|float(none)%}"
+                      "{%setb=states('"+b+"')|float(none)%}"
+                      "{{((a+b)/2)|round(2)ifa isnotnoneandb isnotnoneelsenone}}")
+            if compact==expected.replace(" ",""):
+                return sources
+    return ()
+
+
+def historical_room_windows(series, start, end, night, tz):
+    """Rebuild a fixed two-room mean from recorded physical state changes.
+
+    series: two rooms, return, outdoor, fireplace, each (timestamp, value).
+    Values are held only within their physical freshness limit. No power or
+    equipment identity is invented. Unknown samples invalidate only a span.
+    """
+    if len(series)!=5 or any(not rows for rows in series):
+        return []
+    times=[[item[0] for item in rows] for rows in series]
+    def reading(i,at,age):
+        idx=bisect_right(times[i],at)-1
+        if idx<0 or not 0<=at-times[i][idx]<=age:
+            return None
+        return number(series[i][idx][1])
+    def room(at):
+        a,b=(reading(i,at,7200.) for i in (0,1))
+        return (a+b)/2 if a is not None and b is not None and 5<=a<=40 and 5<=b<=40 else None
+    events=sorted({t for i in (0,1) for t in times[i] if start<=t<=end})
+    windows=[]; index=0
+    while index<len(events):
+        a=events[index]; j=bisect_left(events,a+1800.,lo=index+1)
+        if j>=len(events):
+            break
+        b=events[j]; index=j+1
+        ra,rb=room(a),room(b)
+        if b-a>7200 or ra is None or rb is None or abs(rb-ra)>.6:
+            continue
+        steps=[]; cursor=a
+        while cursor<b-1e-6:
+            dt=min(300.,b-cursor)
+            probe,outside,fire=(reading(i,cursor,age) for i,age in ((2,1200.),(3,5400.),(4,7200.)))
+            current=room(cursor)
+            if (current is None or probe is None or outside is None or fire is None
+                    or not 0<probe<65 or not -70<=outside<=80 or not 5<=fire<=50
+                    or fire-current>1.5 or not night(cursor) or not night(cursor+dt-1e-6)):
+                steps=[]; break
+            steps.append([dt,outside,None,0.,probe]); cursor+=dt
+        if steps:
+            windows.append(dict(start=a,end=b,day=_local_day(a,tz),room_start=ra,room_end=rb,
+                floor=steps[0][4],steps=steps,heat=0.,idle=0.,sun=0.,manual=False,
+                equipment=[None,None,"unknown"],return_conditioned=True,historical_room=True))
+    return windows
+
+
 def adapt_room_coefficients(windows, model, checkpoint, now, equipment=None):
     """One bounded, duration-weighted update from new measured temperature spans.
 
@@ -744,7 +808,7 @@ def adapt_room_coefficients(windows, model, checkpoint, now, equipment=None):
         duration=end-start
         if (not 900<=duration<=7200 or end>stamp or w.get("fit_only")
                 or w.get("solar_only") or w.get("sun",1.)>.02
-                or equipment is not None and w["equipment"][1:]!=list(equipment)):
+                or equipment is not None and not w.get("historical_room") and w["equipment"][1:]!=list(equipment)):
             continue
         steps=w.get("steps") or []
         if not steps or any(number(s[1]) is None or number(s[4]) is None
@@ -1718,16 +1782,16 @@ def monitored_rollback(checks, monitoring):
     return None
 
 
-def run_learning(path, rows, forecasts, model, checkpoint, now, eligible, power_context=None):
+def run_learning(path, rows, forecasts, model, checkpoint, now, eligible, power_context=None, history_loader=None):
     """One bounded executor task; return a proposal and never touch HA state."""
     with _JOB_LOCK:
         try:
-            return _run_learning(path,rows,forecasts,model,checkpoint,now,eligible,power_context)
+            return _run_learning(path,rows,forecasts,model,checkpoint,now,eligible,power_context,history_loader)
         except Exception as exc:
             return dict(status="frozen",reason="learning_storage_or_data_error",fault=type(exc).__name__)
 
 
-def _run_learning(path, rows, forecasts, model, checkpoint, now, eligible, power_context=None):
+def _run_learning(path, rows, forecasts, model, checkpoint, now, eligible, power_context=None, history_loader=None):
     try:
         saved=load_evidence(path)
     except FileNotFoundError:
@@ -1738,7 +1802,19 @@ def _run_learning(path, rows, forecasts, model, checkpoint, now, eligible, power
     latest=windows[-1]["end"] if windows else cutoff
     fresh=[dict(r,report_verified=False) if (report_time(r) or math.inf)<=latest else r for r in rows]
     window_report=build_observation_windows(fresh,now.tzinfo)
-    windows=(windows+window_report["windows"])[-500:]
+    windows=windows+window_report["windows"]
+    history_seed=saved["report"].get("history_seed")
+    if history_loader is not None and history_seed is None:
+        # Private Recorder history, no extra store and no startup I/O.
+        try:
+            boundary=min((w["start"] for w in windows),default=stamp)
+            imported=[w for w in history_loader() if cutoff<=w["start"]<w["end"]<=boundary]
+            windows=imported+windows
+            history_seed={"status":"imported","windows":len(imported),
+                          "minutes":round(sum(w["end"]-w["start"] for w in imported)/60,1)}
+        except Exception as exc:
+            history_seed={"status":"unavailable","fault":type(exc).__name__,"windows":0}
+    windows=windows[-500:]
     steps=sum(len(w["steps"]) for w in windows)
     trim=0
     while steps>4800:
@@ -1778,7 +1854,7 @@ def _run_learning(path, rows, forecasts, model, checkpoint, now, eligible, power
                 solar_weather=window_report.get("solar_weather",{}),
                 analysis_status="pending", analysis_blockers=[])
     evidence_key = sha256(_encode(["whole_house_loss_v3",now.date().isoformat(),model,eligible,cooldown,power_context,
-                                  [(w['start'],w['end']) for w in windows],
+                                  history_seed,[(w['start'],w['end']) for w in windows],
                                   [(f['snapshot']['start'],f['checks']) for f in archive]])).hexdigest()
     previous_report = saved["report"]
     if previous_report.get("evidence_key")==evidence_key:
@@ -1786,6 +1862,7 @@ def _run_learning(path, rows, forecasts, model, checkpoint, now, eligible, power
                     analysis_status=previous_report.get("analysis_status","pending"),
                     analysis_blockers=previous_report.get("analysis_blockers",[]),
                     parameter_support=previous_report.get("parameter_support",{}),
+                    history_seed=history_seed,
                     metrics=previous_report.get("metrics",{}),
                     power_learning=previous_report.get("power_learning"),
                     solar=previous_report.get("solar"),
@@ -1869,8 +1946,9 @@ def _run_learning(path, rows, forecasts, model, checkpoint, now, eligible, power
         if update:
             result.update(update,status="accepted",reason="incremental_temperature_update",
                           analysis_status="accepted",analysis_blockers=[])
+    result["history_seed"]=history_seed
     payload=dict(windows=windows,forecasts=archive,comparisons=[],report={
-        "status":result["status"], "reason":result["reason"], "updated_at":stamp,
+        "history_seed":history_seed,"status":result["status"], "reason":result["reason"], "updated_at":stamp,
         "evidence_key":None if result.get("proposed") or result.get("proposed_power") or result.get("rollback") else evidence_key,
         "power_learning":result.get("power_learning"),"solar":result.get("solar"),
         "solar_prospective":result.get("solar_prospective"),
