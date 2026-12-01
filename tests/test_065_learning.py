@@ -67,9 +67,11 @@ class LearnerGates(unittest.TestCase):
             planning_grid_state='off',get_state=lambda key:'off',voltage_status={},power_quality='unknown')
         self.assertFalse(fn(ctrl,None))
         ctrl.cfg['boiler_outage_isolation_relay']='switch.energy_meter_kotel'
+        self.assertFalse(fn(ctrl,None))
+        ctrl.voltage_status={'phases_v':[0,0,0]}
         self.assertTrue(fn(ctrl,None));self.assertFalse(fn(ctrl,3.))
         ctrl.voltage_status={'phases_v':[0,230,0]};self.assertFalse(fn(ctrl,None))
-        ctrl.voltage_status={};ctrl.power_quality='contradictory';self.assertFalse(fn(ctrl,None))
+        ctrl.voltage_status={'phases_v':[0,0,0]};ctrl.power_quality='contradictory';self.assertFalse(fn(ctrl,None))
 
     def test_proven_outage_yields_thermal_window_not_strict_electrical_validation(self):
         from heating_learning_windows import build_observation_windows

@@ -97,6 +97,8 @@ def coast(room, floor, outside, fire_delta, model, hours=3):
 
 def coast_trajectory(now,room,floor,outside,fire_delta,model,settings,hours=3,upper=False):
     rows=[dict(ts=now.timestamp(),temperature=room)]
+    if upper:
+        fire_delta = settings.get('fire_upper_delta',fire_delta)
     for i in range(int(hours*12)):
         when=now+timedelta(minutes=5*i)
         weather=settings.get('environment_weather',[])
@@ -554,7 +556,7 @@ def search_input_key(now,room,floor,outside,fire,model,weather,settings):
           'sleep_end','strategy','split_comfort','morning_min_minutes','upper_margin','day_price','night_price',
           'budget_multiplier','reserve_errors','cycle_energy_budget','outage_advance_limit',
           'morning_elapsed_minutes','confirmed_completed_minutes','confirmed_morning_kwh',
-          'manual_completed_minutes')
+          'manual_completed_minutes','fire_upper_delta','recovery_deficit')
     outage=settings.get('outage_schedule') or {}
     solar=(settings.get('environment') or {}).get('solar',{})
     data=dict(version=SEARCH_POLICY_VERSION,environment_policy_version=ENVIRONMENT_POLICY_VERSION,
@@ -642,14 +644,15 @@ def _plan(now, room, floor, outside, fire_delta, model, forecast, settings, powe
     start_stamp=now.timestamp()
     actuator=settings.get('actuator') or {};actuator_enabled=bool(actuator)
     upper_power=forecast_upper_power(settings.get('modulation_profile'))
-    risk_enabled=upper_power is not None or has_upper_risk(settings)
+    fire_upper_delta=settings.get('fire_upper_delta',fire_delta)
+    risk_enabled=upper_power is not None or fire_upper_delta>fire_delta or has_upper_risk(settings)
     beams = [(0., room, floor, [], [], 0., room, room, 0.,actuator.get('action'),actuator.get('changed_at',0.),0.,room,floor,0.,0.,0.)]
     budget=settings.get('cycle_energy_budget') or {}
     def rank(value):
         excess=max(0.,value[11]-budget['remaining_kwh']) if budget else 0.
         if prefer_night:
             return (round(value[8],5),round(value[16],4),round(excess,4),value[0])
-        return (round(value[8],5),round(excess,4),value[0]) if cycle_policy else (value[0],)
+        return (round(value[8],5),round(excess,4),value[0]) if cycle_policy or settings.get('recovery_deficit') else (value[0],)
     night_target=max(settings["lower"], settings["target"]-.5)
     profile=settings.get('modulation_profile')
     anchor=settings.get('modulation_anchor')
@@ -710,10 +713,12 @@ def _plan(now, room, floor, outside, fire_delta, model, forecast, settings, powe
             if 'night_target' in settings:
                 desired=(limit_low+.05 if zone=='Сон' else
                          min(limit_high-.1,wanted+.5*(limit_high-wanted)))
-            fire_gain=model['fire_gain']*max(0.,fire_delta*math.exp(-elapsed_minutes/120))
+            decay=model['fire_gain']*math.exp(-elapsed_minutes/120)
+            fire_gain=max(0.,fire_delta)*decay
+            fire_upper_gain=max(0.,fire_upper_delta)*decay
             minutes=tm.hour*60+tm.minute
             values=(stamp,elapsed_minutes,out,gains,limit_low,limit_high,desired,middle,
-                    morning,evening,morning_bucket,fire_gain,in_window(tm,settings["start"],settings["end"]),
+                    morning,evening,morning_bucket,fire_gain,fire_upper_gain,in_window(tm,settings["start"],settings["end"]),
                     (420-minutes)%1440)
             time_inputs[key]=values
         return values
@@ -785,7 +790,7 @@ def _plan(now, room, floor, outside, fire_delta, model, forecast, settings, powe
                                     (deadline,finish,deadline_inputs,end_stamp))
                     for tm,end,values,stop_stamp in pieces:
                         (stamp,elapsed_minutes,out,gains,limit_low,limit_high,desired,middle,
-                         morning,evening,morning_bucket,fire_gain,inside,until_morning)=values
+                         morning,evening,morning_bucket,fire_gain,fire_upper_gain,inside,until_morning)=values
                         dt=(stop_stamp-stamp)/3600
                         reserved_here=reserved_exact and reserved_exact[0]<=tm and end<=reserved_exact[1]
                         active = (heat or reserved_here) and masks[j]
@@ -819,7 +824,7 @@ def _plan(now, room, floor, outside, fire_delta, model, forecast, settings, powe
                         delivered_kw=effective_kw
                         nr,nf=integrate(nr,nf,out,delivered_kw,fire_gain,dt,gains[0])
                         risk_kw=max(delivered_kw,upper_power) if active and upper_power is not None else delivered_kw
-                        ur,uf=(integrate(ur,uf,out,risk_kw,fire_gain,dt,gains[1])
+                        ur,uf=(integrate(ur,uf,out,risk_kw,fire_upper_gain,dt,gains[1])
                                if risk_enabled else (nr,nf))
                         # A session remains unsafe if its stored heat overshoots
                         # later, after the boiler has stopped (including daytime).

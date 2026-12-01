@@ -202,6 +202,8 @@ class ProductionTests(unittest.IsolatedAsyncioTestCase):
             app.power_quality="unknown"
             self.assertFalse(app._learning_proven_zero_heat(None))
             app.cfg["boiler_outage_isolation_relay"]="switch.kws"
+            self.assertFalse(app._learning_proven_zero_heat(None))
+            app.voltage_status={"phases_v":[0.,0.,0.]}
             self.assertTrue(app._learning_proven_zero_heat(None))
             self.assertFalse(app._learning_proven_zero_heat(3.))
             app.voltage_status={"phases_v":[230.,None,None]}
@@ -216,6 +218,7 @@ class ProductionTests(unittest.IsolatedAsyncioTestCase):
             app.cfg["kws_relay"]="switch.other"
             self.assertFalse(app._learning_proven_zero_heat(None))
             app.cfg["kws_relay"]="switch.kws"
+            app.voltage_status={"phases_v":[0.,0.,0.]}
             with patch.object(component.time,"time",return_value=1000.):
                 self.assertTrue(app._capture_sample_power(None))
             with patch.object(component.time,"time",return_value=1015.):
@@ -235,7 +238,7 @@ class ProductionTests(unittest.IsolatedAsyncioTestCase):
             app.cfg["boiler_power_mode"]="fixed_6"
             app.memory["equipment_version"]=1
             app.climate_tz=timezone.utc
-            app._learning_eligible=Mock(return_value=True)
+            app._learning_control_eligible=Mock(return_value=True)
             issued=dict(model=dict(app.model),equipment=1,generation=app._learning_generation,
                         started=time.monotonic())
             outcome={"solar":dict(status="holdout_passed",risk_eligible=True,coefficient=.5,
@@ -271,7 +274,7 @@ class ProductionTests(unittest.IsolatedAsyncioTestCase):
             app.climate_tz=timezone.utc
             app.cfg["boiler_power_mode"]="fixed_6"
             app.memory["equipment_version"]=1
-            app._learning_eligible=Mock(return_value=True)
+            app._learning_control_eligible=Mock(return_value=True)
             risk=dict(identity=[6,1,"fixed_6"],status="holdout_passed",coefficient=.5,
                       comfort_credit=False,stored_at=1000.,holdout_end=900.,ventilation_model={})
             app.memory["online_learning"]={"solar_risk_candidate":deepcopy(risk)}
@@ -290,13 +293,13 @@ class ProductionTests(unittest.IsolatedAsyncioTestCase):
             issued["solar_risk"]=deepcopy(active)
             rollback=dict(status="rollback_required",identity=risk["identity"],coefficient=.5,
                           issued_after=active["nominal_at"],rollback_reason="forecast_quality_regression")
-            app._learning_eligible=Mock(return_value=False)
+            app._learning_control_eligible=Mock(return_value=False)
             app._update_solar_credit(issued,{"solar_prospective":rollback})
             revoked=app.active_solar_risk_certificate()
             self.assertFalse(revoked["comfort_credit"])
             self.assertGreater(revoked["nominal_frozen_until"],revoked["nominal_revoked_at"])
             issued["solar_risk"]=deepcopy(revoked)
-            app._learning_eligible=Mock(return_value=True)
+            app._learning_control_eligible=Mock(return_value=True)
             app._update_solar_credit(issued,{"solar_prospective":report})
             self.assertFalse(app.active_solar_risk_certificate()["comfort_credit"])
             app.memory["online_learning"]["evidence_after"]=1001.
@@ -324,42 +327,25 @@ class ProductionTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(app.model,{"version":6})
             self.assertEqual(app.command_ledger.calls,[])
 
-    async def test_native_schedule_catches_up_and_retries_only_after_new_reports(self):
+    async def test_native_schedule_waits_for_storage_and_new_evidence(self):
         with package(self.root / "package") as (component, _):
-            _, app=self.controller(component)
-            date=datetime(2026,11,1,14,tzinfo=timezone.utc)
-            with patch.object(app,"daily_learn") as learn:
-                app.schedule_learning(date)
-                learn.assert_called_once()
-                app.memory["adaptive_schedule"]={"day":date.date().isoformat(),"slot":"daily",
-                                                 "room_report":1000.}
+            _, app = self.controller(component)
+            now = datetime(2026, 11, 1, 2, tzinfo=timezone.utc)
+            app._learning_eligible = Mock(return_value=False)
+            with patch.object(app, "daily_learn") as learn:
+                app.schedule_learning(now)
+                learn.assert_not_called()
+                app._learning_eligible.return_value = True
+                app.schedule_learning(now)
+                learn.assert_called_once_with(slot="adaptive")
                 learn.reset_mock()
-                app._learning_last_report=1000.
-                app.schedule_learning(date.replace(hour=21))
+                app.memory["adaptive_schedule"] = {"at": now.timestamp(), "room_report": 1000.}
+                app._learning_last_report = 2000.
+                app.schedule_learning(now.replace(hour=3))
                 learn.assert_not_called()
-                app._learning_last_report=2000.
-                app.schedule_learning(date.replace(hour=21))
-                learn.assert_called_once()
-            self.assertEqual(app.command_ledger.calls,[])
-
-    async def test_daily_retry_waits_for_recovered_qualification(self):
-        with package(self.root / "package") as (component, _):
-            _, app=self.controller(component)
-            date=datetime(2026,11,1,14,tzinfo=timezone.utc)
-            app.memory["adaptive_schedule"]={"day":date.date().isoformat(),"slot":"daily",
-                                             "room_report":1000.,"eligible_at_issue":False}
-            app._learning_last_report=1000.
-            with patch.object(app,"daily_learn") as learn, patch.object(app,"_learning_eligible") as ready:
-                ready.return_value=False
-                app.schedule_learning(date)
-                learn.assert_not_called()
-                ready.return_value=True
-                app.schedule_learning(date)
-                learn.assert_called_once_with(slot="retry")
-                learn.reset_mock()
-                app.memory["adaptive_schedule"]["slot"]="retry"
-                app.schedule_learning(date)
-                learn.assert_not_called()
+                app.schedule_learning(now.replace(hour=4))
+                learn.assert_called_once_with(slot="adaptive")
+            self.assertEqual(app.command_ledger.calls, [])
 
     async def test_whole_house_loss_migration_preserves_parameters_and_energy(self):
         with package(self.root / "package") as (component, _):
@@ -474,7 +460,7 @@ class ProductionTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(app.memory["manual_energy"],{"status":"completed"})
             self.assertEqual(app.command_ledger.calls,[])
 
-    async def test_auto_power_applies_without_thermal_gate_and_rejects_changed_inputs(self):
+    async def test_auto_power_applies_offline_and_rejects_changed_equipment(self):
         from test_kws_forecast_learning import PROFILE
         with package(self.root / "package") as (component, _):
             _,app=self.controller(component)
@@ -488,18 +474,19 @@ class ProductionTests(unittest.IsolatedAsyncioTestCase):
             app.memory.update(model=source,equipment_version=1,energy_cursor=3.,
                               power_calibrations={"candidates":{"auto":profile}})
             app.submit_to_executor=Mock()
-            app._learning_eligible=Mock(return_value=False)
-            app._learning_control_eligible=Mock(return_value=True)
-            app.planning_grid_state="on"
+            app._learning_eligible=Mock(return_value=True)
+            app._learning_control_eligible=Mock(return_value=False)
+            app.planning_grid_state="off"
             app.power_source,app.power_quality="kws_phases","measured"
             app._sample_return_qualified=True
             self.assertTrue(app._power_learning_eligible())
             outcome=dict(status="accepted",proposed_power=profile,
                  evidence={"status":"accepted","strata":{}},metrics={},evidence_fingerprint="auto")
             app.daily_learn()
-            app._power_learning_generation+=1
+            app.memory["equipment_version"]=2
             app._learning_finished(dict(job_id=app._learning_job["id"],result=outcome))
             self.assertEqual(app.model,source)
+            app.memory["equipment_version"]=1
             app.daily_learn()
             app._learning_generation+=1  # unrelated room telemetry changed during the job
             app._learning_finished(dict(job_id=app._learning_job["id"],result=outcome))

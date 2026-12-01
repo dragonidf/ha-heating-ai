@@ -1,0 +1,84 @@
+"""Regression coverage for independent thermal learning."""
+from datetime import datetime, timezone
+from types import SimpleNamespace
+import unittest
+
+from heating_learning_windows import build_observation_windows
+from test_065_learning import LearnerGates
+
+
+class ThermalAdaptation(unittest.TestCase):
+    def test_model_writer_can_learn_during_blackout_with_actuation_fenced(self):
+        eligible = LearnerGates().method('_learning_eligible')
+        controller = SimpleNamespace(
+            _writer=True, _closing=False, cfg={}, memory={},
+            _learning_current_ok=False, _learning_control_eligible=lambda: False,
+            command_ledger_status={'fenced': True},
+        )
+        self.assertTrue(eligible(controller))
+        controller.memory['state_load_error'] = 'unreadable'
+        self.assertFalse(eligible(controller))
+
+    def test_unmetered_night_can_use_return_without_claiming_zero_heat(self):
+        start = datetime(2026, 11, 30, 2, tzinfo=timezone.utc).timestamp()
+        rows = []
+        for index in range(13):
+            stamp = start + index * 300
+            rows.append({
+                'ts': stamp, 'room': 20 - index * .02, 'room_reported_at': stamp,
+                'report_verified': index in (0, 12), 'room_valid': True,
+                'source': 'Вітальня', 'epoch': 'stable', 'thermal_model_version': 7,
+                'equipment_version': 1, 'boiler_power_mode': 'auto', 'grid': 'off',
+                'power': None, 'power_quality': 'unknown', 'voltage_qualified': False,
+                'manual_extra_active': False, 'execution': 'idle', 'fire': 0.,
+                'fire_valid': True, 'outside': -2., 'return': 22.,
+                'thermal_inputs_ok': True, 'astronomical_night': True,
+            })
+        report = build_observation_windows(rows, timezone.utc)
+        window, = report['windows']
+        self.assertTrue(window['return_conditioned'])
+        self.assertTrue(all(step[2] is None for step in window['steps']))
+        self.assertEqual(window['idle'], 0)
+        self.assertEqual(report['eligibility_counts']['electrical_intervals'], 0)
+        rows[6]['fire_valid'] = False
+        self.assertEqual(build_observation_windows(rows, timezone.utc)['windows'], [])
+
+    def test_astronomical_night_does_not_need_forecast(self):
+        from heating_learning_windows import solar_weather_evidence
+        date = datetime(2026, 11, 30, 2, tzinfo=timezone.utc)
+        start = date.replace(hour=0).timestamp()
+        geometry = {'latitude': 50., 'days': {date.date().isoformat(): {
+            'sunrise': start + 7*3600, 'noon': start + 12*3600,
+            'sunset': start + 16*3600, 'declination': -20.,
+        }}}
+        evidence = solar_weather_evidence(date.timestamp(), timezone.utc, [], None, geometry)
+        self.assertEqual(evidence['forecast_basis'], 'astronomical_night')
+
+    def test_scheduled_learning_uses_new_evidence_after_two_hours(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+
+        schedule = LearnerGates().method('schedule_learning')
+        date = datetime(2026, 11, 30, 2, tzinfo=timezone.utc)
+        controller = SimpleNamespace(
+            memory={'adaptive_schedule': {'at': date.timestamp()-7200, 'room_report': 1000.,
+                                           'auto_evidence': 0.}},
+            _learning_last_report=1001., _learning_job=None,
+            _learning_eligible=lambda: True, run_diagnostic=Mock(), daily_learn=Mock(),
+        )
+        schedule(controller, date)
+        controller.run_diagnostic.assert_called_once()
+        controller.run_diagnostic.reset_mock()
+        controller._learning_last_report = 1000.
+        schedule(controller, date)
+        controller.run_diagnostic.assert_not_called()
+
+    def test_coast_with_no_fireplace_credit_preserves_upper_guard(self):
+        from heating_model import DEFAULT_MODEL, coast_trajectory
+
+        now = datetime(2026, 11, 30, 2, tzinfo=timezone.utc)
+        settings = {'fire_upper_delta': 20.}
+        nominal = coast_trajectory(now, 20., 21., 0., 0., DEFAULT_MODEL, settings)
+        upper = coast_trajectory(now, 20., 21., 0., 0., DEFAULT_MODEL, settings, upper=True)
+        self.assertEqual(nominal, coast_trajectory(now, 20., 21., 0., 0., DEFAULT_MODEL, {}))
+        self.assertGreater(upper[-1]['temperature'], nominal[-1]['temperature'])

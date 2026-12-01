@@ -105,7 +105,6 @@ class NativeController(HeatingClimate):
         self._learning_room_report = None
         self._learning_last_issue = 0.
         self._learning_generation = 0
-        self._power_learning_generation = 0
         self._learning_current_ok = False
         self._learning_current_reasons = ()
         self._learning_job = None
@@ -127,7 +126,6 @@ class NativeController(HeatingClimate):
             self._learning_current_reasons=('capture_error',)
             self._learning_current_ok = False
             self._learning_generation += 1
-            self._power_learning_generation += 1
             self.log("Adaptive sample skipped: %s", type(exc).__name__, level="WARNING")
         return result
 
@@ -201,7 +199,7 @@ class NativeController(HeatingClimate):
         if not helper or self.get_state(helper) not in ("off","Відсутня мережа"):
             return False
         phases=(self.voltage_status or {}).get("phases_v") or []
-        if any((v:=number(value)) is not None and v>=50 for value in phases):
+        if len(phases) != 3 or any((v:=number(value)) is None or not 0<=v<50 for value in phases):
             return False
         if getattr(self,"power_quality",None)=="contradictory":
             return False
@@ -252,8 +250,6 @@ class NativeController(HeatingClimate):
         equipment = getattr(self, "equipment_status", None) or {}
         if not equipment.get("ready"):
             reasons.add("equipment_not_ready")
-            if equipment.get("reason") != "kws_link_unknown":
-                self._learning_fit_invalid = True
         thermal_reasons=getattr(self,'_learning_input_reasons',None)
         if thermal_reasons is None:
             # Compatibility for direct callers/fixtures without tick_inner.
@@ -289,11 +285,6 @@ class NativeController(HeatingClimate):
         if reasons:
             self._learning_generation += 1
             self._learning_breaks.update(reasons)
-        if (not getattr(self,"_sample_return_qualified",False) or reasons.intersection({
-                "tick_gap_or_restart","unqualified_outage","unknown_or_unqualified_voltage",
-                "unqualified_kws","equipment_not_ready","control_mode_changed","unplanned_heat",
-                "manual_extra_request","temporary_fallback"})):
-            self._power_learning_generation += 1
         if before == self.last_sample:
             return
         try:
@@ -446,6 +437,12 @@ class NativeController(HeatingClimate):
                     and (direct or temperature != self._learning_last_value)
                     and temperature == number(row.get("room"))
                     and row.get("room_valid") is True)
+        if verified and self.cfg.get("room_dependencies", (entity,)) != (entity,):
+            # A source recovery can republish without a continuous observation.
+            previous = self._learning_rows[-1] if self._learning_rows else {}
+            verified = (previous.get("room_valid") is True
+                        and previous.get("epoch")==self._learning_epoch
+                        and not getattr(self,"_learning_fit_invalid",False))
         if verified:
             self._learning_last_report = observed
             self._learning_last_value = temperature
@@ -457,7 +454,9 @@ class NativeController(HeatingClimate):
         solar=solar_weather["forecast_factor"]
         compact.update(zero_heat_provenance="verified_mains_isolation" if self._learning_zero_now else None,
             zero_heat_interval_verified=self._learning_zero_interval,
-            thermal_inputs_ok=getattr(self,"_learning_thermal_inputs_ok",False) is True,
+            thermal_inputs_ok=(getattr(self,"_learning_thermal_inputs_ok",False) is True
+                               and not getattr(self,"_learning_fit_invalid",False)),
+            astronomical_night=solar_weather["forecast_basis"]=="astronomical_night",
             report_verified=verified, primary_fresh=reported is not None and 0<=stamp-reported<=300,
             voltage_qualified=voltage,
             epoch=self._learning_epoch, weather_issue_at=issue,
@@ -532,13 +531,14 @@ class NativeController(HeatingClimate):
         measurements=list(self._learning_rows)
         checked={(r["start"],r["horizon"]):r for r in monitoring.get("checks",())}
         for snapshot in candidates:
-            for row in learning.compare_frozen(snapshot,measurements,self.climate_tz):
+            for row in learning.compare_frozen(
+                    learning.monitored_snapshot(snapshot,checkpoint),measurements,self.climate_tz):
                 if row["horizon"] in (1,3) and row["valid"]:
                     checked.setdefault((row["start"],row["horizon"]),{
                         key:row[key] for key in ("start","end","day","horizon","old_error",
                                                  "shadow_error","valid","stratum","violation")})
         monitoring["checks"]=list(checked.values())[-64:]
-        reason=learning.rollback_reason(monitoring["checks"],monitoring["strata"])
+        reason=learning.monitored_rollback(monitoring["checks"],monitoring)
         if reason:
             self._rollback_learning(reason)
 
@@ -589,36 +589,24 @@ class NativeController(HeatingClimate):
                     and self._learning_last_tick is not None and 0<=stamp-self._learning_last_tick<=45)
 
     def _learning_eligible(self):
-        return self._learning_current_ok and self._learning_control_eligible()
+        return bool(self._writer and not self._closing
+                    and not self.memory.get("state_load_error")
+                    and not self.memory.get("learning_storage_error")
+                    and not getattr(self,"settings_transaction",False))
 
     def _power_learning_eligible(self):
         return (self.cfg.get("boiler_power_mode")=="auto"
                 and self.cfg.get("power_accounting_method")=="kws"
-                and getattr(self,"planning_grid_state",None)=="on"
-                and getattr(self,"_sample_return_qualified",False)
-                and (getattr(self,"power_source",None),getattr(self,"power_quality",None))==("kws_phases","measured")
-                and self._learning_control_eligible())
+                and self._learning_eligible())
 
-    def schedule_learning(self,now):
-        if now.hour<10:
-            return
-        today=now.date().isoformat()
-        previous=self.memory.get("adaptive_schedule") or {}
-        if previous.get("day")!=today:
-            slot="daily"
-        elif previous.get("slot")=="daily" and (
-                ((now.hour,now.minute)>=(20,45) and
-                 (self._learning_last_report>previous.get("room_report",0.) or
-                  (self.memory.get("kws_auto_candidate") and self._power_learning_eligible()))) or
-                (previous.get("eligible_at_issue") is False and self._learning_eligible()) or
-                (previous.get("power_eligible_at_issue") is False and self.memory.get("kws_auto_candidate")
-                 and self._power_learning_eligible())):
-            # Historical analysis can run during an outage. Spend the one
-            # remaining daily attempt when qualification returns, not only at night.
-            slot="retry"
-        else:
-            return
-        self.run_diagnostic("learning",self.daily_learn,slot=slot)
+    def schedule_learning(self, now):
+        previous = self.memory.get("adaptive_schedule") or {}
+        auto_evidence = (self.memory.get("kws_auto_candidate") or {}).get("last_sample_at", 0.)
+        if (self._learning_job is None and self._learning_eligible()
+                and now.timestamp() >= previous.get("at", 0.) + 7200
+                and (not previous.get("at") or self._learning_last_report > previous.get("room_report", 0.)
+                     or auto_evidence > previous.get("auto_evidence", 0.))):
+            self.run_diagnostic("learning", self.daily_learn, slot="adaptive")
 
     def daily_learn(self, kwargs=None, *, slot=None, **extra):
         if self._learning_job is not None:
@@ -634,12 +622,18 @@ class NativeController(HeatingClimate):
         auto=self.cfg.get("boiler_power_mode")=="auto"
         power_eligible=self._power_learning_eligible() if auto else eligible
         issued=dict(id=uuid4().hex,model=dict(self.model),started=time.monotonic(),
-                    generation=self._learning_generation,power_generation=self._power_learning_generation,
+                    generation=self._learning_generation,
+                    mode=self.cfg.get("boiler_power_mode","unconfirmed"),
+                    active_power=deepcopy(self.memory.get("kws_forecast_profile")),
                     equipment=self.memory.get("equipment_version",0),
+                    cohort=self.cfg.get("observation_cohort"),
+                    settings_revision=self.memory.get("system_settings_revision",0),
+                    prior_model=deepcopy((self.memory.get("online_learning") or {}).get("prior_model")),
+                    fingerprint=(self.memory.get("online_learning") or {}).get("fingerprint"),
                     solar_risk=deepcopy(self.active_solar_risk_certificate()),
-                    schedule=dict(day=now.date().isoformat(),slot=slot,
-                                  room_report=self._learning_last_report,eligible_at_issue=eligible,
-                                  power_eligible_at_issue=power_eligible if auto else None))
+                    schedule=dict(at=now.timestamp(), slot=slot,
+                                  room_report=self._learning_last_report,
+                                  auto_evidence=(self.memory.get("kws_auto_candidate") or {}).get("last_sample_at", 0.)))
         self._learning_job=issued
         self._learning_status.update(status="evaluating",reason="scheduled_evaluation")
         try:
@@ -721,7 +715,7 @@ class NativeController(HeatingClimate):
                 or solar.get("risk_eligible") is not True or solar.get("status")!="holdout_passed"
                 or issued["model"]!=self.model or issued["generation"]!=self._learning_generation
                 or issued["equipment"]!=self.memory.get("equipment_version",0)
-                or time.monotonic()-issued["started"]>120 or not self._learning_eligible()):
+                or time.monotonic()-issued["started"]>120 or not self._learning_control_eligible()):
             return
         identity=[self.model.get("version"),issued["equipment"],self.cfg.get("boiler_power_mode","unconfirmed")]
         coefficient=number(solar.get("coefficient"))
@@ -764,7 +758,7 @@ class NativeController(HeatingClimate):
                 and report.get("issued_after")==active["stored_at"]
                 and not result.get("proposed") and not result.get("proposed_power") and not result.get("rollback")
                 and stamp>=checkpoint.get("frozen_until",0)
-                and self._learning_eligible()):
+                and self._learning_control_eligible()):
             next_certificate.update(comfort_credit=True,nominal_at=stamp,
                                     nominal_validation=deepcopy(report))
         elif (report.get("status")=="rollback_required" and active["comfort_credit"]
@@ -793,12 +787,16 @@ class NativeController(HeatingClimate):
         proposed_power=result.get("proposed_power") or {}
         auto_power_only=(proposed_power.get("physical_mode")=="auto" or
                          result.get("rollback") and (checkpoint.get("monitoring") or {}).get("auto_power_only"))
-        qualified=(issued.get("schedule",{}).get("power_eligible_at_issue") is True
-                   and issued.get("power_generation")==self._power_learning_generation
-                   and self._power_learning_eligible()) if auto_power_only else (
-                       issued["generation"]==self._learning_generation and self._learning_eligible())
         if (time.monotonic()-issued["started"]>120 or issued["model"]!=self.model
-                or issued["equipment"]!=self.memory.get("equipment_version",0) or not qualified):
+                or issued["equipment"]!=self.memory.get("equipment_version",0)
+                or issued["mode"]!=self.cfg.get("boiler_power_mode","unconfirmed")
+                or issued["cohort"]!=self.cfg.get("observation_cohort")
+                or issued["settings_revision"]!=self.memory.get("system_settings_revision",0)
+                or issued["prior_model"]!=checkpoint.get("prior_model")
+                or issued["fingerprint"]!=checkpoint.get("fingerprint")
+                or issued["active_power"]!=self.memory.get("kws_forecast_profile")
+                or not self._learning_eligible()
+                or bool(proposed_power) and auto_power_only and not self._power_learning_eligible()):
             self._learning_status.update(status="frozen",reason="learning_inputs_changed")
             return
         if result.get("rollback"):
@@ -817,7 +815,8 @@ class NativeController(HeatingClimate):
                 "restored_learning_success":deepcopy(self.memory.get("learning_success")),
                 "monitoring":dict(version=version,at=now.timestamp(),strata=result["evidence"]["strata"],
                                   observation_cohort=self.cfg.get("observation_cohort"),
-                                  auto_power_only=bool(auto_power_only)),
+                                  auto_power_only=bool(auto_power_only),
+                                  cooling_update=result["evidence"].get("cooling_update",False)),
                 "metrics":result["metrics"],"last_successful_learning":now.isoformat(),
                 "previous_plan_id":(self.memory.get("plan_reference") or {}).get("plan_id"),
                 "rollback_reason":None}
@@ -903,7 +902,7 @@ class NativeController(HeatingClimate):
     def _rollback_learning(self, reason):
         checkpoint=self.memory.get("online_learning") or {}
         previous=checkpoint.get("prior_model") or self.memory.get("previous_model")
-        if not previous or previous.get("validated") is not True or self.memory.get("state_load_error"):
+        if not previous or previous.get("validated") is not True or not self._learning_eligible():
             self._learning_status.update(status="frozen",reason="rollback_baseline_unavailable")
             return
         updated={**checkpoint,"prior_model":None,"monitoring":None,
@@ -1989,7 +1988,7 @@ class NativeController(HeatingClimate):
             self._voltage_signature, self._voltage_published_at = signature, now
         if report["voltage_qualified"]:
             if self.memory.pop("voltage_hold", None):
-                self.next_compute = 0
+                self.supply_recovered(now)
                 self.save()
             return False
         active = (self.cfg.get("allow_actuation") and self.raw("armed") == "on"
@@ -2192,9 +2191,8 @@ class NativeController(HeatingClimate):
             report=self._learning_status
             checkpoint=self.memory.get("online_learning") or {}
             now=self.now()
-            morning=now.replace(hour=10,minute=0,second=0,microsecond=0)
-            evening=now.replace(hour=20,minute=45,second=0,microsecond=0)
-            upcoming=morning if now<morning else evening if now<evening else morning+timedelta(days=1)
+            completed = self.memory.get("adaptive_schedule") or {}
+            upcoming = datetime.fromtimestamp(max(now.timestamp(), completed.get("at", 0.)+7200), now.tzinfo)
             metrics=report.get("metrics",{})
             accepted_metrics=checkpoint.get("metrics",{})
             previous=checkpoint.get("prior_model") or {}
@@ -2202,7 +2200,7 @@ class NativeController(HeatingClimate):
                      for key in learning.FIT_FIELDS
                      if key in previous and key in self.model and previous[key]!=self.model[key]]
             attributes.update(last_accepted_changes=changes,
-                last_completed_analysis=(self.memory.get("adaptive_schedule") or {}).get("completed_at"),
+                last_completed_analysis=completed.get("completed_at"),
                 last_accepted_mae_1h=accepted_metrics.get("1",{}).get("new",{}).get("mae"),
                 last_accepted_mae_3h=accepted_metrics.get("3",{}).get("new",{}).get("mae"),
                 learning_status=report["status"],learning_gate=report["reason"],
@@ -2224,6 +2222,9 @@ class NativeController(HeatingClimate):
                 analysis_status=report.get("analysis_status","pending"),
                 analysis_blockers=report.get("analysis_blockers",[]),
                 parameter_support=report.get("parameter_support",{}),
+                thermal_holdout=metrics.get("cooling",accepted_metrics.get("cooling",{})),
+                thermal_learning_available=self._learning_eligible(),
+                thermal_evidence_fingerprint=checkpoint.get("fingerprint"),
                 solar_learning=report.get("solar") or {},
                 solar_prospective=report.get("solar_prospective") or {},
                 solar_weather=report.get("solar_weather") or {},
