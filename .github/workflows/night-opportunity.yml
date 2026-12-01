@@ -1,0 +1,29 @@
+name: Night opportunity A/B (0.6.7)
+on:
+  pull_request:
+    paths:
+      - 'apps/heating_ai/heating_model.py'
+      - 'apps/heating_ai/heating_stability.py'
+      - 'tools/check_night_opportunity.py'
+      - '.github/workflows/night-opportunity.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  night-ab:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Compare released planner with candidate on identical cold-night inputs
+        run: |
+          git fetch --force origin refs/tags/v0.6.7:refs/tags/v0.6.7
+          test "$(git rev-parse 'v0.6.7^{commit}')" = ede5edb0705db1cc8a0cb84360761c359498b3fd
+          git worktree add --detach "$RUNNER_TEMP/heating-baseline" ede5edb0705db1cc8a0cb84360761c359498b3fd
+          CPU="$(python -c 'import os; print(min(os.sched_getaffinity(0)))')"
+          PYTHONHASHSEED=0 taskset -c "$CPU" python tools/check_night_opportunity.py "$RUNNER_TEMP/heating-baseline"
