@@ -365,6 +365,14 @@ def full_night_variant(runs, left, right, outages):
     return heat_runs(dict(start=a, end=b) for a, b in (*outside, *available))
 
 
+def night_gap_variants(runs, left, right, outages):
+    """Fill complete usable gaps, longest first, without crossing an outage."""
+    gaps = full_night_variant((), left, right,
+                              [*outages, *[dict(start=a, end=b) for a, b in runs]])
+    for a,b in sorted(gaps, key=lambda gap: (gap[1]-gap[0],gap[1]), reverse=True):
+        yield (*runs, (a,b))
+
+
 def refine_night_plan(now, room, floor, outside, fire, model, weather, settings, power_kw, baseline,
                       *, forecast_context=None):
     """Bounded search on the same physical forecast and confirmed execution rules."""
@@ -391,11 +399,13 @@ def refine_night_plan(now, room, floor, outside, fire, model, weather, settings,
     schedule = availability(settings.get('outage_schedule') or {}, start, right)
     outages = schedule.get('outages', []) if schedule.get('valid') else []
     full = full_night_variant(runs,left,right,outages)
-    # Try exactly one all-available-night replay first, not a larger beam.
-    # If thermal risk forbids it, keep the existing bounded local search.
-    for step, limit in ((0,1),(900,16),(300,8)):
+    # Try all available night time, then entire remaining usable gaps.
+    # Keep the original wall-clock budget; do not widen the expensive beam.
+    for step, limit in ((0,1),(-1,4),(900,16),(300,8)):
         changed = 0
-        variants = (full,) if step == 0 else night_variants(best_runs,left,right,step)
+        variants = ((full,) if step == 0 else
+                    night_gap_variants(best_runs,left,right,outages) if step == -1 else
+                    night_variants(best_runs,left,right,step))
         for variant in variants:
             if monotonic() >= deadline:
                 # Do not discard an already fully validated improvement just
