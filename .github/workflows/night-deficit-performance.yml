@@ -1,0 +1,35 @@
+name: Night deficit performance vs v0.6.7
+on:
+  pull_request:
+    paths:
+      - 'apps/heating_ai/heating_model.py'
+      - 'apps/heating_ai/heating_stability.py'
+      - 'tools/benchmark_night_deficit.py'
+      - '.github/workflows/night-deficit-performance.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  night-deficit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Verify baseline and compare on the same CPU
+        run: |
+          git fetch --force origin refs/tags/v0.6.7:refs/tags/v0.6.7
+          test "$(git rev-parse 'v0.6.7^{commit}')" = ede5edb0705db1cc8a0cb84360761c359498b3fd
+          git worktree add --detach "$RUNNER_TEMP/heating-067" ede5edb0705db1cc8a0cb84360761c359498b3fd
+          CPU="$(python -c 'import os; print(min(os.sched_getaffinity(0)))')"
+          taskset -c "$CPU" python tools/benchmark_night_deficit.py "$RUNNER_TEMP/heating-067" --output "$RUNNER_TEMP/night-deficit.json"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: night-deficit-ab
+          path: ${{ runner.temp }}/night-deficit.json
+          retention-days: 14

@@ -351,6 +351,42 @@ def night_variants(runs, left, right, step):
             yield (*runs, (start,start+step))
 
 
+def available_cycle_runs(now, settings, left, right):
+    """Exact allowed-cycle intervals with the operational outage mask removed."""
+    data = availability(settings.get('outage_schedule') or {}, left, right)
+    cursor = left
+    for outage in sorted(data.get('outages', []) if data.get('valid') else [], key=lambda o:o['start']):
+        if outage['end'] <= cursor or outage['start'] >= right:
+            continue
+        if outage['start'] > cursor:
+            yield cursor, min(right, outage['start'])
+        cursor = max(cursor, outage['end'])
+    if cursor < right:
+        yield cursor, right
+
+
+def deficit_fill_variants(runs, available):
+    """Try the full window first, then the largest individual unfilled gaps."""
+    if not available:
+        return
+    def union(extra):
+        return heat_runs(dict(start=a,end=b) for a,b in (*runs,*extra))
+    yield union(available)
+    gaps = []
+    for left,right in available:
+        cursor = left
+        for a,b in runs:
+            if b <= cursor or a >= right:
+                continue
+            if a > cursor:
+                gaps.append((cursor,min(a,right)))
+            cursor = max(cursor,b)
+        if cursor < right:
+            gaps.append((cursor,right))
+    for gap in sorted(gaps,key=lambda pair:(-(pair[1]-pair[0]),pair[0])):
+        yield union((gap,))
+
+
 def refine_night_plan(now, room, floor, outside, fire, model, weather, settings, power_kw, baseline,
                       *, forecast_context=None):
     """Bounded search on the same physical forecast and confirmed execution rules."""
@@ -359,8 +395,7 @@ def refine_night_plan(now, room, floor, outside, fire, model, weather, settings,
     until = reserve.get('assessment_until')
     start = now.timestamp()
     if (not until or before.get('deficit_degree_hours',0.) <= .01
-            or not settings.get('split_comfort') or 'night_target' not in settings
-            or (settings.get('actuator') or {}).get('safety_stop')):
+            or not settings.get('split_comfort') or 'night_target' not in settings):
         return baseline
     left, right = max(start,reserve['cycle_start']), reserve['cycle_end']
     if right-left < 900:
@@ -374,13 +409,22 @@ def refine_night_plan(now, room, floor, outside, fire, model, weather, settings,
     seen = {runs}
     checked = 0
     best, best_runs, best_metrics = baseline, runs, before
-    for step, limit in ((900,16),(300,8)):
+    # A current voltage/grid safety stop must not hide future opportunities.
+    # Replay still applies the exact same actuator and safety constraints.
+    available = tuple(available_cycle_runs(now,settings,left,right))
+    timed_out = False
+    fill_checked = 0
+    fill_rejected = 0
+    for step, limit in ((0,8),(900,10),(300,6)):
         changed = 0
-        for variant in night_variants(best_runs,left,right,step):
-            if monotonic() >= deadline:
-                fallback=dict(baseline,morning_reserve=dict(reserve),local_search_status='timeout',
-                              local_alternatives_evaluated=checked)
-                return apply_search_diagnostics(now,settings,fallback)
+        variants = (deficit_fill_variants(best_runs,available) if step == 0
+                    else night_variants(best_runs,left,right,step))
+        for variant in variants:
+            # Always evaluate the full available cycle once, before the time
+            # budget can expire. The remaining search shares the old 24-replay cap.
+            if checked and monotonic() >= deadline:
+                timed_out = True
+                break
             proposal = heat_runs(dict(start=a,end=b) for a,b in variant)
             if proposal in seen:
                 continue
@@ -392,12 +436,16 @@ def refine_night_plan(now, room, floor, outside, fire, model, weather, settings,
                 continue
             checked += 1
             changed += 1
+            if step == 0:
+                fill_checked += 1
             candidate = replay(now,room,floor,outside,fire,model,weather,settings,
                                [dict(start=a,end=b) for a,b in proposal],
                                baseline['split_comfort_applied'],power_kw,reserve_checked=True,
                                context_override=reserve,window_extensions=extensions,
                                forecast_context=forecast_context,
                                reserve_needed=reserve['morning_required_minutes']>0,strict_upper=True)
+            if candidate is None and step == 0:
+                fill_rejected += 1
             if candidate is not None:
                 candidate_reserve = candidate['morning_reserve']
                 metrics = candidate_reserve['comfort_deficit']
@@ -417,8 +465,14 @@ def refine_night_plan(now, room, floor, outside, fire, model, weather, settings,
                     best,best_runs,best_metrics = candidate,proposal,metrics
             if changed>=limit or best_metrics['deficit_degree_hours']<=.001:
                 break
-    status = 'no_improvement' if best is baseline else 'improved'
-    result = dict(baseline,local_search_status=status,local_alternatives_evaluated=checked)
+        if timed_out or best_metrics['deficit_degree_hours']<=.001:
+            break
+    # Never throw away an already verified improvement just because the
+    # remaining search reached its CPU/wall-clock budget.
+    status = 'improved' if best is not baseline else 'timeout' if timed_out else 'no_improvement'
+    result = dict(baseline,local_search_status=status,local_alternatives_evaluated=checked,
+                  night_fill_alternatives=fill_checked,night_fill_safety_rejections=fill_rejected,
+                  night_fill_search_timed_out=timed_out)
     if best is not baseline:
         result.update(best, outage_shifted=baseline.get('outage_shifted',False),
                       outage_preheat=baseline.get('outage_preheat',False))
