@@ -283,7 +283,7 @@ def check_compact_overview(page):
         planned_minutes:30,confirmed_completed_minutes:0,confirmed_kwh:0,manual_completed_minutes:12,
         reserve_sufficient:null,predicted_sufficient:true}}}})""")
     page.locator('nav [data-tab="model"]').click()
-    if not page.locator('.model-tools[open]').count():page.locator('.model-tools>summary').click()
+    if not page.locator('.history-execution[open]').count():page.locator('.history-execution>summary').click()
     page.locator('.execution-details>summary').click()
     metrics=page.locator('[data-reserve-execution]')
     assert 'Заплановано вранці' in metrics.inner_text()
@@ -327,9 +327,13 @@ def check_compact_tabs(page):
             assert page.evaluate("document.documentElement.scrollWidth<=innerWidth")
     page.emulate_media(color_scheme="light")
     page.set_viewport_size(original_size)
-    page.locator('.model-tools>summary').click()
+    assert page.locator('.history-group[open]').count()==0
+    assert page.locator('.history-group').count()==6
+    page.locator('.history-power>summary').click()
     assert page.locator('.modulation-details').get_attribute('open') is None
     page.locator('.modulation-details>summary').click()
+    assert page.locator('.modulation-details .history-bars').is_visible()
+    page.locator('.modulation-details .history-raw>summary').click()
     assert page.locator('.modulation-details tbody tr').count()==3
     page.locator('.modulation-details>summary').click()
     page.evaluate("""setHeatingScenario({'sensor.heating_model':{attributes:{
@@ -338,6 +342,8 @@ def check_compact_tabs(page):
         independent_windows:0,qualified_minutes:0,active_version:4,
         next_learning:'2026-11-24T10:00:00+02:00',
         learning_attempt:{time:'2026-10-21T20:45:00+03:00',status:'rejected',reason:'Немає поліпшення holdout'}}}})""")
+    page.locator('.history-learning>summary').click()
+    assert page.locator('.history-learning .history-bars').is_visible()
     assert 'Збирає дані' in page.locator('.learning-progress-head').inner_text()
     assert 'Активна модель v4' in page.locator('.learning-progress-head').inner_text()
     assert 'Очікуємо незалежних придатних вимірювань' in page.locator('.learning-progress-reason').inner_text()
@@ -353,6 +359,7 @@ def check_compact_tabs(page):
     assert 'Коефіцієнти оновлено' in page.locator('.learning-progress-head').inner_text()
     assert 'MAE 3 год' in page.locator('.learning-progress-metrics').inner_text()
     page.evaluate('panel.hass=mockHass')
+    page.locator('.history-system>summary').click()
     assert page.locator('.model-advanced details').get_attribute('open') is None
     page.locator('.model-advanced summary').click()
     assert page.locator('.parameter-grid').is_visible()
@@ -371,6 +378,7 @@ def check_compact_tabs(page):
               30:{count:8,days:5,missing_days:25,mae:0.375,bias:0.2}}}]},
         advisory_validation:{groups:[{horizon:48,basis:'conditional_repeat',weather_known:false,schedule_known:false,
             independent:{n:2,mae:0.65,bias:-0.25},all_reports:{n:16},days:3}],pending:{48:3}}}}})""")
+    page.locator('.history-accuracy>summary').click()
     page.locator('.accuracy-periods summary').click()
     assert '0,125' in page.locator('.accuracy-periods').inner_text()
     assert '6 без даних' in page.locator('.accuracy-periods').inner_text()
@@ -387,7 +395,7 @@ def check_compact_tabs(page):
         baseline:{kwh:17,at:Date.now()/1000},change_sources:['weather']},stress_scenarios:[
         {name:'cold_low_solar',deficit_degree_hours:0.4,hypothetical:true}]}}})""")
     page.locator('nav [data-tab="model"]').click()
-    if not page.locator('.model-tools[open]').count():page.locator('.model-tools>summary').click()
+    if not page.locator('.history-execution[open]').count():page.locator('.history-execution>summary').click()
     page.locator('.execution-details>summary').click()
     assert '16,50' in page.locator('[data-cycle-budget]').inner_text()
     page.locator('.plan-details summary').click()

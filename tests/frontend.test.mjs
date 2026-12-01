@@ -840,3 +840,17 @@ test('accuracy period table compares the same cohort, preserves gaps and signed 
   assert.doesNotMatch(markup,/NaN|undefined|покращилася/);
   p.attrs=()=>({});assert.match(p.controllerQuality(),/Немає зіставних перевірок/);
 });
+
+test('history night opportunity is conditional and missing measurements are not zero',()=>{
+  const p=Object.create(HeatingAIPanel.prototype);
+  p.attrs=()=>({morning_reserve:{available_cycle_minutes:450,planned_cycle_minutes:334,
+    adaptive_auto_opportunity:{conditional:true,minutes:116}}});
+  p.section=(name,body)=>name+body;
+  let html=p.nightOpportunity();
+  assert.match(html,/Умовний резерв AUTO/);
+  assert.match(html,/116/);
+  assert.match(html,/не гарантія/);
+  p.attrs=()=>({morning_reserve:{}});assert.equal(p.nightOpportunity(),'');
+  assert.match(p.historyBars([{label:'Немає виміру',value:null}]),/—/);
+  assert.doesNotMatch(p.historyBars([{label:'Немає виміру',value:null}]),/NaN/);
+});
