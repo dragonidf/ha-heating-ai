@@ -1442,14 +1442,24 @@ class HeatingRecovery:
         plan_forecast=context.get('forecast')
         committed=self.minimum_heat_commit(time.time(),grid,scheduled_off,room,
             context.get('coast_overheat',False))
-        adaptive_veto=False
-        if action=='heat' and not once and context.get('adaptive_night_opportunity') is True:
+        adaptive_requested=not once and context.get('adaptive_night_opportunity') is True
+        planned_now=any(s['start']<=time.time()<s['end']
+                        for s in (plan_forecast or {}).get('heat_segments',[]))
+        manual_active=bool(getattr(self,'manual_energy_demand',False)
+                           and (self.memory.get('manual_energy') or {}).get('status')=='active')
+        # An adaptive-only run has no authority to inherit the ordinary
+        # minimum-on commitment after its conditional permission disappears.
+        # The marker is restrictive only, never a persisted heat permission.
+        adaptive_veto=bool(self.memory.get('adaptive_night_active')
+                           and not (planned_now or manual_active or once)
+                           and (action!='heat' or not adaptive_requested))
+        if action=='heat' and adaptive_requested:
             adaptive_veto=not getattr(self,'confirm_adaptive_night',lambda _:False)(context)
-            if adaptive_veto:action='off'
+        if adaptive_veto:
+            action='off'
         if action=='heat' and not once and isinstance(plan_forecast,dict) and 'heat_segments' in plan_forecast:
             if (not committed and not getattr(self,'manual_energy_demand',False)
-                    and not context.get('adaptive_night_opportunity') is True
-                    and not any(s['start']<=time.time()<s['end'] for s in plan_forecast['heat_segments'])):
+                    and not adaptive_requested and not planned_now):
                 action='off'
         outside_window=(action=='off' and not once and
             self.raw('strategy')=='Тільки в дозволені години' and not
@@ -1527,6 +1537,11 @@ class HeatingRecovery:
         self.memory["expected_setpoint"]=target
         transition=action!=last
         changed=self.raw("thermostat")!=mode or self.val("thermostat",attribute="temperature")!=target
+        adaptive_only=bool(action=='heat' and adaptive_requested and not planned_now and not manual_active)
+        if adaptive_only:
+            # Set before dispatch: a lost service echo must not lose the
+            # restrictive ownership marker while the device may be heating.
+            self.memory['adaptive_night_active']=True
         try:
             if changed:
                 self.command_pending_until=time.time()+20
@@ -1588,6 +1603,8 @@ class HeatingRecovery:
             if action=="heat":
                 self.run_in(self.verify_boiler_response,180)
         self.memory.update(owned=not release,last_command=action)
+        if not adaptive_only:
+            self.memory.pop('adaptive_night_active',None)
         if not changed and not release and command.get('status')=='requested':
             self.memory['command_generation']=self.memory.get('command_generation',0)+1
             self.verify_command(dict(expected=mode,target=target,generation=self.memory['command_generation']))

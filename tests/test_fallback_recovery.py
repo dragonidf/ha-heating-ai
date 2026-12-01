@@ -257,6 +257,43 @@ class FinalDispatchGuardTests(unittest.TestCase):
                 self.assertEqual(app.memory['last_command'],'off')
                 self.assertLessEqual(app.attrs['temperature'],21.)
 
+    def test_adaptive_only_dispatch_requires_live_confirmation_and_revocation_beats_hold(self):
+        app=self.app(23)
+        stamp=app.at.timestamp()
+        app.attrs['temperature']=21
+        app.decision_context=dict(forecast=dict(heat_segments=[]),adaptive_night_opportunity=True)
+        app.confirm_adaptive_night=lambda context:False
+        self.run_action(app,'heat')
+        self.assertEqual(app.memory['last_command'],'off')
+        self.assertFalse(app.memory.get('adaptive_night_active'))
+        app.confirm_adaptive_night=lambda context:True
+        self.run_action(app,'heat')
+        self.assertEqual(app.memory['last_command'],'heat')
+        self.assertTrue(app.memory['adaptive_night_active'])
+        # A later tick withdrew the offer, but the generic minimum-on logic
+        # still requests heat. The final command gate must stop immediately.
+        app.decision_context['adaptive_night_opportunity']=False
+        self.run_action(app,'heat',stamp+30)
+        self.assertEqual(app.memory['last_command'],'off')
+        self.assertLessEqual(app.attrs['temperature'],21)
+        self.assertFalse(app.memory.get('adaptive_night_active'))
+
+    def test_adaptive_stop_and_valid_main_plan_handoff(self):
+        for handoff in (False,True):
+            with self.subTest(handoff=handoff):
+                app=self.app(23)
+                stamp=app.at.timestamp()
+                app.attrs['temperature']=25
+                app.memory.update(last_command='heat',command_at=stamp-30,
+                                  adaptive_night_active=True)
+                app.decision_context=dict(forecast=dict(heat_segments=(
+                    [dict(start=stamp,end=stamp+600)] if handoff else [])),
+                    adaptive_night_opportunity=False)
+                self.run_action(app,'heat' if handoff else 'off')
+                self.assertEqual(app.memory['last_command'],'heat' if handoff else 'off')
+                self.assertFalse(app.memory.get('adaptive_night_active'))
+                if not handoff:self.assertLessEqual(app.attrs['temperature'],21)
+
     def test_manual_pause_with_missing_thermostat_temperature_never_enters_auto(self):
         app=self.app(23);app.values['armed']='off';app.attrs['current_temperature']=None
         self.run_action(app,'fallback')
