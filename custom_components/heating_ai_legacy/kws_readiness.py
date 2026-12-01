@@ -195,6 +195,18 @@ class KWSRestorePolicy:
                 self.cancel('restored')
             elif grid == 'on' and not self.attempted:
                 self.status = 'waiting_safe_recovery'
+        # Diagnostic-only outcome: a cleared relay after an unobserved trip
+        # (including a restart during an outage) is not authority to reclose.
+        if enabled and not self.manual_hold and grid == 'on':
+            if report.get('ready') and self.outage_at is None:
+                if self.status != 'restored':
+                    self.status = 'ready'
+            elif (report.get('diagnosis_overdue') and report.get('voltage_qualified')
+                    and report.get('kws_link_fresh') and relay == 'off'
+                    and report.get('kws_status') in ('off', 'standby')
+                    and report.get('kws_fault_state') == 'off' and fault in (0, '0', 'off', 'none')
+                    and not (self.outage_at is not None and self.outage_fault_seen)):
+                self.status = 'manual_confirmation_required'
         self.previous_grid = grid
         self.previous_ready = bool(enabled and not self.manual_hold and grid == 'on' and report.get('ready'))
 

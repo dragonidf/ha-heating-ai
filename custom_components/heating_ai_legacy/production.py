@@ -1865,6 +1865,10 @@ class NativeController(HeatingClimate):
             self.equipment_status["kws_auto_restore"] = enabled
             self.equipment_status["kws_restore_status"] = restore.status
             self.equipment_status["kws_restore_manual_hold"] = restore.manual_hold
+            if restore.status == "manual_confirmation_required":
+                self.equipment_status["reason_text"] = (
+                    "KWS: реле вимкнене після відновлення мережі; причина вимкнення "
+                    "не підтверджена. Перевірте захист і стан реле вручну.")
         return self.equipment_status
 
     @callback
@@ -2139,9 +2143,15 @@ class NativeController(HeatingClimate):
                          reason=reason, control_state="blocked", equipment_readiness=equipment,
                          ledger_recovery=self.memory.get("ledger_recovery"),
                          comfort_available=False)
-            if equipment.get("diagnosis_overdue") and not getattr(self, "_kws_notified", False):
-                self._kws_notified = True
+            notified = getattr(self, "_kws_notified", False)
+            confirmation = not fenced and equipment.get("kws_restore_status") == "manual_confirmation_required"
+            if equipment.get("diagnosis_overdue") and (not notified or (
+                    confirmation and notified != "manual_confirmation_required")):
+                # A generic link-loss notice must not suppress the later,
+                # actionable diagnosis when the meter returns. Send each at
+                # most once before readiness is restored; mark only on success.
                 self.notify_once("KWS не готовий до нагріву: "+reason)
+                self._kws_notified = "manual_confirmation_required" if confirmation else True
             if not fenced and not equipment["ready"] and self.raw("thermostat") not in (None, "unknown", "unavailable", "off"):
                 try:
                     self.call_service("climate/set_hvac_mode", entity_id=self.cfg["thermostat"], hvac_mode="off")
