@@ -164,6 +164,7 @@ class KWSRestorePolicyTests(unittest.TestCase):
         p = self.outage()
         p.observe(1030, {"grid_state": "unknown"}, True)
         self.assertFalse(p.eligible(1150, self.restored(), self.voltage, 120))
+        self.assertFalse(p.claim())
         p.observe(1040, self.restored(grid_since=1040), True)
         report = self.restored(grid_since=1040, stable_since=1040,
                                kws_relay_at=1160, kws_status_at=1160, kws_fault_at=1160)

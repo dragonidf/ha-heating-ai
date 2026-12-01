@@ -233,7 +233,8 @@ class KWSRestorePolicy:
         return True
 
     def claim(self):
-        if self.outage_at is None or not self.outage_fault_seen or self.attempted or self.manual_hold:
+        if (self.outage_at is None or not self.outage_fault_seen or self.attempted
+                or self.manual_hold or self.unknown_since is not None):
             return False
         self.attempted = self.inflight = True
         self.status = 'attempt_claimed'

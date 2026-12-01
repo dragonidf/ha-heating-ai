@@ -12,3 +12,6 @@ Additional dispatch hardening: adaptive-only ownership must never retain the ord
 
 ## History UI
 Six independent collapsed groups: learning, forecast quality, energy, AUTO, execution, system. Main accuracy and temperature charts retained, latest cycle clearly marked as partial or measured, unknown values kept unknown. Conditional AUTO reserve rendered separately from main plan. Added visual bars for training evidence, forecast errors, power bands, cycle energy, and archive occupancy; preserve raw evidence and all existing controls. No additional HA requests or runtime changes in this commit. CI required.
+
+## Native dispatch audit
+Conditional adaptive-only heat is expressly excluded from the existing 300-second KWS link-loss continuity grace; ordinary confirmed heat is unchanged. Direct KWS claim also refuses any unknown-grid interval. New native synthetic test verifies actual STOP command on link gap during adaptive-only heat. Full CI required; reclose across HA restart still intentionally denied without independent evidence of manual intent during downtime.

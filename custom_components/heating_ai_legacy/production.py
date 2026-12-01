@@ -2084,6 +2084,7 @@ class NativeController(HeatingClimate):
         a positive command or extend a manual-energy session on cached KWS.
         """
         if (action not in ("heat", "fallback") or once
+                or self.memory.get("adaptive_night_active")
                 or not self.memory.get("owned") or self.memory.get("last_command") != "heat"
                 or not self.cfg.get("allow_actuation") or self.raw("armed") != "on"
                 or self.raw("mode") != "Автоматичне керування"
