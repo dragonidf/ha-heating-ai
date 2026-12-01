@@ -591,7 +591,7 @@ class ProductionTests(unittest.IsolatedAsyncioTestCase):
             app.climate_tz = timezone.utc
             app.cfg.update(room="sensor.house_mean",original_room="sensor.living")
             for stamp, room, expected in (
-                (3000., 21., True),
+                (3000., 21., False), # initial cached value is not a new report
                 (3300., 21.1, True),  # aggregate is the observation
                 (3600., 21.2, True),
                 (3640., 21.2, False), # duplicate numeric value

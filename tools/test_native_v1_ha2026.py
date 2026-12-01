@@ -165,12 +165,15 @@ async def source_options():
         assert selected["data"]["room_source"] == "sensor.house_mean"
         assert legacy == original
         effective = config_flow.with_source_metadata(flow.hass, legacy, selected["data"])
-        assert effective["room_dependencies"] == ("sensor.living",)
+        assert effective["room"] == "sensor.house_mean"
+        assert not effective.get("room_dependencies")
+        assert not effective.get("observation_templates")
         assert all(effective[k] == original[k] for k in ("thermostat", "grid", "return"))
         option_entry.options.update(selected["data"])
-        template.options["state"] = "{{ states.sensor.house_mean.state }}"
-        rejected = await flow.async_step_init({**valid, "room_source": "sensor.house_mean"})
-        assert rejected["errors"] == {"base": "unverified_source"}
+        template.options["state"] = "{{ states.sensor.another_room.state }}"
+        selected_again = await flow.async_step_init({**valid, "room_source": "sensor.house_mean"})
+        assert selected_again["data"]["room_source"] == "sensor.house_mean"
+        assert config_flow.with_source_metadata(flow.hass, legacy, selected_again["data"]) == effective
         restored = await flow.async_step_init({**valid, "restore_sources": True})
         assert config_flow.with_source_metadata(flow.hass, legacy, restored["data"]) == original
 
