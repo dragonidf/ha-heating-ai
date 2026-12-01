@@ -235,6 +235,27 @@ class NativeController(HeatingClimate):
 
     def _learning_tick(self, power, fire, source, quality, before, gap):
         reasons = {"tick_gap_or_restart"} if gap else set()
+        # A changing sensor set is not a physical temperature change.
+        cohort=self.cfg.get("observation_cohort")
+        if getattr(self,"_mean_cohort",None)!=cohort:
+            self._mean_cohort=cohort
+            self._mean_sources=learning.adaptive_mean_sources(self.cfg)
+            self._mean_members=None
+        sources=getattr(self,"_mean_sources",())
+        if sources:
+            members,value=learning.adaptive_mean_members(sources,
+                lambda entity:self.get_state(entity,attribute="all"),time.time())
+            actual=self.val("room")
+            if value is None or actual is None or abs(value-actual)>.011:
+                members=()
+            if not members or members!=getattr(self,"_mean_members",None):
+                self._learning_fit_invalid=True
+                reasons.add("room_members_changed")
+                if members!=getattr(self,"_mean_members",None):
+                    self._learning_epoch=uuid4().hex
+                    self.memory.pop("plan_reference",None)
+                    self.next_compute=0
+                self._mean_members=members
         # Track thermal validity separately across every tick, not just at the
         # five-minute endpoint. No change to runtime qualification or safety.
         if (not getattr(self,"_learning_thermal_inputs_ok",False) or source!="Вітальня"
@@ -667,7 +688,8 @@ class NativeController(HeatingClimate):
         try:
             cohort = self.cfg.get("observation_cohort")
             evidence_name = f"online_learning_house_loss-{cohort}.json" if cohort else "online_learning_house_loss.json"
-            room_sources=learning.fixed_mean_sources(self.cfg)
+            room_sources=(learning.fixed_mean_sources(self.cfg)
+                          or learning.adaptive_mean_sources(self.cfg)[:2])
             history_loader=None
             if room_sources:
                 config=self.hass.config
