@@ -33,4 +33,4 @@ Controlled single-CPU runtime measurement used 30 randomized triplets. Aggregate
 - Playwright browser smoke could not start because the environment has no `/usr/lib/chromium/chromium`; JavaScript UI tests passed.
 - Native HA 2026 smoke could not start because the environment does not have the `homeassistant` Python package; the complete mocked native/archive/backup suite in `make test` passed.
 
-No production installation, merge, Marketplace publication, or Home Assistant restart was performed in this validation pass.
+PR #99 is merged into main. Release and Marketplace publication are intentionally performed by the post-merge Tests workflow; Home Assistant installation and restart remain pending.
