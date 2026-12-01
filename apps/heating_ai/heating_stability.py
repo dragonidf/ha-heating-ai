@@ -904,3 +904,25 @@ def recommend_power(now,room,floor,outside,fire,model,weather,settings,calibrati
         change_before=chosen['change_before'] if chosen else None,alternatives=alternatives,
         physical_impossibility_proven=False,model_bound=bound,
         model_insufficiency_proven=bool(bound and bound['first_shortfall']))
+
+
+def background_plan_worker(now,room,floor,outside,fire,model,weather,settings,*,power_kw=3.,previous=None,
+                           plan_fn=stable_plan,replay_fn=replay,reference_fn=reference):
+    """Calculate and revalidate the published plan entirely in the executor."""
+    original,reference=plan_fn(now,room,floor,outside,fire,model,weather,settings,
+                                    power_kw=power_kw,previous=previous)
+    fresh=replay_fn(now,room,floor,outside,fire,model,weather,settings,reference['segments'],
+                 reference['split'],power_kw,reserve_checked=True,
+                 window_extensions=approved_extensions(settings,reference),
+                 day_window=reference.get('day_insurance_window'))
+    if fresh is None:
+        return dict(status='replay_rejected',original=original,reference=reference)
+    fresh['plan_fact_reporting_only']=True
+    for name in (*SEARCH_FIELDS,'candidate_rejections','plan_id','parent_plan_id',
+                 'plan_stable','outage_shifted','outage_preheat','split_reason'):
+        if name in original:fresh[name]=original[name]
+    apply_search_diagnostics(now,settings,fresh)
+    fresh=attach_auto_opportunity(now,room,floor,outside,fire,model,weather,settings,power_kw,fresh)
+    return dict(status='ready',forecast=fresh,
+                reference=reference_fn(now,room,floor,outside,fire,model,weather,settings,fresh),
+                original=original)
