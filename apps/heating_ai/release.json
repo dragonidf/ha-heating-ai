@@ -9,7 +9,7 @@
     "heating_recovery.py": "3680578fc69f69f07032b13fe1ec1c4c82748f101ad5e77cbccce58e72d3a058",
     "heating_stability.py": "2f8ad1000efb43210b5bdd92f0d6f46fabae67252f8b534dacf82b7649bbed4e",
     "heating_ui.py": "219b3e3feed696597611744d22859ef0b622ce10517f5d979a04cecb2d0c1da8",
-    "heating_ui_assets.py": "43feb995565116e471bb1c607eb83da3dc29e42c26db691235a3ef0be0ac485c"
+    "heating_ui_assets.py": "58486b4d02e209ce8d25e72474484ec98d17c9490c2fd2e04afc713edd3351f6"
   },
-  "version": "0.6.7"
+  "version": "0.6.8"
 }
