@@ -25,8 +25,9 @@ class CalculationProcessTest(unittest.TestCase):
             shutil.copy(ROOT / "custom_components/heating_ai_legacy/calculation_worker.py", package)
             (engine / "heating_stability.py").write_text(
                 "import os\n"
-                "def stable_plan(*inputs, **options):\n"
-                "    raise ValueError('invalid numerical input')\n"
+                "def background_plan_worker(*inputs, **options):\n"
+                "    if not inputs: raise ValueError('invalid numerical input')\n"
+                "    return dict(status='ready', forecast=dict(inputs=inputs), reference=dict(options=options))\n"
                 "def recommend_power(*inputs, **options):\n"
                 "    checksum = sum(i*i for i in range(1000000))\n"
                 "    return dict(pid=os.getpid(), inputs=inputs, options=options, checksum=checksum)\n")
@@ -54,6 +55,9 @@ class CalculationProcessTest(unittest.TestCase):
                         failed = await loop.run_in_executor(pool, worker.calculate, "plan", "job-2", [], {})
                         self.assertEqual(failed["id"], "job-2")
                         self.assertIn("invalid numerical input", failed["error"])
+                        valid = await loop.run_in_executor(pool, worker.calculate, "plan", "job-3", [21, 25], {"prior": 3})
+                        self.assertEqual(valid["id"], "job-3")
+                        self.assertEqual(valid["result"], dict(status="ready", forecast=dict(inputs=(21, 25)), reference=dict(options={"prior": 3})))
                         self.assertGreaterEqual(result["seconds"], 0)
                 asyncio.run(exercise())
             finally:
