@@ -668,8 +668,9 @@ def thermal_parameter_support(thermal, train=(), holdout=(), selected=(), blocke
     return result
 
 
-def evaluate_cooling(windows, model):
-    """Select the loss coefficient on training windows, then test it once."""
+def evaluate_cooling(windows, model, *, validation_windows=None):
+    """Select on cooling training windows; veto regression on later evidence."""
+    validation_windows = list(windows if validation_windows is None else validation_windows)
     windows = sorted((w for w in windows if w["end"]-w["start"] >= 900
                       and not w.get("fit_only") and abs(w["floor"]-w["room_start"]) <= 1.5
                       and all(w["room_start"]-step[1] >= 5. for step in w["steps"])),
@@ -693,10 +694,31 @@ def evaluate_cooling(windows, model):
     # Require a measurable change and forbid an increased warm bias.
     accepted = (old["mae"]-new["mae"] >= .001 and new["p95"] <= old["p95"]
                 and max(0.,new["bias"]) <= max(0.,old["bias"]))
+    # A narrow cooling holdout may improve while other later physical
+    # observations regress. Do not tune on the broader holdout, or mix
+    # measured-return and simulated-floor trajectories in the same score.
+    boundary=max(w["end"] for w in train)
+    conditioned=bool(train[0].get("return_conditioned"))
+    broad=[]
+    for w in sorted(validation_windows,key=lambda w:w["start"]):
+        if (w["start"]>=boundary and w["end"]>w["start"]
+                and bool(w.get("return_conditioned"))==conditioned
+                and not w.get("fit_only") and not w.get("solar_only") and w["sun"]<=.02
+                and (not broad or w["start"]>=broad[-1]["end"])):
+            broad.append(w)
+    broad_old,broad_new=_score(broad,model),_score(broad,best)
+    broad_ok=(bool(broad) and broad_new["mae"]<=broad_old["mae"]
+              and broad_new["p95"]<=broad_old["p95"]
+              and max(0.,broad_new["bias"])<=max(0.,broad_old["bias"]))
+    blockers=[] if accepted else ["held_out_no_improvement"]
+    if accepted and not broad_ok:
+        blockers.append("broader_holdout_regression")
+    accepted=accepted and broad_ok
     return dict(status="holdout_passed" if accepted else "holdout_rejected",
-                blockers=[] if accepted else ["held_out_no_improvement"],
+                blockers=blockers,
                 coefficients={"room_loss":best["room_loss"]} if accepted else None,
                 old=old, shadow=new, persistence=persistence,
+                broader_holdout={"old":broad_old,"shadow":broad_new},
                 holdout_start=holdout[-1]["day"], cooling_preview=True,
                 parameter_support=thermal_parameter_support(
                     train+holdout, train, holdout, ("room_loss",)))
@@ -712,6 +734,7 @@ def evaluate_windows(windows, model, equipment=None):
     windows = [w for w in windows if w["equipment"][1:] == latest]
     return_conditioned = [w for w in windows if w.get("return_conditioned")]
     thermal = [w for w in windows if not w.get("return_conditioned") and not w.get("solar_only") and w["sun"]<=.02]
+    broad_thermal=thermal
     # Over short intervals sensor rounding can dominate the thermal response.
     # Prefer longer observations when they already cover both regimes and days.
     longer = [w for w in thermal if w["end"]-w["start"] >= 900]
@@ -735,7 +758,8 @@ def evaluate_windows(windows, model, equipment=None):
     fields = BASE_FIT_FIELDS
     if blockers:
         cooling = [w for w in thermal if w["idle"]>=w["end"]-w["start"]]
-        preview = evaluate_cooling(cooling,model) or evaluate_cooling(return_conditioned,model)
+        preview = (evaluate_cooling(cooling,model,validation_windows=broad_thermal)
+                   or evaluate_cooling(return_conditioned,model))
         if preview:
             return {**preview, "coverage":coverage,
                     "equipment":[model.get("version"), *latest]}
@@ -1712,7 +1736,7 @@ def _run_learning(path, rows, forecasts, model, checkpoint, now, eligible, power
             result.update(status=thermal["status"] if thermal["status"]=="insufficient_data" else "rejected",
                           reason=",".join(blockers) or "holdout_forecasts_required")
         if thermal.get("cooling_preview"):
-            result["metrics"]={"cooling":{key:thermal[key] for key in ("old","shadow","persistence")}}
+            result["metrics"]={"cooling":{key:thermal[key] for key in ("old","shadow","persistence","broader_holdout")}}
             if eligible and thermal["status"]=="holdout_passed":
                 result.update(status="accepted",reason="cooling_holdout_passed",proposed=thermal["coefficients"],
                     evidence=dict(status="accepted",strata={},cooling_update=True),

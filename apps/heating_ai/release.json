@@ -3,7 +3,7 @@
     "heating_climate.py": "5a6da8d6658e986fd9533673be17eab966abebaddc6de6a09dad98f3841975fa",
     "heating_environment.py": "c281942d4e50249f0f95a33346456b38b54f284e158858cd712e6a5cd9d898e3",
     "heating_fallback.py": "da872cbf269bbae62eb2ee79dd2b4ace6fe00cce9e23f8a2a792024ac8c34389",
-    "heating_learning_windows.py": "e1f0a5eb5f94b0cdfc85577a4d36ddee31886ffe345efe8a1171cf5f1bf308a9",
+    "heating_learning_windows.py": "f578d77baeb57d7f35326007a8b081b8f41c58ed072864a91b1471d3dfb320dc",
     "heating_model.py": "c2793c952e5f49ca41bb1057e91a128d008ffa2c9e8f01e79bb76936c266ac1e",
     "heating_outages.py": "dd48e1176cc99303072cdb0052bac5493ed72d36fbcc6bbbf054d5e166465122",
     "heating_recovery.py": "b8bed8150258402387f452be65e5fb11a88929531aa79f439ea7a0a716995745",

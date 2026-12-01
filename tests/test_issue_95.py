@@ -103,3 +103,40 @@ class ThermalAdaptation(unittest.TestCase):
         self.assertEqual(result['parameter_support']['room_loss']['training']['windows'], 4)
         self.assertEqual(result['parameter_support']['room_loss']['holdout']['windows'], 2)
         self.assertEqual(result['shadow']['mae'], 0.)
+
+
+
+class BroadCoolingHoldout(unittest.TestCase):
+    def _rows(self, warm_error):
+        from heating_learning_windows import _errors
+        model = dict(floor_air=.02839661755318365, room_loss=.008192,
+                     floor_decay=.248832, heat_gain=1.0368, fire_gain=.025,
+                     version=7, validated=True)
+        def window(hour, floor=20., error=.04):
+            row = dict(start=hour*3600., end=(hour+1)*3600., day='2026-11-30',
+                       room_start=20., room_end=20., floor=floor,
+                       steps=[[3600., 0., None, 0., floor]], heat=0., idle=0., sun=0.,
+                       equipment=[7,19,'auto'], return_conditioned=True)
+            row['room_end'] = 20. + _errors([row],model)[0] - error
+            return row
+        return model, [window(i) for i in range(4)]+[
+            window(4),window(5,24.,warm_error),window(6)]
+
+    def test_wider_later_cohort_vetoes_narrow_pass(self):
+        from heating_learning_windows import evaluate_cooling
+        model, rows = self._rows(-.4)
+        result = evaluate_cooling(rows,model)
+        self.assertEqual(result['status'],'holdout_rejected')
+        self.assertIsNone(result['coefficients'])
+        self.assertIn('broader_holdout_regression',result['blockers'])
+        self.assertLess(result['shadow']['mae'],result['old']['mae'])
+        self.assertGreater(result['broader_holdout']['shadow']['p95'],
+                           result['broader_holdout']['old']['p95'])
+
+    def test_narrow_and_wider_pass(self):
+        from heating_learning_windows import evaluate_cooling
+        model, rows = self._rows(.4)
+        result = evaluate_cooling(rows,model)
+        self.assertEqual(result['status'],'holdout_passed')
+        self.assertAlmostEqual(result['coefficients']['room_loss'],model['room_loss']*1.01)
+        self.assertEqual(result['broader_holdout']['old']['n'],3)
