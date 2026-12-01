@@ -347,6 +347,20 @@ class ProductionTests(unittest.IsolatedAsyncioTestCase):
                 learn.assert_called_once_with(slot="adaptive")
             self.assertEqual(app.command_ledger.calls, [])
 
+    async def test_scheduled_submit_failure_does_not_retry_on_each_control_tick(self):
+        with package(self.root / "package") as (component, _):
+            _, app = self.controller(component)
+            app.directory = self.root
+            now = datetime(2026, 11, 1, 2, tzinfo=timezone.utc)
+            app.now = lambda: now
+            app._learning_rows.append({"ts":now.timestamp()})
+            app.submit_to_executor = Mock(side_effect=RuntimeError("executor unavailable"))
+            app.schedule_learning(now)
+            app.schedule_learning(now.replace(minute=1))
+            app.submit_to_executor.assert_called_once()
+            self.assertIsNone(app._learning_job)
+            self.assertEqual(app._learning_status["reason"], "learning_submit_failed")
+
     async def test_whole_house_loss_migration_preserves_parameters_and_energy(self):
         with package(self.root / "package") as (component, _):
             _, app = self.controller(component)

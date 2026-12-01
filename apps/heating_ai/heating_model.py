@@ -1491,9 +1491,25 @@ def learn_kws_auto(samples,equipment,tz):
     completed=[(t,s['intervals']) for t,s in sorted(sessions.items()) if s['closed'] and s['intervals']]
     day=lambda at:datetime.fromtimestamp(at,tz).date()
     days=sorted({day(t) for t,_ in completed})
-    split=days[-2] if len(days)>=3 else None
-    train=[row for t,rows in completed if split is None or day(t)<split for row in rows]
-    test=[row for t,rows in completed if split is not None and day(t)>=split for row in rows]
+    split_day=days[-2] if len(days)>=3 else None
+    split=next((i for i,(at,_) in enumerate(completed) if day(at)==split_day),len(completed))
+    if split_day is not None:
+        # Keep two later holdout days. If the preceding sessions are short,
+        # move only whole sessions, before looking at any prediction error.
+        seconds=[sum(band['seconds'] for _,bands,_ in rows for band in bands.values())
+                 for _,rows in completed]
+        train_seconds, holdout_seconds=sum(seconds[:split]),sum(seconds[split:])
+        holdout_rows=sum(len(rows) for _,rows in completed[split:])
+        while (split<2 or train_seconds<3600) and split+1<len(completed):
+            if (day(completed[split+1][0])!=split_day or holdout_seconds-seconds[split]<3600
+                    or holdout_rows-len(completed[split][1])<6):
+                break
+            train_seconds+=seconds[split]
+            holdout_seconds-=seconds[split]
+            holdout_rows-=len(completed[split][1])
+            split+=1
+    train=[row for _,rows in completed[:split] for row in rows]
+    test=[row for _,rows in completed[split:] for row in rows]
     profile=learn_modulation([],power_source='kws_phases',observations=(
         (band['seconds']/60,int(lo)+1,int(lo)+1,0.,band['kw_seconds']/band['seconds'])
         for _,bands,_ in train for lo,band in bands.items() if band['seconds']>0))
@@ -1521,10 +1537,10 @@ def learn_kws_auto(samples,equipment,tz):
             energy_delta+=(prediction-actual)*duration/3600
             seconds+=duration
         energy_errors.append(abs(energy_delta))
-    count_days=len({day(t) for t,rows in completed if split is not None and day(t)>=split})
+    count_days=len({day(t) for t,_ in completed[split:]})
     if not open_count:
         reason='no_confirmed_kws_intervals'
-    elif split is None or sum(day(t)<split for t,_ in completed)<2:
+    elif split_day is None or split<2:
         reason='separate_sessions_required'
     elif profile['minutes']<60:
         reason='insufficient_auto_training_minutes'

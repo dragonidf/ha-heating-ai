@@ -40,6 +40,29 @@ class AutoModulation(unittest.TestCase):
         self.assertEqual([row['stage_minutes'] for row in profile['bands']],
                          [{str(k):60.} for k in (9,6,3,0)])
 
+    def test_auto_uses_whole_sessions_when_first_training_day_is_short(self):
+        zone = ZoneInfo('Europe/Kyiv')
+        start = datetime(2026,10,26,9,tzinfo=zone).timestamp()
+        source = auto_rows()
+
+        def session(at, samples):
+            command = at-120
+            rows = [dict(row, ts=at+i*300, heat_command_at=command,
+                        auto_interval={**row['auto_interval'],'identity':(command,2)})
+                    for i,row in enumerate(source[:samples])]
+            rows.append(dict(rows[-1],ts=at+samples*300,heating_requested=False,heat_command_at=None))
+            return rows
+
+        second_day = start+86400
+        rows = (session(start,11)+session(second_day,25)+session(second_day+14400,25)
+                +session(start+172800,25))
+        profile = learn_power_modes(rows,auto_equipment=2,tz=zone)['candidates']['auto']
+        self.assertTrue(profile['electrical_validated'],profile['status'])
+        self.assertEqual(profile['electrical_holdout_days'],2)
+        self.assertGreater(profile['minutes'],60)
+        self.assertLess(profile['training_until'],second_day+14400)
+        self.assertLess(profile['holdout_mae_kw'],profile['baseline_mae_kw'])
+
     def test_auto_rejects_legacy_and_other_revisions(self):
         rows=auto_rows()
         for row in rows:

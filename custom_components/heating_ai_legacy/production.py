@@ -600,20 +600,20 @@ class NativeController(HeatingClimate):
                 and self._learning_eligible())
 
     def schedule_learning(self, now):
+        if self._learning_job is not None:
+            if time.monotonic()-self._learning_job["started"]>120:
+                self._learning_status.update(status="frozen",reason="learning_job_timeout")
+            return
         previous = self.memory.get("adaptive_schedule") or {}
         auto_evidence = (self.memory.get("kws_auto_candidate") or {}).get("last_sample_at", 0.)
-        if (self._learning_job is None and self._learning_eligible()
+        if (self._learning_eligible()
                 and now.timestamp() >= previous.get("at", 0.) + 7200
                 and (not previous.get("at") or self._learning_last_report > previous.get("room_report", 0.)
                      or auto_evidence > previous.get("auto_evidence", 0.))):
             self.run_diagnostic("learning", self.daily_learn, slot="adaptive")
 
     def daily_learn(self, kwargs=None, *, slot=None, **extra):
-        if self._learning_job is not None:
-            if time.monotonic()-self._learning_job["started"]>120:
-                self._learning_status.update(status="frozen",reason="learning_job_timeout")
-            return
-        if self.memory.get("state_load_error") or (not self._learning_rows and
+        if self._learning_job is not None or self.memory.get("state_load_error") or (not self._learning_rows and
                 not (self.memory.get("power_calibrations") or {}).get("candidates")):
             return
         now=self.now()
@@ -635,6 +635,11 @@ class NativeController(HeatingClimate):
                                   room_report=self._learning_last_report,
                                   auto_evidence=(self.memory.get("kws_auto_candidate") or {}).get("last_sample_at", 0.)))
         self._learning_job=issued
+        if slot:
+            # Back off even when submission fails. A learner failure must not
+            # turn the regular control tick into a retry loop.
+            previous = self.memory.get("adaptive_schedule") or {}
+            self.memory["adaptive_schedule"]={**previous, **issued["schedule"]}
         self._learning_status.update(status="evaluating",reason="scheduled_evaluation")
         try:
             cohort = self.cfg.get("observation_cohort")

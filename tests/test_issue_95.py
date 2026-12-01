@@ -4,12 +4,12 @@ from types import SimpleNamespace
 import unittest
 
 from heating_learning_windows import build_observation_windows
-from test_065_learning import LearnerGates
+import test_065_learning
 
 
 class ThermalAdaptation(unittest.TestCase):
     def test_model_writer_can_learn_during_blackout_with_actuation_fenced(self):
-        eligible = LearnerGates().method('_learning_eligible')
+        eligible = test_065_learning.LearnerGates().method('_learning_eligible')
         controller = SimpleNamespace(
             _writer=True, _closing=False, cfg={}, memory={},
             _learning_current_ok=False, _learning_control_eligible=lambda: False,
@@ -58,7 +58,7 @@ class ThermalAdaptation(unittest.TestCase):
         from types import SimpleNamespace
         from unittest.mock import Mock
 
-        schedule = LearnerGates().method('schedule_learning')
+        schedule = test_065_learning.LearnerGates().method('schedule_learning')
         date = datetime(2026, 11, 30, 2, tzinfo=timezone.utc)
         controller = SimpleNamespace(
             memory={'adaptive_schedule': {'at': date.timestamp()-7200, 'room_report': 1000.,
@@ -82,3 +82,24 @@ class ThermalAdaptation(unittest.TestCase):
         upper = coast_trajectory(now, 20., 21., 0., 0., DEFAULT_MODEL, settings, upper=True)
         self.assertEqual(nominal, coast_trajectory(now, 20., 21., 0., 0., DEFAULT_MODEL, {}))
         self.assertGreater(upper[-1]['temperature'], nominal[-1]['temperature'])
+
+    def test_cooling_bootstrap_scores_later_windows_and_only_changes_loss(self):
+        from heating_learning_windows import _errors, evaluate_windows
+        from heating_model import DEFAULT_MODEL
+
+        model = {**DEFAULT_MODEL, 'version': 7, 'validated': True}
+        actual = {**model, 'room_loss': model['room_loss'] * 1.01}
+        windows = []
+        for index in range(6):
+            window = dict(start=index*3600, end=index*3600+1800, day='2026-11-30',
+                          room_start=21., room_end=0., floor=21., sun=0., heat=0., idle=0.,
+                          equipment=[6, 1, 'auto'], return_conditioned=True,
+                          steps=[[300., -2., None, 0., 21.]]*6)
+            window['room_end'] = _errors([window], actual)[0]
+            windows.append(window)
+        result = evaluate_windows(windows, model, (1, 'auto'))
+        self.assertEqual(result['status'], 'holdout_passed')
+        self.assertEqual(result['coefficients'], {'room_loss': actual['room_loss']})
+        self.assertEqual(result['parameter_support']['room_loss']['training']['windows'], 4)
+        self.assertEqual(result['parameter_support']['room_loss']['holdout']['windows'], 2)
+        self.assertEqual(result['shadow']['mae'], 0.)
