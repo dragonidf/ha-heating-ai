@@ -159,15 +159,15 @@ class BackgroundPlanAcceptanceTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(forecast['expanded_search_performed'])
         self.assertIn('розширений пошук виконаний',forecast['morning_reserve']['impossibility_reason'])
 
-    async def test_real_result_is_replayed_at_current_absolute_time(self):
+    async def test_worker_result_keeps_its_submitted_absolute_time(self):
         app,settings=self.app();now=app.now()
         self.assertIsNone(app.background_plan(now,21.5,22.,11.,0.,[],settings,app.outage_signature))
         await self.finish(app)
         later=now+timedelta(seconds=15)
         forecast,reference=app.background_plan(later,21.5,22.,11.,0.,[],settings,app.outage_signature)
         self.assertEqual(len(forecast['curve']),48)
-        self.assertEqual(forecast['curve'][0]['ts'],later.timestamp()+1800)
-        self.assertEqual(reference['at'],later.timestamp())
+        self.assertEqual(forecast['curve'][0]['ts'],now.timestamp()+1800)
+        self.assertEqual(reference['at'],now.timestamp())
         self.assertTrue(forecast['plan_id'])
 
     async def test_accepted_replay_keeps_first_cycle_energy_plan(self):
@@ -216,12 +216,33 @@ class BackgroundPlanAcceptanceTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_current_key_with_failed_replay_is_rejected_with_bounded_reason(self):
         app,settings=self.app();now=app.now()
-        app.background_plan(now,21.5,22.,11.,0.,[],settings,app.outage_signature)
-        await self.finish(app)
         with patch('heating_climate.replay',return_value=None):
+            app.background_plan(now,21.5,22.,11.,0.,[],settings,app.outage_signature)
+            await self.finish(app)
             self.assertIsNone(app.background_plan(now,21.5,22.,11.,0.,[],settings,app.outage_signature))
         self.assertEqual(app.calculation_rejections['plan']['reason'],'replay_rejected')
         self.assertEqual(len(app.submitted),2)
+
+    async def test_background_replay_retains_validated_auto_opportunity(self):
+        from test_full_night_variant import FullNightReplayTests
+        full=FullNightReplayTests();full.setUp()
+        app,settings=self.app();app.model=copy.deepcopy(full.model)
+        settings=dict(full.settings,modulation_profile=dict(
+            physical_mode='auto',source_schema='kws_auto_v1',power_source='kws_phases',
+            assumption='electrical_auto_estimate',electrical_validated=True,
+            validated=False,observed_upper_kw=9.84))
+        now=full.now
+        self.assertIsNone(app.background_plan(now,19.8,20.,-8.,0.,[],settings,app.outage_signature))
+        args,kwargs=app.submitted[-1]
+        worker_result=args[0](*args[1:])['result']
+        self.assertEqual(worker_result['status'],'ready')
+        worker_forecast=worker_result['forecast']
+        worker_reference=worker_result['reference']
+        self.assertIsNotNone(worker_forecast['morning_reserve'].get('adaptive_auto_opportunity'))
+        await kwargs['callback']({'result':args[0](*args[1:])})
+        forecast,reference=app.background_plan(now,19.8,20.,-8.,0.,[],settings,app.outage_signature)
+        self.assertIsNotNone(forecast['morning_reserve'].get('adaptive_auto_opportunity'))
+        self.assertIsNotNone(reference['morning_reserve'].get('adaptive_auto_opportunity'))
 
 class DelayedControlEventTests(unittest.TestCase):
     def test_superseded_watchdog_event_is_not_a_manual_override(self):
