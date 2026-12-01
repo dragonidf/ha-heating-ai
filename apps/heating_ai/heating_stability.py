@@ -519,6 +519,7 @@ def attach_auto_opportunity(now,room,floor,outside,fire,model,weather,settings,p
         return result
     reserve['adaptive_auto_opportunity']=dict(conditional=True,created_at=now.timestamp(),
         cycle_start=reserve['cycle_start'],cycle_end=right,model_version=model.get('version'),
+        equipment_version=settings.get('equipment_version'),
         upper_kw=forecast_upper_power(profile),intervals=[dict(start=a,end=b) for a,b in extras],
         minutes=round(sum(b-a for a,b in extras)/60,2),expected_total_kwh=candidate['energy'],
         expected_minimum=candidate['minimum'],expected_deficit_degree_hours=metrics['deficit_degree_hours'],
@@ -535,6 +536,7 @@ def adaptive_auto_safe(now,room,floor,probe,outside,fire,model,weather,settings,
     stamp=now.timestamp();profile=settings.get('modulation_profile') or {}
     if (not isinstance(offer,dict) or not offer.get('conditional') or not provisional_auto(profile)
             or not model.get('validated') or offer.get('model_version')!=model.get('version')
+            or offer.get('equipment_version')!=settings.get('equipment_version')
             or not all(number(x) is not None for x in (room,floor,probe,outside,return_limit))
             or (settings.get('actuator') or {}).get('safety_stop')):
         return False
@@ -564,6 +566,9 @@ def adaptive_auto_safe(now,room,floor,probe,outside,fire,model,weather,settings,
     budget=settings.get('cycle_energy_budget') or {}
     if budget and (number(budget.get('remaining_kwh')) is None or
                    budget['remaining_kwh']<upper_kw*duration/3600):
+        return False
+    # Do not rely on forecast cooling to authorize heating near the return limit.
+    if max(floor,probe)+max(0.,model['heat_gain'])*upper_kw*duration/3600>=limit:
         return False
     context=ForecastContext(now,weather,outside,model,settings)
     r,f=room,max(floor,probe)

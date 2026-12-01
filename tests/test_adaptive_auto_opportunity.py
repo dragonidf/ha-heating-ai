@@ -40,13 +40,13 @@ class AdaptiveAutoSafetyTests(unittest.TestCase):
         self.assertFalse(self.check(probe=50.))
         self.assertFalse(self.check(floor=49.,probe=49.))
         self.assertFalse(self.check(room=21.9,floor=40.,probe=40.))
-        self.assertFalse(self.check(fire=40.))
+        self.assertFalse(self.check(room=21.8,fire=40.))
         self.assertFalse(self.check(probe=40.,limit=39.))
 
     def test_stale_wrong_epoch_unvalidated_or_non_auto_offer_is_not_permission(self):
         for patch in (dict(created_at=self.stamp-601),dict(model_version=8),
                       dict(cycle_end=self.offer["cycle_end"]+3600),dict(upper_kw=6.),
-                      dict(intervals=[]),dict(conditional=False)):
+                      dict(intervals=[]),dict(conditional=False),dict(equipment_version=99)):
             self.assertFalse(self.check(offer=dict(self.offer,**patch)))
         for patch in (dict(electrical_validated=False),dict(physical_mode="fixed_6"),
                       dict(observed_upper_kw=10.)):

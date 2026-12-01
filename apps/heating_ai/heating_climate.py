@@ -1578,6 +1578,9 @@ class HeatingClimate(HeatingRecovery,Hass):
                 or (self.memory.get('manual_energy') or {}).get('status')=='active'):
             return False
         settings=context.get('settings') or {}
+        if (self.cfg.get('boiler_power_mode')!='auto' or self.cfg.get('power_accounting_method')!='kws'
+                or self.memory.get('equipment_version')!=settings.get('equipment_version')):
+            return False
         measurement=context.get('measurements') or {}
         room=self.source_temperature()[0]
         probe=self.val('return')
