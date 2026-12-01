@@ -2361,7 +2361,10 @@ main .overview .hero button,main .overview .heat-sources button,main .overview .
 .history-bar-track i.secondary{background:var(--secondary-text-color,#64748b)}
 .history-bar-track i.warning{background:var(--warning-color,#c08418)}
 .history-bar-row small{grid-column:1/-1}
-.history-raw>summary{font-size:.8rem;cursor:pointer;min-height:36px;display:flex;align-items:center}
+.history-raw>summary{font-size:.8rem;cursor:pointer;min-height:44px;display:flex;align-items:center}
+
+/* All nested disclosures remain finger-friendly at every text scale. */
+.model-page .history-group summary{min-height:44px;box-sizing:border-box}
 `;
 if(!customElements.get('heating-ai-panel'))customElements.define('heating-ai-panel',HeatingAIPanel);
 window.customCards=window.customCards||[];

@@ -33,11 +33,19 @@ def main(engine='chromium'):
                             font=page.locator('.hero-status h1').evaluate('e=>parseFloat(getComputedStyle(e).fontSize)')
                             assert font>=14*scale-.1,(width,scale,'fixed-size text',font)
                         for item in page.locator('button:visible,select:visible,input:visible,summary:visible').all():
-                            assert item.bounding_box()['height']>=44,(width,scale,tab,'touch target')
+                            assert item.bounding_box()['height']>=44,(width,scale,tab,'touch target',item.evaluate('e=>[e.tagName,e.className,e.textContent.slice(0,80)]'),item.bounding_box())
                         measurements.append(dict(width=width,scale=scale,tab=tab,height=round(page.locator('main').bounding_box()['height'],1)))
                         if scale==1 and width in (390,1440):
                             page.screenshot(path=str(ARTIFACTS/f'heating-qa-{tab}-{width}-{engine}.png'),full_page=True)
             page.evaluate("document.documentElement.style.fontSize='16px'")
+            page.set_viewport_size({'width':320,'height':900})
+            page.locator('nav [data-tab="model"]').click()
+            for summary in page.locator('.history-group>summary').all():
+                summary.click()
+                for item in page.locator('.history-group[open] summary:visible').all():
+                    assert item.bounding_box()['height']>=44,('expanded history',item.inner_text(),item.bounding_box())
+                summary.click()
+            page.set_viewport_size({'width':390,'height':844})
             # Two real component instances share the same HA page entity.
             page.evaluate('''()=>{
                 window.second=document.createElement('heating-ai-panel');second.setConfig({});second.tab='model';
