@@ -122,7 +122,14 @@ def with_source_metadata(hass, original, options):
     templates = {}
     for role in changed:
         entity = config[role]
-        dependencies = observation_sources(hass, entity, templates=templates)
+        # A room temperature sensor is an opaque HA measurement, including
+        # template/group sensors. Never inspect its members or expression.
+        if role == "room":
+            if not isinstance(entity,str) or not re.fullmatch(r"sensor\.[a-z0-9_]+",entity) or entity.startswith("sensor.heating_"):
+                raise ValueError("Expected a room temperature sensor")
+            dependencies=(entity,)
+        else:
+            dependencies = observation_sources(hass, entity, templates=templates)
         if not dependencies:
             raise ValueError("An observation source has an unverifiable dependency")
         if role in ("return", "fireplace"):
@@ -136,5 +143,4 @@ def with_source_metadata(hass, original, options):
     config["observation_templates"] = templates
     if "room" in leaves:
         config["original_room"] = original["room"]
-        config["room_dependencies"] = leaves["room"]
     return config

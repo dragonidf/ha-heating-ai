@@ -725,99 +725,14 @@ def evaluate_cooling(windows, model, *, validation_windows=None):
                     train+holdout, train, holdout, ("room_loss",)))
 
 
-def fixed_mean_sources(config):
-    sources=tuple(config.get("room_dependencies") or ())
-    if len(sources)!=2 or not all(s.startswith("sensor.") for s in sources):
-        return ()
-    for state,_ in (config.get("observation_templates") or {}).values():
-        compact="".join(state.split()).replace('"',"'")
-        for a,b in (sources,sources[::-1]):
-            expected=("{%seta=states('"+a+"')|float(none)%}"
-                      "{%setb=states('"+b+"')|float(none)%}"
-                      "{{((a+b)/2)|round(2)ifa isnotnoneandb isnotnoneelsenone}}")
-            if compact==expected.replace(" ",""):
-                return sources
-    return ()
-
-
-def adaptive_mean_sources(config):
-    """Recognize the supported multi-source mean, not arbitrary templates."""
-    deps=tuple(config.get("room_dependencies") or ())
-    thermostat,fire=config.get("thermostat"),config.get("fireplace")
-    if not thermostat or not fire or thermostat not in deps or fire not in deps:
-        return ()
-    rooms=tuple(d for d in deps if d not in (thermostat,fire))
-    if len(rooms)!=2 or not all(d.startswith("sensor.") for d in rooms):
-        return ()
-    # Match the existing helper's calculation, including freshness and bias.
-    for state,_ in (config.get("observation_templates") or {}).values():
-        compact="".join(state.split()).replace('"',"'")
-        for living,child in (rooms,rooms[::-1]):
-            for delta in (1,2):
-                expected="""{% set ts = as_timestamp(now()) %}
-{% set ns = namespace(values=[], living=none) %}
-{% for e in [states.LIVING, states.CHILD] %}
-  {% set v = e.state | float(none) %}
-  {% set age = ts - as_timestamp(e.last_reported, 0) %}
-  {% if v is not none and 5 <= v <= 40 and 0 <= age <= 7200 %}
-    {% set ns.values = ns.values + [v] %}
-    {% if e.entity_id == 'LIVING' %}
-      {% set ns.living = v %}
-    {% endif %}
-  {% endif %}
-{% endfor %}
-{% set e = states.THERMOSTAT %}
-{% set v = state_attr('THERMOSTAT', 'current_temperature') | float(none) %}
-{% if e.state not in ['unknown', 'unavailable'] and v is not none and 6 <= v <= 41 and 0 <= ts - as_timestamp(e.last_reported, 0) <= 1800 %}
-  {% set ns.values = ns.values + [v - 1] %}
-{% endif %}
-{% set count = ns.values | count %}
-{% set e = states.FIRE %}
-{% set v = e.state | float(none) %}
-{% if ns.living is not none and v is not none and 5 <= v <= 40 and 0 <= ts - as_timestamp(e.last_reported, 0) <= 7200 and v <= ns.living + DELTA %}
-  {% set ns.values = ns.values + [v] %}
-{% endif %}
-{{ (ns.values | average | round(2)) if count >= 2 else none }}"""
-                for token,value in (("LIVING",living),("CHILD",child),("THERMOSTAT",thermostat),("FIRE",fire),("DELTA",str(delta))):
-                    expected=expected.replace(token,value)
-                if compact=="".join(expected.split()):
-                    return living,child,thermostat,fire,delta
-    return ()
-
-
-def adaptive_mean_members(sources, read, stamp):
-    """Return the exact contributing set and its mean; no synthetic readings."""
-    living,child,thermostat,fire,delta=sources
-    values={}
-    for entity in (living,child,thermostat,fire):
-        row=read(entity) or {}
-        try:
-            age=stamp-datetime.fromisoformat(row["last_reported"]).timestamp()
-        except (KeyError,TypeError,ValueError):
-            continue
-        if entity==thermostat:
-            value=number((row.get("attributes") or {}).get("current_temperature"))
-            if row.get("state") not in (None,"unknown","unavailable") and value is not None and 6<=value<=41 and 0<=age<=1800:
-                values[entity]=value-1
-        else:
-            value=number(row.get("state"))
-            if value is None or not 5<=value<=40 or not 0<=age<=7200:
-                continue
-            if entity!=fire or living in values and value<=values[living]+delta:
-                values[entity]=value
-    if len(values)-(fire in values)<2:
-        return (),None
-    return tuple(values),round(sum(values.values())/len(values),2)
-
-
 def historical_room_windows(series, start, end, night, tz):
-    """Rebuild a fixed two-room mean from recorded physical state changes.
+    """Use the configured room sensor as recorded, without inspecting its sources.
 
-    series: two rooms, return, outdoor, fireplace, each (timestamp, value).
+    series: room, return, outdoor, fireplace, each (timestamp, value).
     Values are held only within their physical freshness limit. No power or
     equipment identity is invented. Unknown samples invalidate only a span.
     """
-    if len(series)!=5 or any(not rows for rows in series):
+    if len(series)!=4 or any(not rows for rows in series):
         return []
     times=[[item[0] for item in rows] for rows in series]
     def reading(i,at,age):
@@ -826,9 +741,9 @@ def historical_room_windows(series, start, end, night, tz):
             return None
         return number(series[i][idx][1])
     def room(at):
-        a,b=(reading(i,at,7200.) for i in (0,1))
-        return (a+b)/2 if a is not None and b is not None and 5<=a<=40 and 5<=b<=40 else None
-    events=sorted({t for i in (0,1) for t in times[i] if start<=t<=end})
+        value=reading(0,at,7200.)
+        return value if value is not None and 5<=value<=40 else None
+    events=sorted({t for t in times[0] if start<=t<=end})
     windows=[]; index=0
     while index<len(events):
         a=events[index]; j=bisect_left(events,a+1800.,lo=index+1)
@@ -841,7 +756,7 @@ def historical_room_windows(series, start, end, night, tz):
         steps=[]; cursor=a
         while cursor<b-1e-6:
             dt=min(300.,b-cursor)
-            probe,outside,fire=(reading(i,cursor,age) for i,age in ((2,1200.),(3,5400.),(4,7200.)))
+            probe,outside,fire=(reading(i,cursor,age) for i,age in ((1,1200.),(2,5400.),(3,7200.)))
             current=room(cursor)
             if (current is None or probe is None or outside is None or fire is None
                     or not 0<probe<65 or not -70<=outside<=80 or not 5<=fire<=50

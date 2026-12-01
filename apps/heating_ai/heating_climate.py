@@ -414,10 +414,15 @@ class HeatingClimate(HeatingRecovery,Hass):
             try:return datetime.fromisoformat((record.get('last_reported') or record.get('last_updated')).replace('Z','+00:00')).timestamp()
             except (AttributeError,ValueError,TypeError):return None
         temperatures=getattr(self,'temperature_quality',{})
-        checked=room_source_check(self.memory.get('room_source_check'),now.timestamp(),[
-            (primary,temperatures.get('primary_reported_at',reported('room'))),
-            (self.val('fireplace'),reported('fireplace')),
-            (thermostat,temperatures.get('thermostat_reported_at',reported('thermostat')))])
+        # The configured aggregate is the room temperature authority. Its
+        # constituent sensors must not serve as independent corroboration.
+        if self.cfg.get('original_room'):
+            checked={'status':'unconfirmed'}
+        else:
+            checked=room_source_check(self.memory.get('room_source_check'),now.timestamp(),[
+                (primary,temperatures.get('primary_reported_at',reported('room'))),
+                (self.val('fireplace'),reported('fireplace')),
+                (thermostat,temperatures.get('thermostat_reported_at',reported('thermostat')))])
         self.memory['room_source_check']=checked
         config=getattr(getattr(self,'hass',None),'config',None)
         latitude,longitude=getattr(config,'latitude',None),getattr(config,'longitude',None)

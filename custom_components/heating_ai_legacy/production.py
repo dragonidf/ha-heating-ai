@@ -235,27 +235,6 @@ class NativeController(HeatingClimate):
 
     def _learning_tick(self, power, fire, source, quality, before, gap):
         reasons = {"tick_gap_or_restart"} if gap else set()
-        # A changing sensor set is not a physical temperature change.
-        cohort=self.cfg.get("observation_cohort")
-        if getattr(self,"_mean_cohort",None)!=cohort:
-            self._mean_cohort=cohort
-            self._mean_sources=learning.adaptive_mean_sources(self.cfg)
-            self._mean_members=None
-        sources=getattr(self,"_mean_sources",())
-        if sources:
-            members,value=learning.adaptive_mean_members(sources,
-                lambda entity:self.get_state(entity,attribute="all"),time.time())
-            actual=self.val("room")
-            if value is None or actual is None or abs(value-actual)>.011:
-                members=()
-            if not members or members!=getattr(self,"_mean_members",None):
-                self._learning_fit_invalid=True
-                reasons.add("room_members_changed")
-                if members!=getattr(self,"_mean_members",None):
-                    self._learning_epoch=uuid4().hex
-                    self.memory.pop("plan_reference",None)
-                    self.next_compute=0
-                self._mean_members=members
         # Track thermal validity separately across every tick, not just at the
         # five-minute endpoint. No change to runtime qualification or safety.
         if (not getattr(self,"_learning_thermal_inputs_ok",False) or source!="Вітальня"
@@ -382,7 +361,7 @@ class NativeController(HeatingClimate):
         return super().source_temperature()
 
     def independent_temperature_at(self, stamp, reported, room):
-        """A derived value needs a new physical report near its own state change."""
+        """Accept the configured sensor output, not its internal dependencies."""
         entity = self.cfg.get("room")
         record = self.raw("room", attribute="all") or {}
         if reported is None or number(record.get("state")) != room or room is None:
@@ -400,21 +379,7 @@ class NativeController(HeatingClimate):
             return direct[1]
         if observed is None or not 0 <= stamp-observed <= 300 or observed > reported:
             return None
-        dependencies = self.cfg.get("room_dependencies", (entity,))
-        if dependencies == (entity,):
-            return observed
-        # Thermostat last_changed can be our own command. Only physical
-        # temperature sensors can witness a new aggregate observation.
-        witnesses = []
-        for dependency in dependencies:
-            if not dependency.startswith("sensor."):
-                continue
-            state = self.get_state(dependency, attribute="all") or {}
-            witness = changed_at(state)
-            if (witness is not None and 0 <= observed-witness <= 70
-                    and number(state.get("state")) is not None):
-                witnesses.append(witness)
-        return max(witnesses, default=None)
+        return observed
 
     def _learning_append(self, row, voltage, reasons, interval_kw):
         fields = ("ts","room","return","outside","power","fire","source","room_valid",
@@ -459,12 +424,6 @@ class NativeController(HeatingClimate):
                     and (direct or temperature != self._learning_last_value)
                     and temperature == number(row.get("room"))
                     and row.get("room_valid") is True)
-        if verified and self.cfg.get("room_dependencies", (entity,)) != (entity,):
-            # A source recovery can republish without a continuous observation.
-            previous = self._learning_rows[-1] if self._learning_rows else {}
-            verified = (previous.get("room_valid") is True
-                        and previous.get("epoch")==self._learning_epoch
-                        and not getattr(self,"_learning_fit_invalid",False))
         if verified:
             self._learning_last_report = observed
             self._learning_last_value = temperature
@@ -688,13 +647,11 @@ class NativeController(HeatingClimate):
         try:
             cohort = self.cfg.get("observation_cohort")
             evidence_name = f"online_learning_house_loss-{cohort}.json" if cohort else "online_learning_house_loss.json"
-            room_sources=(learning.fixed_mean_sources(self.cfg)
-                          or learning.adaptive_mean_sources(self.cfg)[:2])
             history_loader=None
-            if room_sources:
+            if self.cfg.get("room") and all(self.cfg.get(key) for key in ("return","outside","fireplace")):
                 config=self.hass.config
                 history_loader=partial(self._historical_room_windows,self.hass,
-                    (*room_sources,self.cfg["return"],self.cfg["outside"],self.cfg["fireplace"]),
+                    (self.cfg["room"],self.cfg["return"],self.cfg["outside"],self.cfg["fireplace"]),
                     now,config.latitude,config.longitude)
             self.submit_to_executor(learning.run_learning,self.directory/evidence_name,
                 tuple(self._learning_rows),tuple(self._learning_forecasts),issued["model"],
