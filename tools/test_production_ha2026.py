@@ -310,6 +310,39 @@ async def exercise(directory):
         finally:
             sys.path[:] = saved_path
         assert worker_result["id"] == "spawn-smoke" and worker_result.get("error")
+        # A valid production job must return the new dict protocol, even
+        # during temporary grid loss. The old stable_plan tuple silently
+        # failed the controller's contract after release 0.6.9.
+        from datetime import datetime
+        from zoneinfo import ZoneInfo
+        from custom_components.heating_ai_legacy.native_engine.heating_stability import background_plan_worker
+        now = datetime(2026, 12, 1, 19, 11, tzinfo=ZoneInfo("Europe/Kyiv"))
+        stamp = now.timestamp()
+        plan_model = dict(DEFAULT_MODEL, version=9, validated=True)
+        plan_settings = dict(start="23:00", end="07:00",
+            strategy="Тільки в дозволені години", target=21.5, lower=21., upper=22.5,
+            night_target=21., night_lower=20.5, night_upper=22.,
+            sleep_start="23:00", sleep_end="06:30", split_comfort=True,
+            morning_min_minutes=30, night_price=2.16, day_price=4.32,
+            outage_schedule=dict(valid=True, mode="scheduled", known_until=stamp+172800,
+                outages=[dict(start=stamp-600, end=stamp+3600)],
+                slots=[dict(start=stamp, end=stamp+172800, off=False)]),
+            actuator=dict(action="off", changed_at=stamp-900, safety_stop=True,
+                          safety_stop_reason="temporary_supply"))
+        worker_result.clear()
+        finished.clear()
+        before_commands = len(commands)
+        controller.submit_to_executor(controller.calculate_snapshot, "plan", "spawn-valid-plan",
+            background_plan_worker, (now, 19.8, 20., -8., 0., plan_model, [], plan_settings),
+            dict(power_kw=3.), callback=collect)
+        await asyncio.wait_for(finished.wait(), 30)
+        assert worker_result["id"] == "spawn-valid-plan" and not worker_result.get("error"), worker_result
+        ready = worker_result["result"]
+        assert isinstance(ready, dict) and ready["status"] == "ready", ready
+        assert ready["forecast"]["curve"] and ready["reference"]["segments"], ready
+        assert all(s["start"] >= stamp+3600 for s in ready["reference"]["segments"])
+        assert len(commands) == before_commands
+        print("NATIVE_VALID_PLAN_CONTRACT_OK")
         await controller._dispatch(controller.tick,{})
         assert controller.memory.get("last_successful_tick"), controller.memory.get("control_incident")
         assert not commands, "Manual observation must not actuate equipment at startup"

@@ -23,7 +23,8 @@ from heating_stability import (stable_plan,replay,stress_scenarios,recommend_pow
                                policy as planning_policy,expected as expected_thermal,
                                reference as plan_reference,approved_extensions,
                                apply_search_diagnostics,day_insurance_window,
-                               adaptive_auto_safe,attach_auto_opportunity)
+                               adaptive_auto_safe,attach_auto_opportunity,
+                               background_plan_worker as shared_background_plan_worker)
 from heating_environment import (observe_floor,observe_gain,reliability,daylight,anchor_weather,room_reporting_limits,gain_at,
                                  solar_context,room_source_check,observe_residual,residual_at,ENVIRONMENT_POLICY_VERSION)
 from heating_ui import (install_panel, project_fireplace, verify_installation,
@@ -33,24 +34,10 @@ _RETIRED_VENTILATION_SETTINGS = {'ventilation','recuperator_entity','bath_entity
 
 
 def background_plan_worker(now,room,floor,outside,fire,model,weather,settings,*,power_kw=3.,previous=None):
-    """Calculate and revalidate the published plan entirely in the executor."""
-    original,reference=stable_plan(now,room,floor,outside,fire,model,weather,settings,
-                                    power_kw=power_kw,previous=previous)
-    fresh=replay(now,room,floor,outside,fire,model,weather,settings,reference['segments'],
-                 reference['split'],power_kw,reserve_checked=True,
-                 window_extensions=approved_extensions(settings,reference),
-                 day_window=reference.get('day_insurance_window'))
-    if fresh is None:
-        return dict(status='replay_rejected',original=original,reference=reference)
-    fresh['plan_fact_reporting_only']=True
-    for name in (*SEARCH_FIELDS,'candidate_rejections','plan_id','parent_plan_id',
-                 'plan_stable','outage_shifted','outage_preheat','split_reason'):
-        if name in original:fresh[name]=original[name]
-    apply_search_diagnostics(now,settings,fresh)
-    fresh=attach_auto_opportunity(now,room,floor,outside,fire,model,weather,settings,power_kw,fresh)
-    return dict(status='ready',forecast=fresh,
-                reference=plan_reference(now,room,floor,outside,fire,model,weather,settings,fresh),
-                original=original)
+    """Use the same pure plan protocol as the native spawn worker."""
+    return shared_background_plan_worker(now,room,floor,outside,fire,model,weather,settings,
+        power_kw=power_kw,previous=previous,plan_fn=stable_plan,replay_fn=replay,
+        reference_fn=plan_reference)
 
 
 class HeatingClimate(HeatingRecovery,Hass):
