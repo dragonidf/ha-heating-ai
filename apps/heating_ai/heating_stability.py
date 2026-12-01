@@ -12,7 +12,7 @@ from heating_model import (held_action,number,plan as optimise, step, outdoor_at
                            modulation_power, forecast_upper_power, morning_runs, morning_runs_valid,comfort_at,weather_coverage,
                            reserve_context,attach_reserve,coast_reserve_needed,local_boundary,
                            SEARCH_POLICY_VERSION,SEARCH_FIELDS,search_input_key,apply_search_diagnostics,power_profile,
-                           ForecastContext,night_priority_settings,night_only_segment,trajectory_metrics)
+                           ForecastContext,night_priority_settings,night_only_segment,trajectory_metrics,heating_cycle)
 from heating_outages import blocked, availability, schedule_covered
 from heating_environment import forecast_step,gain_at,safe_upper,has_upper_risk,ENVIRONMENT_POLICY_VERSION
 
@@ -351,6 +351,28 @@ def night_variants(runs, left, right, step):
             yield (*runs, (start,start+step))
 
 
+def full_night_variant(runs, left, right, outages):
+    """One maximum-duration candidate, retaining all other planned sessions."""
+    available = [(left, right)]
+    for outage in sorted(outages, key=lambda item: item["start"]):
+        available = [(a, b) for lo, hi in available
+                     for a, b in ((lo, min(hi, outage["start"])),
+                                  (max(lo, outage["end"]), hi)) if b > a]
+    # Existing intervals outside the cycle are left intact, including any
+    # previously authorised preheat. Replay checks every safety/hold constraint.
+    outside = [(a, min(b, left)) for a, b in runs if a < left]
+    outside += [(max(a, right), b) for a, b in runs if b > right]
+    return heat_runs(dict(start=a, end=b) for a, b in (*outside, *available))
+
+
+def night_gap_variants(runs, left, right, outages):
+    """Fill complete usable gaps, longest first, without crossing an outage."""
+    gaps = full_night_variant((), left, right,
+                              [*outages, *[dict(start=a, end=b) for a, b in runs]])
+    for a,b in sorted(gaps, key=lambda gap: (gap[1]-gap[0],gap[1]), reverse=True):
+        yield (*runs, (a,b))
+
+
 def refine_night_plan(now, room, floor, outside, fire, model, weather, settings, power_kw, baseline,
                       *, forecast_context=None):
     """Bounded search on the same physical forecast and confirmed execution rules."""
@@ -374,13 +396,30 @@ def refine_night_plan(now, room, floor, outside, fire, model, weather, settings,
     seen = {runs}
     checked = 0
     best, best_runs, best_metrics = baseline, runs, before
-    for step, limit in ((900,16),(300,8)):
+    schedule = availability(settings.get('outage_schedule') or {}, start, right)
+    outages = schedule.get('outages', []) if schedule.get('valid') else []
+    full = full_night_variant(runs,left,right,outages)
+    # Try all available night time, then entire remaining usable gaps.
+    # Keep the original wall-clock budget; do not widen the expensive beam.
+    for step, limit in ((0,1),(-1,4),(900,16),(300,8)):
         changed = 0
-        for variant in night_variants(best_runs,left,right,step):
+        variants = ((full,) if step == 0 else
+                    night_gap_variants(best_runs,left,right,outages) if step == -1 else
+                    night_variants(best_runs,left,right,step))
+        for variant in variants:
             if monotonic() >= deadline:
-                fallback=dict(baseline,morning_reserve=dict(reserve),local_search_status='timeout',
+                # Do not discard an already fully validated improvement just
+                # because the bounded search has exhausted its time budget.
+                result = dict(baseline,local_search_status='timeout' if best is baseline else 'improved',
                               local_alternatives_evaluated=checked)
-                return apply_search_diagnostics(now,settings,fallback)
+                if best is not baseline:
+                    result.update(best,outage_shifted=baseline.get('outage_shifted',False),
+                                  outage_preheat=baseline.get('outage_preheat',False))
+                    result['local_deficit_reduction_degree_hours'] = round(
+                        before['deficit_degree_hours']-best_metrics['deficit_degree_hours'],5)
+                else:
+                    result['morning_reserve'] = dict(reserve)
+                return apply_search_diagnostics(now,settings,result)
             proposal = heat_runs(dict(start=a,end=b) for a,b in variant)
             if proposal in seen:
                 continue
@@ -427,6 +466,131 @@ def refine_night_plan(now, room, floor, outside, fire, model, weather, settings,
     else:
         result['morning_reserve'] = dict(reserve)
     return apply_search_diagnostics(now,settings,result)
+
+
+def provisional_auto(profile):
+    return (profile.get('physical_mode')=='auto' and profile.get('source_schema')=='kws_auto_v1'
+            and profile.get('power_source')=='kws_phases'
+            and profile.get('assumption')=='electrical_auto_estimate'
+            and profile.get('electrical_validated') is True and profile.get('validated') is not True
+            and forecast_upper_power(profile) is not None)
+
+
+def attach_auto_opportunity(now,room,floor,outside,fire,model,weather,settings,power_kw,result):
+    """Separate advisory nominal scenario, never a relaxed executable plan."""
+    reserve=result.get('morning_reserve') or {}
+    profile=settings.get('modulation_profile') or {}
+    if (not provisional_auto(profile) or not model.get('validated')
+            or reserve.get('deficit_degree_hours',0.)<=.01
+            or reserve.get('unused_cycle_minutes',0.)<1.):
+        return result
+    left=max(now.timestamp(),reserve['cycle_start']);right=reserve['cycle_end']
+    if right<=left:
+        return result
+    data=availability(settings.get('outage_schedule') or {},now.timestamp(),right)
+    outages=data.get('outages',[]) if data.get('valid') else []
+    runs=heat_runs(s for row in result.get('_calculation_curve',result['curve']) for s in row['heat_segments'])
+    full=full_night_variant(runs,left,right,outages)
+    extras=full_night_variant((),left,right,[*outages,*[dict(start=a,end=b) for a,b in runs]])
+    if not extras:
+        return result
+    # Only the hypothetical nominal temperature/energy projection omits the
+    # continuous-max-power assumption. The real conservative plan is unchanged.
+    nominal_profile=dict(profile)
+    nominal_profile.pop('assumption',None)
+    nominal_settings=dict(settings,modulation_profile=nominal_profile)
+    candidate=replay(now,room,floor,outside,fire,model,weather,nominal_settings,
+                     [dict(start=a,end=b) for a,b in full],result['split_comfort_applied'],power_kw,
+                     reserve_checked=True,context_override=reserve,
+                     window_extensions=approved_extensions(settings,result),
+                     reserve_needed=reserve['morning_required_minutes']>0,strict_upper=True,
+                     day_window=result.get('day_insurance_window'))
+    if candidate is None:
+        return result
+    simulated=[s for row in candidate['_calculation_curve'] for s in row['heat_segments']]
+    metrics=candidate['morning_reserve']
+    if (heat_runs(simulated)!=full or metrics['deficit_degree_hours']>=reserve['deficit_degree_hours']-.01
+            or metrics['day_deficit_degree_hours']>reserve['day_deficit_degree_hours']+.001
+            or metrics['night_deficit_degree_hours']>reserve['night_deficit_degree_hours']+.001):
+        return result
+    budget=settings.get('cycle_energy_budget')
+    if budget and sum(s['power_kw']*max(0.,min(s['end'],budget['end'])-
+                   max(s['start'],budget['start']))/3600 for s in simulated)>budget['remaining_kwh']+.001:
+        return result
+    reserve['adaptive_auto_opportunity']=dict(conditional=True,created_at=now.timestamp(),
+        cycle_start=reserve['cycle_start'],cycle_end=right,model_version=model.get('version'),
+        equipment_version=settings.get('equipment_version'),
+        upper_kw=forecast_upper_power(profile),intervals=[dict(start=a,end=b) for a,b in extras],
+        minutes=round(sum(b-a for a,b in extras)/60,2),expected_total_kwh=candidate['energy'],
+        expected_minimum=candidate['minimum'],expected_deficit_degree_hours=metrics['deficit_degree_hours'],
+        reason='Умовний AUTO: додатковий нагрів лише за безпечними фактичними вимірами')
+    return result
+
+
+def adaptive_auto_safe(now,room,floor,probe,outside,fire,model,weather,settings,offer,return_limit=50.):
+    """A live, short worst-case heat+coast check for an advisory opportunity.
+
+    The continuous upper power is NOT reduced. Re-evaluate from current
+    measurements at every tick and again before dispatch. No authority here.
+    """
+    stamp=now.timestamp();profile=settings.get('modulation_profile') or {}
+    if (not isinstance(offer,dict) or not offer.get('conditional') or not provisional_auto(profile)
+            or not model.get('validated') or offer.get('model_version')!=model.get('version')
+            or offer.get('equipment_version')!=settings.get('equipment_version')
+            or not all(number(x) is not None for x in (room,floor,probe,outside,return_limit))
+            or (settings.get('actuator') or {}).get('safety_stop')):
+        return False
+    issued=number(offer.get('created_at'));upper_kw=forecast_upper_power(profile)
+    cycle=heating_cycle(now,settings)
+    if (issued is None or not 0<=stamp-issued<=600 or upper_kw!=offer.get('upper_kw')
+            or not cycle or any(offer.get(k)!=cycle[k] for k in ('cycle_start','cycle_end'))
+            or not cycle['cycle_start']<=stamp<cycle['cycle_end']
+            or not any(a['start']<=stamp<a['end'] for a in offer.get('intervals',[]))):
+        return False
+    limit=min(50.,return_limit)
+    if not 0<probe<limit or not 0<floor<limit:
+        return False
+    actuator=settings.get('actuator') or {}
+    active=actuator.get('action')=='heat'
+    if not active and stamp-(number(actuator.get('changed_at')) or 0.)<900:
+        return False
+    end=cycle['cycle_end']
+    data=availability(settings.get('outage_schedule') or {},stamp,end)
+    outages=data.get('outages',[]) if data.get('valid') else []
+    if blocked(stamp,stamp+15,outages):
+        return False
+    end=min([end]+[o['start'] for o in outages if o['start']>stamp])
+    duration=min(600.,end-stamp)
+    if duration<15 or (not active and duration<600):
+        return False
+    budget=settings.get('cycle_energy_budget') or {}
+    if budget and (number(budget.get('remaining_kwh')) is None or
+                   budget['remaining_kwh']<upper_kw*duration/3600):
+        return False
+    # Do not rely on forecast cooling to authorize heating near the return limit.
+    if max(floor,probe)+max(0.,model['heat_gain'])*upper_kw*duration/3600>=limit:
+        return False
+    context=ForecastContext(now,weather,outside,model,settings)
+    r,f=room,max(floor,probe)
+    fire_upper=max(0.,number(settings.get('fire_upper_delta',fire)) or 0.)
+    # A full worst-case minimum run, then the established three-hour
+    # thermal coast. No assumption of a lower AUTO stage.
+    elapsed=0.
+    while elapsed<duration+10800:
+        heat=elapsed<duration
+        dt=min(300.,(duration if heat else duration+10800)-elapsed)
+        tm=datetime.fromtimestamp(stamp+elapsed,now.tzinfo)
+        _,_,hi,zone=comfort_at(tm,settings)
+        if r>=safe_upper(hi,zone,settings) or f>=limit:
+            return False
+        _,_,out,gains=context.at(tm)
+        r,f=context.integrate(r,f,out,upper_kw if heat else 0.,
+            model['fire_gain']*fire_upper*math.exp(-elapsed/7200),dt/3600,gains[1])
+        elapsed+=dt
+        _,_,hi,zone=comfort_at(datetime.fromtimestamp(stamp+elapsed,now.tzinfo),settings)
+        if r>=safe_upper(hi,zone,settings) or f>=limit:
+            return False
+    return True
 
 
 def stress_scenarios(now,room,floor,outside,fire,model,weather,settings,nominal,power_kw=3.):
@@ -555,11 +719,12 @@ def stable_plan(now, room, floor, outside, fire, model, weather, settings, power
                                   parent_plan_id=previous.get('parent_plan_id'))
                     # Persist the identifier even when upgrading a legacy reference.
                     previous=dict(previous,plan_id=result['plan_id'])
-                    return result,previous
+                    return attach_auto_opportunity(*args,result),previous
         reason='Нові умови, зміна запасу тепла або обмежень — план перебудовано'
     result=improved if improved is not None else search()
     result.update(plan_stable=False,stability_reason=reason,plan_id=uuid4().hex,
                   parent_plan_id=previous.get('plan_id') if previous else None)
+    result=attach_auto_opportunity(*args,result)
     return result,reference(now,room,floor,outside,fire,model,weather,settings,result)
 
 

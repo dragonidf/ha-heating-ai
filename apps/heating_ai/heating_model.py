@@ -9,7 +9,7 @@ from heating_environment import (forecast_step,safe_upper,has_upper_risk,ENVIRON
 import statistics
 from heating_outages import blocked, covered, availability, schedule_covered
 
-SEARCH_POLICY_VERSION = 3
+SEARCH_POLICY_VERSION = 4
 
 DEFAULT_MODEL = {"floor_air": .035, "room_loss": .025, "floor_decay": .12,
                  "heat_gain": .50, "fire_gain": .025, "version": 1, "validated": False}
@@ -591,6 +591,9 @@ def apply_search_diagnostics(now,settings,result):
         cursor=max(cursor,outage['end'])
     if cursor<cycle_end:pieces.append((cursor,cycle_end))
     last=max((b for a,b in pieces if b>a),default=None)
+    available_minutes=sum((b-a)/60 for a,b in pieces)
+    planned_minutes=sum(max(0.,min(b,s['end'])-max(a,s['start']))/60
+                        for a,b in pieces for row in rows for s in row['heat_segments'])
     constraints=[]
     for key,count in (result.get('candidate_rejections') or {}).items():
         if count:constraints.append(dict(constraint=key,evidence='candidate_rejected',count=count))
@@ -600,6 +603,9 @@ def apply_search_diagnostics(now,settings,result):
     reserve.update({key:result.get(key) for key in SEARCH_FIELDS})
     reserve.update(end_cycle_planned_kwh=round(sum(s.get('kwh',0.) for s in segments),4),
         last_available_energy_at=last,binding_constraints=constraints,
+        available_cycle_minutes=round(available_minutes,2),
+        planned_cycle_minutes=round(planned_minutes,2),
+        unused_cycle_minutes=round(max(0.,available_minutes-planned_minutes),2),
         physical_impossibility_proven=False,
         search_limitation='Bounded beam search; candidate rejection is not proof that every feasible plan was checked')
     if reserve['deficit_degree_hours']>.00001:

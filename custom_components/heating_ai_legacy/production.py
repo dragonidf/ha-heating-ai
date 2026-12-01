@@ -595,7 +595,14 @@ class NativeController(HeatingClimate):
 
     @staticmethod
     def _historical_room_windows(hass, sources, now, latitude, longitude):
+        from homeassistant.components.recorder import get_instance
         from homeassistant.components.recorder.history import get_significant_states
+
+        async def read_history(start, end):
+            return await get_instance(hass).async_add_executor_job(partial(
+                get_significant_states, hass, start, end, entity_ids=list(sources),
+                include_start_time_state=False, no_attributes=True))
+
         windows=[]
         for offset in range(10,0,-1):
             start=(now-timedelta(days=offset)).replace(hour=22,minute=0,second=0,microsecond=0)
@@ -608,8 +615,15 @@ class NativeController(HeatingClimate):
                 return bool(day and (at<=day["sunrise"] or at>=day["sunset"]))
             if not geometry:
                 continue
-            records=get_significant_states(hass,start-timedelta(hours=2),end,
-                entity_ids=list(sources),include_start_time_state=False,no_attributes=True)
+            # This loader is called from the learning worker, not the HA loop.
+            # Route SQLite work to Recorder's executor, never the general pool.
+            pending=asyncio.run_coroutine_threadsafe(
+                read_history(start-timedelta(hours=2),end),hass.loop)
+            try:
+                records=pending.result(timeout=10)
+            except Exception:
+                pending.cancel()
+                raise
             series=[[(row.last_updated.timestamp(),number(row.state)) for row in records.get(entity,())]
                     for entity in sources]
             windows.extend(learning.historical_room_windows(series,start.timestamp(),end.timestamp(),night,now.tzinfo))
@@ -1851,6 +1865,10 @@ class NativeController(HeatingClimate):
             self.equipment_status["kws_auto_restore"] = enabled
             self.equipment_status["kws_restore_status"] = restore.status
             self.equipment_status["kws_restore_manual_hold"] = restore.manual_hold
+            if restore.status == "manual_confirmation_required":
+                self.equipment_status["reason_text"] = (
+                    "KWS: реле вимкнене після відновлення мережі; причина вимкнення "
+                    "не підтверджена. Перевірте захист і стан реле вручну.")
         return self.equipment_status
 
     @callback
@@ -2070,6 +2088,7 @@ class NativeController(HeatingClimate):
         a positive command or extend a manual-energy session on cached KWS.
         """
         if (action not in ("heat", "fallback") or once
+                or self.memory.get("adaptive_night_active")
                 or not self.memory.get("owned") or self.memory.get("last_command") != "heat"
                 or not self.cfg.get("allow_actuation") or self.raw("armed") != "on"
                 or self.raw("mode") != "Автоматичне керування"
@@ -2124,9 +2143,15 @@ class NativeController(HeatingClimate):
                          reason=reason, control_state="blocked", equipment_readiness=equipment,
                          ledger_recovery=self.memory.get("ledger_recovery"),
                          comfort_available=False)
-            if equipment.get("diagnosis_overdue") and not getattr(self, "_kws_notified", False):
-                self._kws_notified = True
+            notified = getattr(self, "_kws_notified", False)
+            confirmation = not fenced and equipment.get("kws_restore_status") == "manual_confirmation_required"
+            if equipment.get("diagnosis_overdue") and (not notified or (
+                    confirmation and notified != "manual_confirmation_required")):
+                # A generic link-loss notice must not suppress the later,
+                # actionable diagnosis when the meter returns. Send each at
+                # most once before readiness is restored; mark only on success.
                 self.notify_once("KWS не готовий до нагріву: "+reason)
+                self._kws_notified = "manual_confirmation_required" if confirmation else True
             if not fenced and not equipment["ready"] and self.raw("thermostat") not in (None, "unknown", "unavailable", "off"):
                 try:
                     self.call_service("climate/set_hvac_mode", entity_id=self.cfg["thermostat"], hvac_mode="off")

@@ -861,3 +861,29 @@ main .overview .hero button,main .overview .heat-sources button,main .overview .
 @media(max-width:520px){.accuracy-points{grid-template-columns:repeat(4,minmax(0,1fr))}.accuracy-points>div{padding:5px}.accuracy-points small{font-size:10px}}
 
 .model-status-head{display:flex;gap:.5rem;align-items:baseline;justify-content:space-between;flex-wrap:wrap}
+
+/* History: compact independent disclosures, no additional polling. */
+.history-sections{display:grid;grid-template-columns:minmax(0,1fr);gap:8px;margin-top:0}
+.history-group{min-width:0;padding:0!important;overflow:hidden}
+.history-group>summary{display:flex;align-items:center;justify-content:space-between;gap:12px;min-height:52px;padding:10px 14px;cursor:pointer;list-style:none}
+.history-group>summary::-webkit-details-marker{display:none}
+.history-group>summary>span{display:flex;flex-direction:column;gap:3px;min-width:0}
+.history-group>summary small{font-size:.72rem;color:var(--secondary-text-color)}
+.history-group>summary::after{content:'+';font-size:1.2rem;color:var(--secondary-text-color)}
+.history-group[open]>summary::after{content:'−'}
+.history-group-body{padding:0 10px 10px;display:grid;gap:8px;grid-template-columns:minmax(0,1fr)}
+.history-group-body>.card{min-width:0;box-shadow:none;margin:0}
+.history-status-line{display:flex;flex-wrap:wrap;gap:8px 16px;margin-top:10px;font-size:.75rem;color:var(--secondary-text-color)}
+.history-status-line strong{display:block;color:var(--primary-text-color);font-weight:500}
+.history-bars{display:grid;gap:8px;margin:8px 0 12px}
+.history-bar-row{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:3px 8px;align-items:center;font-size:.78rem}
+.history-bar-row>strong{font-variant-numeric:tabular-nums;white-space:nowrap}
+.history-bar-track{height:6px;border-radius:4px;background:var(--secondary-background-color);grid-column:1/-1;overflow:hidden}
+.history-bar-track i{display:block;height:100%;border-radius:4px;background:var(--primary-color,#009688)}
+.history-bar-track i.secondary{background:var(--secondary-text-color,#64748b)}
+.history-bar-track i.warning{background:var(--warning-color,#c08418)}
+.history-bar-row small{grid-column:1/-1}
+.history-raw>summary{font-size:.8rem;cursor:pointer;min-height:44px;display:flex;align-items:center}
+
+/* All nested disclosures remain finger-friendly at every text scale. */
+.model-page .history-group summary{min-height:44px;box-sizing:border-box}

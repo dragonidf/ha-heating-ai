@@ -685,6 +685,22 @@ class ProductionTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(session['consumed_kwh'],0)
                 self.assertTrue(app._manual_energy_ending)
 
+    async def test_adaptive_only_heat_never_inherits_kws_link_grace(self):
+        with package(self.root / "package") as (component, _):
+            hass, app = self.controller(component)
+            app.memory.update(last_command="heat", command_at=995, owned=True,
+                              adaptive_night_active=True)
+            app.decision_context = dict(demand=True, adaptive_night_opportunity=False)
+            self.assertFalse(app._can_hold_kws_link_gap("heat", False))
+            with patch.object(app, "apply_voltage_stop", return_value=False), \
+                 patch.object(app, "async_kws_status", return_value={
+                     "ready":False, "continue_allowed":True, "reason":"kws_link_unknown"}), \
+                 patch.object(app, "source_temperature", return_value=(None,"",None,None)):
+                await asyncio.to_thread(app.apply_action, "heat", False)
+            self.assertEqual(hass.rows["climate.boiler"].state,"off")
+            self.assertFalse(any(c.kwargs.get("service_data",{}).get("hvac_mode")=="heat"
+                                 for c in hass.services.async_call.await_args_list))
+
     async def test_immediate_manual_request_cannot_bypass_native_voltage_or_kws(self):
         with package(self.root / "package") as (component, _):
             for fault in ('voltage','kws'):
