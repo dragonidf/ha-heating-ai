@@ -287,7 +287,9 @@ test('expert settings search filters locally without dropping schema fields',()=
   assert.match(filtered,/data-settings-search/);assert.match(filtered,/data-system-key="fire_start_delta"/);
   assert.doesNotMatch(filtered,/data-system-key="room_loss"/);
   p.settingsQuery='';const all=p.systemSettings();
-  assert.equal(p.systemFields().length,50);
+  assert.equal(p.systemFields().length,51);
+  assert.match(all,/data-system-key="kws_reset_delay"/);
+  assert.equal(p.systemFields().find(field=>field.key==='kws_reset_delay').value,120);
   assert.doesNotMatch(all,/recuperator_entity|bath_entity|Витяжка ванної|Рекуператор/);assert.match(all,/data-system-key="kws_auto_restore"/);assert.ok((all.match(/data-system-key=/g)||[]).length>=35);
   assert.equal(p.systemFields().find(field=>field.key==='day_insurance').value,'disabled');
   assert.match(all,/data-system-key="day_insurance_kwh"/);
@@ -899,4 +901,20 @@ test('accuracy chart retains pooled previous models when the active version has 
   markup=p.model();
   assert.match(markup,/data-accuracy-days="14" aria-pressed="true"/);
   assert.match(markup,/0,42/);
+});
+
+
+test('KWS countdown and exact manual refusal are rendered without a separate timer',async()=>{
+  const p=Object.create(HeatingAIPanel.prototype);
+  const values={heartbeat:new Date().toISOString(),alive:'on',mode:'Автоматичне керування',permitted:'on'};
+  const attrs={controller:{quality:true,reason:'KWS: підтвердження готовності — ще 75 с із 120 с',control_state:'blocked'},
+    diagnostics:{reliability:{equipment:{ready:false,reason:'kws_reset_pending',reset_remaining_seconds:75}}},
+    grid_status:{raw:'on'},forecast:{heat_segments:[]}};
+  p.state=k=>values[k]??'off';p.attrs=k=>attrs[k]||{};p.boilerActual=()=>({heating:false});p.controllerHealth=()=>({severity:'info'});
+  assert.equal(p.equipmentReadiness().label,'Ще 75 с');
+  assert.match(p.overviewStatus().reason,/75 с/);
+  p.manualEnergyPending=false;p.manualEnergyKwh=3;p.render=()=>{};p.config={entry_id:'entry'};
+  p._hass={callWS:async()=>{throw new Error('safety_blocked: KWS: ще 75 с')}};
+  await p.manualEnergyClick('start');
+  assert.match(p.manualEnergyMessage,/Запуск заблоковано: KWS: ще 75 с/);
 });

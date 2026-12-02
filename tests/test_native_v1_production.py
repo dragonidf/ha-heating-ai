@@ -205,6 +205,69 @@ class ProductionTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(attrs['accuracy_revision'],app.quality_accuracy_payload['revision'])
             self.assertEqual(app.quality_accuracy_payload['accuracy_periods'],detail)
 
+    async def test_kws_grid_and_manual_heating_ignore_deye_and_display_helper(self):
+        with package(self.root / "package") as (component, _):
+            hass, app = self.controller(component)
+            app.cfg.update(power_accounting_method="kws", grid="binary_sensor.deye_grid",
+                           connection="binary_sensor.deye_connection", grid_voltage="sensor.deye_voltage")
+            app.args["grid_presence_helper"] = component.SOURCE_HINTS["grid"]
+            contact = component.SOURCE_HINTS["grid_direct_contact"]
+            phase_ids = app.args["voltage_entities"]
+            def sample(at, *, detector="off", phases=(220, 210, 215),
+                       deye="on", deye_v=230, connection="on", fault="off", relay="on",
+                       kws=(220,210,215)):
+                readings={contact:detector, component.SOURCE_HINTS["grid"]:"Відсутня мережа",
+                          "binary_sensor.deye_grid":deye, "binary_sensor.deye_connection":connection,
+                          "sensor.deye_voltage":deye_v, "switch.energy_meter_kotel":relay,
+                          "sensor.energy_meter_kotel_status":"on",
+                          "binary_sensor.energy_meter_kotel_problema":fault}
+                readings.update(zip(phase_ids,phases))
+                readings.update({"sensor.energy_meter_kotel_napruga_"+p:v for p,v in zip("abc",kws)})
+                for entity,value in readings.items():
+                    hass.rows[entity]=State(entity,value,at=at)
+            with patch.object(app,"save"), patch.object(app,"publish"), \
+                 patch.object(app,"_manual_verified_power",return_value=(6000.,None)):
+                for at in (1000,1031,1061,1091,1121,1151):
+                    sample(at)
+                    with patch.object(component.time,"time",return_value=at):
+                        self.assertEqual(app.grid_state(),"on")
+                        report=app.async_kws_status()
+                self.assertTrue(report["ready"])
+                original_grid_since=report["grid_since"]
+                session=component.manual_energy.start(6,100.,1151.,1151.,180)
+                app.memory["manual_energy"]=session
+                for at,deye,v,connection in ((1166,"off",0,"on"),(1181,"unavailable","unavailable","off"),(1196,"on",230,"on")):
+                    sample(at,deye=deye,deye_v=v,connection=connection)
+                    with patch.object(component.time,"time",return_value=at), \
+                         patch.object(app,"_manual_kws_snapshot",return_value=(100.,at,None)):
+                        self.assertEqual(app.grid_state(),"on")
+                        report=app.async_kws_status()
+                        self.assertTrue(report["ready"])
+                        self.assertEqual(report["grid_since"],original_grid_since)
+                        self.assertTrue(app.manual_extra_demand(at,app.grid_state(),False,21.,22.5,False,True))
+                # The actual independent detector overrides an erroneous Deye ON.
+                sample(1211,detector="on",deye="on")
+                with patch.object(component.time,"time",return_value=1211):
+                    self.assertEqual(app.grid_state(),"off")
+                    self.assertFalse(app.async_kws_status()["ready"])
+                    self.assertFalse(app.manual_extra_demand(1211,app.grid_state(),False,21.,22.5,False,True))
+                    self.assertEqual(session["reason"],"safety_stop")
+                # Recovery remains protected even when Deye is off.
+                for at in (1226,1257,1287,1317,1347,1377):
+                    sample(at,deye="off",deye_v=0)
+                    with patch.object(component.time,"time",return_value=at):
+                        self.assertEqual(app.grid_state(),"on")
+                        report=app.async_kws_status()
+                self.assertTrue(report["ready"])
+                sample(1392,phases=(220,0,215),deye="on")
+                with patch.object(component.time,"time",return_value=1392):
+                    self.assertNotEqual(app.grid_state(),"on")
+                    self.assertFalse(app.async_kws_status()["ready"])
+                sample(1407,detector="unavailable")
+                with patch.object(component.time,"time",return_value=1407):
+                    self.assertEqual(app.grid_state(),"unknown")
+                    self.assertFalse(app.async_kws_status()["ready"])
+
     async def test_outage_zero_heat_needs_exact_topology_and_no_conflicting_evidence(self):
         with package(self.root / "package") as (component, _):
             hass,app=self.controller(component)

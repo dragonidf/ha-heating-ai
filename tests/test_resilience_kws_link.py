@@ -239,3 +239,33 @@ class KWSRestorePolicyTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class KWSConfiguredReadinessTests(unittest.TestCase):
+    def test_configured_limits_and_live_countdown_preserve_fault_and_delay(self):
+        guard = KWSReadiness()
+        def at(t, **kwargs):
+            return guard.evaluate(t, 'on', True, rows(t, voltages=(210., 202., 189.), **kwargs),
+                                  grid_epoch=800, minimum_v=185, maximum_v=260, reset_delay=180)
+        first=at(1000)
+        self.assertEqual(first['reason'], 'kws_reset_pending')
+        self.assertEqual(first['reset_remaining_seconds'], 180)
+        self.assertEqual(at(1090)['reset_remaining_seconds'],90)
+        self.assertFalse(at(1179)['ready'])
+        self.assertTrue(at(1180)['ready'])
+        self.assertEqual(at(1181, fault='on', code=2)['reason'],'kws_protection')
+        self.assertEqual(at(1182)['reset_remaining_seconds'],180)
+        guard2=KWSReadiness()
+        report=guard2.evaluate(1000,'on',True,rows(1000,voltages=(210.,202.,189.)))
+        self.assertEqual(report['reason'],'kws_voltage_unqualified')
+        self.assertIn('L3', report['reason_text'])
+
+    def test_voltage_loss_resets_confirmation_and_never_counts_standby_as_ready(self):
+        g=KWSReadiness()
+        self.assertEqual(g.evaluate(1000,'on',True,rows(1000),grid_epoch=800)['reset_remaining_seconds'],120)
+        self.assertFalse(g.evaluate(1100,'on',False,rows(1100))['ready'])
+        self.assertEqual(g.evaluate(1110,'on',True,rows(1110))['reset_remaining_seconds'],120)
+        report=g.evaluate(1230,'on',True,rows(1230,status='standby'))
+        self.assertFalse(report['ready'])
+        self.assertIsNone(report['reset_remaining_seconds'])
+        self.assertIn('апаратний',report['reason_text'])
