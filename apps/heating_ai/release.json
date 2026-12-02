@@ -8,8 +8,8 @@
     "heating_outages.py": "f5d3f0edf2d29e0e6c6cfb3b857952325dc93e9e7cf78304361b389108bb8218",
     "heating_recovery.py": "934c5c3f05d07a24ce7df38b2c78124f03a1a95284ab3b304d0303e97541e8ed",
     "heating_stability.py": "edb5bc527b1d0513bb09d51551af2e16498708e933cfbf3923a0de22afef506d",
-    "heating_ui.py": "219b3e3feed696597611744d22859ef0b622ce10517f5d979a04cecb2d0c1da8",
-    "heating_ui_assets.py": "c7fab56b0eea7ada40f4b17db1683cd653c104bde25654ae4809ed0c6df4394f"
+    "heating_ui.py": "3b786cc66f00af975d71a688135d2b6aff4b6bbfba8b19f684b02c5392659b40",
+    "heating_ui_assets.py": "05af338e3e5c86a2f02b1ebd7aa581cbe0cf2a893f304b13d340afa85b139277"
   },
-  "version": "0.6.11"
+  "version": "0.6.12"
 }

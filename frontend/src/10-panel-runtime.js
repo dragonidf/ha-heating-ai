@@ -416,7 +416,10 @@ export class HeatingAIPanel extends HTMLElement {
         temperature_guard:'Захист температури не дозволяє нагрів.',
         already_active:'Додатковий нагрів уже активний.'};
       const code=error?.message||'';
-      this.manualEnergyMessage=reasons[code]||'Не вдалося виконати: '+code;
+      const split=code.indexOf(': ');
+      const category=split<0?code:code.slice(0,split);
+      this.manualEnergyMessage=split>=0&&['safety_blocked','temperature_guard'].includes(category)
+        ?'Запуск заблоковано: '+code.slice(split+2):reasons[code]||'Не вдалося виконати: '+code;
     } finally {
       this.manualEnergyPending=false;this.render();
     }

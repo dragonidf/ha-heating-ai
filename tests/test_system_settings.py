@@ -10,6 +10,18 @@ import heating_ui
 
 
 class SystemSettingsTests(unittest.TestCase):
+    def test_kws_confirmation_delay_is_persisted_without_resetting_equipment(self):
+        app=self.app()
+        app.memory['equipment_version']=19
+        self.assertTrue(self.submit(app,{'kws_reset_delay':180})['last_success'])
+        self.assertEqual(app.cfg['kws_reset_delay'],180)
+        self.assertEqual(app.memory['equipment_version'],19)
+        restored=self.app()
+        restored.memory=deepcopy(app.memory)
+        restored.restore_system_settings()
+        self.assertEqual(restored.cfg['kws_reset_delay'],180)
+        self.assertFalse(self.submit(self.app(),{'kws_reset_delay':0})['last_success'])
+
     def test_old_ventilation_overrides_do_not_block_supported_settings(self):
         app=self.app()
         old={"room_max_age":7200,"recuperator_entity":"switch.old","bath_entity":"switch.bath"}

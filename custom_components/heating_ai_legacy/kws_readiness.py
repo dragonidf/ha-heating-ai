@@ -1,5 +1,5 @@
 """Read-only qualification of the boiler breaker; never toggles its relay."""
-from math import isfinite
+from math import ceil, isfinite
 
 
 class KWSReadiness:
@@ -11,7 +11,16 @@ class KWSReadiness:
         self.last_qualified_link_at = None
         self.link_grace_seconds = 300
 
-    def evaluate(self, now, grid, voltage_ok, rows, reset_delay=120, grid_epoch=None):
+    def evaluate(self, now, grid, voltage_ok, rows, reset_delay=120, grid_epoch=None, *, minimum_v=190, maximum_v=260):
+        # The hardware settings and the independent early-trip guard share the
+        # same configured limits. Keep the independent guard and all fault gates.
+        valid_limits = (all(type(v) in (int, float) and isfinite(v) for v in (minimum_v, maximum_v))
+                        and 140 <= minimum_v <= 235 and 210 <= maximum_v <= 300
+                        and minimum_v < maximum_v)
+        delay = max(120, reset_delay) if type(reset_delay) in (int, float) and isfinite(reset_delay) else 120
+        delay = min(900, delay)
+        remaining = None
+        detail = None
         def fresh(row, age=180):
             at = row.get('at')
             return at is not None and -5 <= now-at <= age
@@ -30,7 +39,7 @@ class KWSReadiness:
                 known_epoch = (not self.observed_grid_loss and isinstance(grid_epoch, (int, float))
                                and isfinite(grid_epoch) and 0 < grid_epoch <= now)
                 self.grid_since = grid_epoch if known_epoch else now
-            if not voltage_ok:
+            if not voltage_ok or not valid_limits:
                 self.stable_since = self.reset_since = None
                 self.last_qualified_link_at = None
                 reason = 'voltage_unqualified'
@@ -54,7 +63,7 @@ class KWSReadiness:
                                   code not in (None, 0, '0', 'none', 'unknown', 'unavailable'))
                 explicit_off = relay_value not in ('on', *unknown) or status_value not in ('on', 'standby', *unknown)
                 bad_voltage = any(fresh(r) and isinstance(r.get('value'), (int, float)) and
-                                  (not isfinite(r['value']) or not 190 <= r['value'] <= 260)
+                                  (not isfinite(r['value']) or not minimum_v <= r['value'] <= maximum_v)
                                   for r in voltages)
                 if explicit_fault:
                     reason = 'kws_protection'
@@ -73,10 +82,10 @@ class KWSReadiness:
                     continue_allowed = (self.last_qualified_link_at is not None and
                         0 <= now-self.last_qualified_link_at <= self.link_grace_seconds)
                 elif not all(isinstance(r['value'], (int, float)) and isfinite(r['value'])
-                             and 190 <= r['value'] <= 260 for r in voltages):
+                             and minimum_v <= r['value'] <= maximum_v for r in voltages):
                     reason = 'kws_voltage_unqualified'
-                elif (self.reset_since is None or now-self.reset_since < max(120, reset_delay)
-                      or now-self.grid_since < max(120, reset_delay)
+                elif (self.reset_since is None or now-self.reset_since < delay
+                      or now-self.grid_since < delay
                       or now-self.stable_since < 30
                       or min(status['at'], relay['at']) < self.grid_since):
                     reason = 'kws_reset_pending'
@@ -89,12 +98,36 @@ class KWSReadiness:
             self.last_qualified_link_at = None
         elif grid == 'on' and voltage_ok and self.reset_since is None:
             self.reset_since = now
+        if reason == 'kws_reset_pending':
+            if rows.get('status', {}).get('value') == 'standby':
+                detail = 'KWS: апаратний відлік; очікуємо стан ON'
+            elif min(rows['status']['at'], rows['relay']['at']) < self.grid_since:
+                detail = 'KWS: очікуємо підтвердження реле і статусу після повернення мережі'
+            else:
+                remaining = ceil(max(0., delay-(now-self.reset_since),
+                                     delay-(now-self.grid_since), 30-(now-self.stable_since)))
+                detail = f'KWS: підтвердження готовності — ще {remaining} с із {delay:g} с'
+        elif reason == 'kws_voltage_unqualified':
+            phases = [f'L{i}: {r["value"]:.1f} В' if type(r.get('value')) in (int, float)
+                      and isfinite(r['value']) else f'L{i}: немає виміру'
+                      for i, r in enumerate((rows.get(p, {}) for p in 'abc'), 1)
+                      if not (type(r.get('value')) in (int, float) and isfinite(r['value'])
+                              and minimum_v <= r['value'] <= maximum_v)]
+            detail = f'KWS: {", ".join(phases)}; потрібно {minimum_v:g}–{maximum_v:g} В'
+        elif reason == 'kws_protection':
+            detail = f'KWS: активний апаратний захист (код {rows.get("fault", {}).get("fault_code", "невідомий")})'
+        elif reason == 'kws_link_unknown':
+            detail = 'KWS: немає актуальних даних реле, статусу, аварії або напруги трьох фаз'
+        elif reason == 'kws_relay_off':
+            detail = 'KWS: реле або стан котла не ON; потрібне підтвердження відновлення'
         labels = dict(grid_absent='Електромережі немає', grid_unknown='Стан електромережі не підтверджено',
             voltage_unqualified='Напруга не підтверджена або поза безпечними межами',
             kws_link_unknown='KWS: немає актуального зв’язку', kws_protection='KWS: активний захист',
             kws_reset_pending='KWS: очікування підтвердженого відновлення',
             kws_relay_off='KWS: реле вимкнене', kws_voltage_unqualified='KWS: напруга не в нормі', ready='Обладнання готове')
-        return dict(ready=reason == 'ready', reason=reason, reason_text=labels[reason],
+        return dict(ready=reason == 'ready', reason=reason, reason_text=detail or labels[reason],
+                    reset_delay_seconds=delay, reset_remaining_seconds=remaining,
+                    minimum_v=minimum_v, maximum_v=maximum_v,
                     continue_allowed=continue_allowed, last_qualified_link_at=self.last_qualified_link_at,
                     kws_relay_state=rows.get('relay', {}).get('value'),
                     kws_status=rows.get('status', {}).get('value'),
@@ -110,7 +143,7 @@ class KWSReadiness:
                     kws_reset_pending=reason == 'kws_reset_pending',
                     grid_since=self.grid_since, stable_since=self.stable_since,
                     diagnosis_overdue=self.grid_since is not None and
-                    now-self.grid_since >= max(120, reset_delay)+300 and reason != 'ready')
+                    now-self.grid_since >= delay+300 and reason != 'ready')
 
 
 class KWSRestorePolicy:

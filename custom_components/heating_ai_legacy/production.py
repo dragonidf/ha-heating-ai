@@ -1132,18 +1132,36 @@ class NativeController(HeatingClimate):
     def start_manual_energy(self, target):
         if self.memory.get("manual_energy", {}).get("status") == "active":
             raise ValueError("already_active")
-        if (not self._writer or self._closing or self.cfg.get("power_accounting_method") != "kws"
-                or not self.cfg.get("allow_actuation") or self.raw("armed") != "on"
-                or self.raw("mode") != "Автоматичне керування"
-                or self.memory.get("temporary_fallback") or self.grid_state() != "on"
-                or (self.command_ledger_status or {}).get("fenced", True)
-                or not self._on_loop(self.async_voltage_status)["voltage_qualified"]
-                or not self._on_loop(self.async_kws_status).get("ready")
-                or not self.model.get("validated")):
-            raise ValueError("safety_blocked")
+        def refuse(reason):
+            raise ValueError("safety_blocked: "+reason)
+        if not self._writer or self._closing:
+            refuse("Контролер не має права команд або завершує роботу")
+        if self.cfg.get("power_accounting_method") != "kws":
+            refuse("Не обрано прямий облік KWS")
+        if not self.cfg.get("allow_actuation") or self.raw("armed") != "on":
+            refuse("Керування обладнанням не дозволено")
+        if self.raw("mode") != "Автоматичне керування":
+            refuse("Обрано режим без автоматичного керування Heating AI")
+        if self.memory.get("temporary_fallback"):
+            refuse("Тимчасове штатне AUTO: очікуємо відновлення контролера")
+        if self.grid_state() != "on":
+            refuse("Електромережа відсутня або не підтверджена")
+        if (self.command_ledger_status or {}).get("fenced", True):
+            refuse("Журнал команд: очікуємо підтверджене безпечне вимкнення")
+        voltage = self._on_loop(self.async_voltage_status)
+        if not voltage["voltage_qualified"]:
+            refuse(voltage.get("reason") or "Напруга не підтверджена")
+        equipment = self._on_loop(self.async_kws_status)
+        if not equipment.get("ready"):
+            refuse(equipment.get("reason_text") or equipment.get("reason") or "KWS не готовий")
+        if not self.model.get("validated"):
+            refuse("Теплова модель ще не підтверджена")
         room = self.source_temperature()[0]
-        if room is None or room >= self.active_upper():
-            raise ValueError("temperature_guard")
+        if room is None:
+            raise ValueError("temperature_guard: Немає підтвердженої температури будинку")
+        upper = self.active_upper()
+        if room >= upper:
+            raise ValueError(f"temperature_guard: Температура будинку {room:.2f} °C; верхня межа {upper:g} °C")
         outage = self.outage_execution_schedule(grid="on")
         if outage.get("valid") and blocked(time.time(), time.time()+15, outage["outages"]):
             raise ValueError("scheduled_outage")
@@ -1854,9 +1872,17 @@ class NativeController(HeatingClimate):
                  (isinstance(deye_voltage.get("value"), (int, float)) and deye_voltage["value"] < 150)))
             if not contradictory:
                 physical = "on"
+        # Controller confirmation is independent of hardware relay reclosure.
+        # A longer configured hardware reset time must not be shortened.
+        delay = self.cfg.get("kws_reset_delay", 120)
+        hardware_delay = row(self.cfg.get("kws_reset_delay_entity", "number.energy_meter_kotel_reset_delay")).get("value")
+        if isinstance(hardware_delay, (int, float)) and isfinite(hardware_delay) and 0 <= hardware_delay <= 500:
+            delay = max(delay, hardware_delay)
         self.equipment_status = self.kws_readiness.evaluate(now, physical,
             voltage_report["voltage_qualified"], rows,
-            reset_delay=self.cfg.get("kws_reset_delay", 120), grid_epoch=grid_epoch)
+            reset_delay=delay, grid_epoch=grid_epoch,
+            minimum_v=self.args.get("min_voltage_v", 190),
+            maximum_v=self.args.get("max_voltage_v", 260))
         self.equipment_status["kws_relay_entity"] = self.cfg.get("kws_relay", "switch.energy_meter_kotel")
         restore = getattr(self, "kws_restore", None)
         if restore is not None:
