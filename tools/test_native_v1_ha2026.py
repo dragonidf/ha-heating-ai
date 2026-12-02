@@ -82,9 +82,28 @@ async def lifecycle(readings, directory) -> None:
         assert args["config"]["entry_id"] == entry.entry_id
         assert args["config"]["room"] == "sensor.room"
         assert args["require_admin"] is True
-        # The native API consists of the read-only preview plus the
-        # administrator-only, versioned settings read/save endpoints.
-        assert api.call_count == 4
+        commands = {call.args[1]._ws_command: call.args[1] for call in api.call_args_list}
+        assert set(commands) == {
+            "heating_ai_legacy/native_snapshot", "heating_ai_legacy/settings/read",
+            "heating_ai_legacy/settings/save", "heating_ai_legacy/manual_energy",
+            "heating_ai_legacy/forecast_accuracy",
+        }
+        accuracy = commands["heating_ai_legacy/forecast_accuracy"].__wrapped__
+        request = {"id": 17}
+        connection = SimpleNamespace(user=SimpleNamespace(is_admin=False),
+                                     send_error=Mock(), send_result=Mock())
+        await accuracy(hass, connection, request)
+        connection.send_error.assert_called_once_with(17, "forbidden", "Administrator access required")
+        connection.send_error.reset_mock()
+        connection.user.is_admin = True
+        await accuracy(hass, connection, request)
+        connection.send_error.assert_called_once_with(17, "unavailable", "Forecast accuracy is not yet available")
+        snapshot_payload = {"revision": "cached", "accuracy_periods": {"groups": []}}
+        hass.data[component.DOMAIN]["production-fixture"] = SimpleNamespace(controller=SimpleNamespace(
+            _running=True, _writer=True, quality_accuracy_payload=snapshot_payload))
+        await accuracy(hass, connection, request)
+        connection.send_result.assert_called_once_with(17, snapshot_payload)
+        del hass.data[component.DOMAIN]["production-fixture"]
         assert hass.data[component.DOMAIN][entry.entry_id] is entry.runtime_data
         assert entry.runtime_data.data["physical_commands_enabled"] is False
         assert entry.runtime_data.ledger_summary["fenced"] is True
