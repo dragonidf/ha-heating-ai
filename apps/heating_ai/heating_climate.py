@@ -1060,6 +1060,11 @@ class HeatingClimate(HeatingRecovery,Hass):
         if row['power_source']=='kws_phases' and previous:
             row['measured_interval_kw']=self.measured_sample_power(previous['ts'],stamp)
         auto_interval=getattr(self,'_auto_interval',None)
+        if getattr(self,'_auto_external_mode',False) is True:
+            # Preserve controller command provenance; this is a separate physical
+            # demand identity solely for the AUTO electrical learner.
+            row['auto_request_source']='external'
+            row['auto_request_at']=number(getattr(self,'_auto_external_request_at',None))
         if auto_interval and row['boiler_power_mode']=='auto':
             row['auto_interval']=auto_interval
         self.samples.append(row)

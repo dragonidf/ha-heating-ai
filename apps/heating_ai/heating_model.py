@@ -1462,15 +1462,19 @@ def learn_kws_auto(samples,equipment,tz):
     sessions={}
     open_count=0
     rejected={}
+    def request(row):
+        if row.get('auto_request_source')=='external':
+            return number(row.get('auto_request_at')), 'external'
+        return (number(row.get('heat_command_at')) if row.get('heating_requested') else None), 'controller'
     for a,b in zip(samples,samples[1:]):
         if (a.get('boiler_power_mode')!='auto' or not a.get('boiler_mode_confirmed')
-                or a.get('equipment_version')!=equipment or not a.get('heating_requested')):
+                or a.get('equipment_version')!=equipment):
             continue
-        command=number(a.get('heat_command_at'))
+        command,source=request(a)
         if command is None:
             continue
-        entry=sessions.setdefault(command,dict(closed=False,intervals=[]))
-        if not b.get('heating_requested') or b.get('heat_command_at')!=command:
+        entry=sessions.setdefault((command,source),dict(closed=False,intervals=[]))
+        if request(b)!=(command,source):
             entry['closed']=True
             continue
         captured=b.get('auto_interval') or {}
@@ -1481,7 +1485,8 @@ def learn_kws_auto(samples,equipment,tz):
             rejected[reason]=rejected.get(reason,0)+n
         if (b.get('boiler_power_mode')!='auto' or not b.get('boiler_mode_confirmed')
                 or b.get('equipment_version')!=equipment or not 180<=interval<=420
-                or (captured and tuple(captured.get('identity',()))!=(command,equipment))
+                or (captured and (tuple(captured.get('identity',()))!=(command,equipment)
+                                  or captured.get('request_source','controller')!=source))
                 or a.get('grid')!='on' or b.get('grid')!='on'
                 or 'grid_or_voltage_unqualified' in skips or a['ts']-command<90):
             rejected['auto_interval_context_changed']=rejected.get('auto_interval_context_changed',0)+1
@@ -1494,7 +1499,7 @@ def learn_kws_auto(samples,equipment,tz):
         peak=number(captured.get('max_kw'))
         entry['intervals'].append((b['ts'],bands,peak))
         open_count+=1
-    completed=[(t,s['intervals']) for t,s in sorted(sessions.items()) if s['closed'] and s['intervals']]
+    completed=[(key[0],s['intervals']) for key,s in sorted(sessions.items()) if s['closed'] and s['intervals']]
     day=lambda at:datetime.fromtimestamp(at,tz).date()
     days=sorted({day(t) for t,_ in completed})
     split_day=days[-2] if len(days)>=3 else None

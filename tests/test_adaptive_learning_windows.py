@@ -167,6 +167,36 @@ class WindowsTest(unittest.TestCase):
         rows[5]["manual_measurement_id"] = BASE+10
         self.assertFalse(build_observation_windows(rows, timezone.utc)["windows"])
 
+    def test_external_heating_and_cooling_are_physics_not_plan_validation(self):
+        from heating_learning_windows import row_reasons, _continuous, IDENTITY
+        for power in (0., 6.):
+            rows=samples(60,power=power)
+            for row in rows:
+                row.update(execution="manual_or_native" if power else "idle",
+                           thermal_inputs_ok=True,interval_kw=power,
+                           shadow_reasons=("external_control","unplanned_heat") if power else ("external_control",))
+            rows[3]["shadow_reasons"]+=("control_mode_changed",)
+            result=build_observation_windows(rows,timezone.utc)
+            self.assertEqual(result["eligibility_counts"]["external_physics_windows"],1)
+            self.assertEqual(result["windows"][0]["heat" if power else "idle"],3600)
+            _,reasons=_continuous(rows,[r["ts"] for r in rows],rows[0]["ts"],rows[-1]["ts"],
+                                  tuple(rows[0].get(k) for k in IDENTITY))
+            self.assertIn("external_control",reasons)
+            # Do not invent interval energy, use stale or contradictory measurements,
+            # or mask restart and real electrical faults.
+            for patch in (dict(interval_kw=None),dict(power_quality="contradictory"),
+                          dict(voltage_qualified=False),dict(shadow_reasons=("external_control","tick_gap_or_restart"))):
+                altered=[dict(r) for r in rows]
+                altered[4].update(patch)
+                self.assertFalse(any(w.get("external_physics") for w in
+                                     build_observation_windows(altered,timezone.utc)["windows"]))
+        # Legacy measured manual heat can also qualify; no automatic command invented.
+        rows=samples(60,power=6.)
+        for row in rows:
+            row.update(execution="manual_or_native",thermal_inputs_ok=True,interval_kw=6.,
+                       shadow_reasons=("unplanned_heat",))
+        self.assertEqual(build_observation_windows(rows,timezone.utc)["eligibility_counts"]["external_physics_windows"],1)
+
     def test_blackout_evaluates_history_without_promoting_model(self):
         from tools.replay_adaptive_learning import MODEL, TZ, fixture
         rows=fixture(8)

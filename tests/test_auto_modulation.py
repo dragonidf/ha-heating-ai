@@ -40,6 +40,22 @@ class AutoModulation(unittest.TestCase):
         self.assertEqual([row['stage_minutes'] for row in profile['bands']],
                          [{str(k):60.} for k in (9,6,3,0)])
 
+    def test_external_demand_has_same_holdout_without_forging_controller_command(self):
+        rows=auto_rows()
+        for row in rows:
+            row["auto_request_source"]="external"
+            row["auto_request_at"]=row["heat_command_at"]
+            row["heating_requested"]=False
+            row["heat_command_at"]=None
+            row["auto_interval"]["request_source"]="external"
+        profile=learn_power_modes(rows,auto_equipment=2,tz=ZoneInfo('Europe/Kyiv'))['candidates']['auto']
+        self.assertTrue(profile["electrical_validated"])
+        self.assertFalse(profile["validated"])
+        self.assertEqual([b["measured_kw"] for b in profile["bands"]],[9.,6.,3.,0.])
+        for row in rows:
+            row["auto_request_at"]=None
+        self.assertEqual(learn_power_modes(rows,auto_equipment=2)['candidates']['auto']['observed_intervals'],0)
+
     def test_auto_uses_whole_sessions_when_first_training_day_is_short(self):
         zone = ZoneInfo('Europe/Kyiv')
         start = datetime(2026,10,26,9,tzinfo=zone).timestamp()
@@ -173,6 +189,52 @@ class AutoModulation(unittest.TestCase):
                 self.assertEqual(profile['observed_intervals'],0)
                 self.assertEqual(profile['rejection_counts'][reason],1)
 
+
+    def test_native_external_auto_capture_requires_fresh_thermostat_demand(self):
+        from test_native_v1_production import package
+        from unittest.mock import patch
+        from tempfile import TemporaryDirectory
+        from pathlib import Path
+        from zipfile import ZipFile
+        from tools.build_marketplace import build
+        from datetime import timezone
+        with TemporaryDirectory() as folder:
+            root=Path(folder)
+            build(root/'candidate.zip')
+            with ZipFile(root/'candidate.zip') as z:
+                z.extractall(root/'package')
+            with package(root/'package') as (production, _):
+                cls=production.NativeController
+                app=Mock(_auto_previous=None,_auto_interval=None,
+                         _auto_external_signature=None,_auto_external_request_at=None,
+                         cfg={"boiler_power_mode":"auto","power_accounting_method":"kws"},
+                         memory={"equipment_version":2,"owned":False,"last_command":"off"},
+                         planning_grid_state="on",voltage_status={"voltage_qualified":True},
+                         equipment_status={"ready":True},power_source="kws_phases",power_quality="measured",
+                         _sample_return_qualified=True)
+                app._external_auto_request=lambda now:cls._external_auto_request(app,now)
+                for tick in range(27):
+                    stamp=1000.+15*tick
+                    row=dict(state="heat",last_reported=datetime.fromtimestamp(stamp,timezone.utc).isoformat(),
+                             attributes=dict(temperature=24.,current_temperature=21.))
+                    app.raw.side_effect=lambda key,attribute=None: "Спостереження" if key=="mode" else row
+                    with patch.object(production.time,'time',return_value=stamp):
+                        cls._capture_auto_power(app,0. if tick>=20 else 6.,25.)
+                self.assertEqual(app._auto_external_request_at,1000.)
+                self.assertEqual(app._auto_interval["request_source"],"external")
+                self.assertEqual(app._auto_interval["seconds"],300.)
+                self.assertGreater(app._auto_interval["bands"]["24"]["stages"]["0"],0.)
+                for bad in (dict(state="off"),dict(attributes={"temperature":21.,"current_temperature":21.}),
+                            dict(last_reported=datetime.fromtimestamp(1000.,timezone.utc).isoformat()),
+                            dict(attributes={"hvac_action":"idle","temperature":24.,"current_temperature":21.})):
+                    app._auto_external_request_at=1000.
+                    app._auto_external_signature=("heat",24.,"temperature_demand")
+                    record={**row,**bad}
+                    app.raw.side_effect=lambda key,attribute=None:"Спостереження" if key=="mode" else record
+                    with patch.object(production.time,'time',return_value=1420.):
+                        cls._capture_auto_power(app,0.,25.)
+                    self.assertIsNone(app._auto_external_request_at)
+                    self.assertIsNone(app._auto_previous)
 
     def test_active_meter_does_not_wait_for_exact_stage(self):
         app=Mock(stage='6 кВт',kws_stage_candidate=None)
