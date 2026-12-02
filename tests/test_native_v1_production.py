@@ -227,7 +227,7 @@ class ProductionTests(unittest.IsolatedAsyncioTestCase):
                     hass.rows[entity]=State(entity,value,at=at)
             with patch.object(app,"save"), patch.object(app,"publish"), \\
                  patch.object(app,"_manual_verified_power",return_value=(6000.,None)):
-                for at in (1000,1031,1151):
+                for at in (1000,1031,1061,1091,1121,1151):
                     sample(at)
                     with patch.object(component.time,"time",return_value=at):
                         self.assertEqual(app.grid_state(),"on")
@@ -253,7 +253,7 @@ class ProductionTests(unittest.IsolatedAsyncioTestCase):
                     self.assertFalse(app.manual_extra_demand(1211,app.grid_state(),False,21.,22.5,False,True))
                     self.assertEqual(session["reason"],"safety_stop")
                 # Recovery remains protected even when Deye is off.
-                for at in (1226,1257,1377):
+                for at in (1226,1257,1287,1317,1347,1377):
                     sample(at,deye="off",deye_v=0)
                     with patch.object(component.time,"time",return_value=at):
                         self.assertEqual(app.grid_state(),"on")
