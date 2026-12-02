@@ -29,7 +29,7 @@ def wire_values(value):
     if value is False:return 'false'
     return '0' if isinstance(value,(int,float)) and value==0 else value
 
-def forecast_accuracy_periods(rows, now):
+def forecast_accuracy_periods(rows, now, *, pool_models=False):
     """Read-only statistics of actual issued forecasts, grouped by provenance.
 
     Calendar periods include today (which may be partial). Counts are unique
@@ -53,7 +53,9 @@ def forecast_accuracy_periods(rows, now):
         if (horizon not in (1,3,6,12,24,36,48) or None in (issued,reported,lead,error)
                 or not earliest<=reported<=stamp or issued>=reported or abs(lead-horizon)>.5):
             continue
-        key=(int(horizon),label(row.get('model_version')),label(row.get('equipment_version')),
+        model=label(row.get('model_version'))
+        if pool_models and model is None:continue
+        key=(int(horizon),None if pool_models else model,label(row.get('equipment_version')),
              label(row.get('physical_mode')),label(row.get('actual_temperature_basis')),
              flag(row.get('weather_known')),flag(row.get('schedule_known')),label(row.get('observation_cohort')))
         cohort=groups.setdefault(key,{})
@@ -86,7 +88,7 @@ def forecast_accuracy_periods(rows, now):
             periods=metrics))
     return dict(groups=result,period_days=list(periods),as_of=stamp,
         period_basis='local_calendar_including_partial_today',
-        count_basis='unique_report_per_cohort',lead_tolerance_minutes=30,
+        count_basis='unique_report_across_versions' if pool_models else 'unique_report_per_cohort',lead_tolerance_minutes=30,
         provenance_basis='issued_full_forecast_coverage')
 
 
@@ -456,7 +458,9 @@ class HeatingRecovery:
     def forecast_accuracy_view(self,now):
         # At most once per hour, including after a restart or local-day change.
         # No archive reads, polling, worker or fitting; existing retained errors only.
-        key=(int(now.timestamp()//3600),now.date(),now.tzinfo)
+        cfg=getattr(self,'cfg',{})
+        scope=(self.memory.get('equipment_version',0),cfg.get('boiler_power_mode','unconfirmed'),cfg.get('observation_cohort'))
+        key=(int(now.timestamp()//3600),now.date(),now.tzinfo,scope)
         cached=getattr(self,'_forecast_accuracy_cache',None)
         if cached is None or cached[0]!=key:
             rows=list(self.memory.get('temperature_errors',[]))
@@ -469,7 +473,14 @@ class HeatingRecovery:
                     model_version=identity[0],equipment_version=identity[1],physical_mode=identity[2],
                     observation_cohort=identity[3] if len(identity)==4 else None,actual_temperature_basis='sensor_report',
                     weather_known=item.get('weather_known'),schedule_known=item.get('schedule_known')))
-            cached=(key,forecast_accuracy_periods(rows,now))
+            view=forecast_accuracy_periods(rows,now)
+            # Pool only the current, known measurement/equipment scope. The
+            # same actual report is counted once even if several model versions
+            # issued a prediction for it. Never reconstruct old forecasts.
+            comparable=[r for r in rows if isinstance(r,dict) and r.get('actual_temperature_basis')=='sensor_report'
+                        and (r.get('equipment_version'),r.get('physical_mode'),r.get('observation_cohort'))==scope]
+            view['rolling_groups']=forecast_accuracy_periods(comparable,now,pool_models=True)['groups']
+            cached=(key,view)
             self._forecast_accuracy_cache=cached
         return cached[1]
 

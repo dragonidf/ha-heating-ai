@@ -6,10 +6,10 @@
     "heating_learning_windows.py": "f22282ce1647c5bead1ce4df42448e1d8ba1e1e1a741585cce875216a5213938",
     "heating_model.py": "80daf8f368a4e5c97308be739e15ce1e9f47a068525993921b5161a33cc7a9ca",
     "heating_outages.py": "dd48e1176cc99303072cdb0052bac5493ed72d36fbcc6bbbf054d5e166465122",
-    "heating_recovery.py": "3680578fc69f69f07032b13fe1ec1c4c82748f101ad5e77cbccce58e72d3a058",
+    "heating_recovery.py": "1e82586e033bf73848d423370860dc9f1dc3ca02d3bbca2dde63bfb7b4645ee0",
     "heating_stability.py": "0145cddccc3b4354b2dea98aa52cad871e8321c0eaf34474c0c13f6f737cb7e0",
     "heating_ui.py": "219b3e3feed696597611744d22859ef0b622ce10517f5d979a04cecb2d0c1da8",
-    "heating_ui_assets.py": "2ce822250a788bcc54c2f7be23f23dc2b54366bd0ba58c509b2eb5180056ea93"
+    "heating_ui_assets.py": "0926eb3b3c604ae5f5fa52873e8d7bda76becd449e94449a5a3d0c118bd3a898"
   },
-  "version": "0.6.10"
+  "version": "0.6.11"
 }

@@ -857,3 +857,24 @@ test('history night opportunity is conditional and missing measurements are not 
   assert.match(p.historyBars([{label:'Немає виміру',value:null}]),/—/);
   assert.doesNotMatch(p.historyBars([{label:'Немає виміру',value:null}]),/NaN/);
 });
+
+
+test('accuracy chart retains pooled previous models when the active version has no long horizon yet',()=>{
+  const p=Object.create(HeatingAIPanel.prototype);
+  const scope={equipment_version:19,physical_mode:'auto',basis:'sensor_report',observation_cohort:'house',weather_known:true,schedule_known:false};
+  const make=(horizon,model_version,mae,count)=>({...scope,horizon,model_version,periods:{7:{mae,count,days:1},14:{mae:mae+.1,count:count+1,days:2}}});
+  const data={model:{active_version:11},power_model:{equipment_version:19,profile:{physical_mode:'auto'}},
+    controller_quality:{observation_cohort:'house',accuracy_periods:{groups:[make(6,9,.32,10),make(1,11,.19,1)],
+      rolling_groups:[make(6,null,.32,10),make(1,null,.19,1),{...make(12,null,8.,99),equipment_version:18}]}}};
+  p.attrs=k=>data[k]||{};p.state=()=>'';p.time=()=>'';p.compactMetric=()=>'';p.temperatureComparison=()=>'';p.modelTechnical=()=>'';p.historyBars=()=>'';
+  let markup=p.model();
+  assert.match(markup,/усі зіставні версії моделі/);
+  assert.match(markup,/0,32/);
+  assert.match(markup,/v11 · активна/);
+  assert.match(markup,/v9/);
+  assert.doesNotMatch(markup,/8,00/);
+  p.accuracyDays=14;
+  markup=p.model();
+  assert.match(markup,/data-accuracy-days="14" aria-pressed="true"/);
+  assert.match(markup,/0,42/);
+});
