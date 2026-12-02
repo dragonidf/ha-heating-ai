@@ -132,6 +132,20 @@ class BackgroundTickSafetyTests(unittest.TestCase):
         app.source_temperature=lambda:(22.,'Вітальня',22.,22.5)
         self.tick(app);self.assertEqual(actions,['heat','off'])
 
+    def test_new_background_plan_uses_the_session_at_acceptance_time(self):
+        for started in (True, False):
+            with self.subTest(started=started):
+                app,actions=self.app()
+                stamp=app.now().timestamp()
+                forecast=copy.deepcopy(app.decision_context['forecast'])
+                end=stamp+1790 if started else stamp-10
+                forecast.update(heat=not started,heat_segments=[
+                    dict(start=end-1800,end=end)])
+                app.background_plan=lambda *args:(forecast,{})
+                self.tick(app)
+                self.assertEqual(app.decision_context['planned_demand'],started)
+                self.assertEqual(actions,['heat' if started else 'off'])
+
 
 class BackgroundPlanAcceptanceTests(unittest.IsolatedAsyncioTestCase):
     def app(self):
@@ -169,6 +183,37 @@ class BackgroundPlanAcceptanceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(forecast['curve'][0]['ts'],now.timestamp()+1800)
         self.assertEqual(reference['at'],now.timestamp())
         self.assertTrue(forecast['plan_id'])
+
+    async def test_stable_replay_checks_fresh_inputs_and_keeps_optimisation_reference(self):
+        from test_stability import StabilityTests
+        case=StabilityTests();case.setUp()
+        app,_=self.app();app.model=case.x['model']
+        now,settings,weather=case.now,case.settings,case.x['weather']
+        app.background_plan(now,22.1,22.8,10.73,0.,weather,settings,app.outage_signature)
+        await self.finish(app)
+        original,anchor=app.background_plan(now,22.1,22.8,10.73,0.,weather,settings,app.outage_signature)
+        app.memory['plan_reference']=anchor
+
+        later=now+timedelta(minutes=5)
+        from heating_stability import expected
+        room=expected(anchor,later.timestamp(),'temperature','room')+.15
+        floor=expected(anchor,later.timestamp(),'return','floor')
+        app.background_plan(later,room,floor,11.33,0.,weather,settings,app.outage_signature)
+        await self.finish(app)
+        forecast,replayed_anchor=app.background_plan(later,room+.15,floor,11.33,0.,weather,settings,app.outage_signature)
+        self.assertEqual(forecast['plan_id'],original['plan_id'])
+        self.assertEqual(replayed_anchor['at'],anchor['at'])
+        self.assertEqual(replayed_anchor['outside'],10.73)
+        self.assertEqual(forecast['curve'][0]['ts'],later.timestamp()+1800)
+        app.memory['plan_reference']=replayed_anchor
+
+        # The cumulative outdoor change crosses the threshold from the true anchor.
+        app.background_plan(later,room,floor,11.83,0.,weather,settings,app.outage_signature)
+        await self.finish(app)
+        forecast,new_anchor=app.background_plan(later,room,floor,11.83,0.,weather,settings,app.outage_signature)
+        self.assertEqual(forecast['parent_plan_id'],original['plan_id'])
+        self.assertNotEqual(forecast['plan_id'],original['plan_id'])
+        self.assertEqual(new_anchor['outside'],11.83)
 
     async def test_accepted_replay_keeps_first_cycle_energy_plan(self):
         app,settings=self.app();now=app.now()

@@ -436,6 +436,20 @@ class WindowsTest(unittest.TestCase):
         self.assertEqual(expired["expired"],{"24":1,"36":1,"48":1})
         self.assertEqual(expired["completed"],[])
 
+    def test_issued_advisory_can_finish_after_a_thermal_model_promotion(self):
+        from heating_learning_windows import advisory_validation_update
+        start=BASE;identity=[6,1,"auto","house"]
+        curve=[dict(ts=start+i*3600,temperature=20.,basis="conditional_repeat")
+               for i in range(1,49)]
+        pending=advisory_validation_update({},start,identity,outlook=dict(status="conditional",curve=curve))
+        at=start+36*3600-900
+        report=dict(ts=at,room=19.5,room_reported_at=at,room_valid=True,
+                    source="Вітальня",report_verified=True)
+        new=advisory_validation_update(pending,at,[7,1,"auto","house"],report=report)
+        self.assertEqual([p["identity"] for p in new["completed"]],[identity])
+        changed=advisory_validation_update(pending,at,[7,2,"auto","house"],report=report)
+        self.assertEqual(changed["completed"],[])
+
     def test_advisory_periods_keep_independent_checks_and_conditional_cohorts_separate(self):
         from heating_learning_windows import advisory_validation_summary
         stamp=BASE+29*86400+3600;identity=[6,1,"fixed_6"]

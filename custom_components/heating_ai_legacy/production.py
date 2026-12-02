@@ -2287,7 +2287,11 @@ class NativeController(HeatingClimate):
                 active_version=self.model.get("version"),rollback_reason=checkpoint.get("rollback_reason"),
                 next_learning=upcoming.isoformat())
         if entity == "sensor.heating_controller_quality":
-            attributes["advisory_validation"]=self.advisory_validation_view()
+            accuracy=attributes.pop("accuracy_periods")
+            revision=f'{accuracy["as_of"]}:{self.model.get("version")}'
+            self.quality_accuracy_payload=dict(revision=revision,accuracy_periods=accuracy,
+                advisory_validation=self.advisory_validation_view())
+            attributes["accuracy_revision"]=revision
         if entity == "sensor.heating_diagnostics":
             now = time.time()
             observation = getattr(self, "power_observation", {})

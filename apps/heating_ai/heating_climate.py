@@ -799,9 +799,13 @@ class HeatingClimate(HeatingRecovery,Hass):
         if not isinstance(worker,dict) or worker.get('status') not in ('ready','replay_rejected'):
             self.calculation_rejection('plan','worker_error',job_id=job['id'])
             return None
-        original=worker['original'];reference=worker['reference']
-        small=(abs(room-expected_thermal(reference,stamp,'temperature','room'))<.25 and
-               abs(floor-expected_thermal(reference,stamp,'return','floor'))<1. and
+        fresh=worker['forecast']
+        # The replay starts at the submitted measurements even when the
+        # optimisation reference still belongs to an earlier calculation.
+        validation=dict(at=issued[0].timestamp(),room=issued[1],floor=issued[2],
+                        curve=fresh.get('_calculation_curve',fresh['curve']))
+        small=(abs(room-expected_thermal(validation,stamp,'temperature','room'))<.25 and
+               abs(floor-expected_thermal(validation,stamp,'return','floor'))<1. and
                abs(outside-issued[3])<1. and abs(fire-issued[4])<1. and
                abs(settings.get('fire_upper_delta',fire)-issued[7].get('fire_upper_delta',issued[4]))<1.)
         changed_weather=(bool(weather)!=bool(issued[6]) or any(abs(row['temperature']-
@@ -817,7 +821,6 @@ class HeatingClimate(HeatingRecovery,Hass):
             self.calculation_rejection('plan','replay_rejected',job_id=job['id'])
             self.poll_calculation('plan',key,background_plan_worker,*args,power_kw=3.,previous=self.memory.get('plan_reference'))
             return None
-        fresh=worker['forecast']
         fresh.update(calculation_started_at=job['at'],calculation_seconds=job['seconds'],
                      stability_reason='План розраховано у фоні та перевірено за поточними вимірами')
         self.calculation_rejection('plan')
@@ -959,8 +962,11 @@ class HeatingClimate(HeatingRecovery,Hass):
         self.temperature_source=result[1]
         return result
     def temperature_source_label(self, source):
-        if source == "Вітальня" and self.cfg.get("original_room"):
-            return self.raw("room", attribute="friendly_name") or self.cfg["room"]
+        if source == "Вітальня":
+            if self.cfg.get("room") == "sensor.serednia_temperatura_budinku":
+                return "Середня температура будинку"
+            if self.cfg.get("original_room"):
+                return self.raw("room", attribute="friendly_name") or self.cfg["room"]
         return source
 
     def measured_sample_power(self,start,end):
@@ -1619,9 +1625,15 @@ class HeatingClimate(HeatingRecovery,Hass):
             outside=self.val("weather",attribute="temperature")
         outside_fresh=bool(self.cfg.get(outside_source) and self.fresh(self.cfg[outside_source],1800))
         grid=self.grid_state()
+        if grid=='off':
+            self._heat_recovery_notice_at=None
+            self._heat_recovery_grid_was_off=True
         if grid!=getattr(self,'planning_grid_state',grid):
             if grid=='on':
                 self.supply_recovered(now.timestamp())
+                if getattr(self,'_heat_recovery_grid_was_off',False):
+                    self._heat_recovery_notice_at=now.timestamp()
+                    self._heat_recovery_grid_was_off=False
             else:
                 self.next_compute=0
         self.planning_grid_state=grid
@@ -1755,6 +1767,7 @@ class HeatingClimate(HeatingRecovery,Hass):
         self.sample(room,probe,outside,None if measured_power is None else measured_power/1000,fire,source,primary,thermostat,quality and outside_fresh and not reserve_active,settings)
         self.energy_tick()
         self.run_diagnostic('cycle_energy',self.observe_cycle_energy,now,settings,measured_power,self.val('energy'),grid,automatic,
+            scheduled_off=outage_now,
             temperature=room,temperature_valid=source=='Вітальня' and room is not None and
             getattr(self,'temperature_quality',{}).get('primary_status','normal')=='normal')
         self.run_diagnostic('controller_quality',self.publish_controller_quality,now)
@@ -1929,7 +1942,7 @@ class HeatingClimate(HeatingRecovery,Hass):
             if time.time()>=self.next_compute:
                 ready=self.background_plan(now,room,floor,outside,fire,usable_weather,settings,signature)
         control_attrs=dict(comfort_zone=comfort_zone,target_temperature=target,lower_temperature=lower,upper_temperature=upper,
-            source=source,quality=quality,mode=self.raw('mode'),grid=grid,return_valid=probe_ok,
+            source=self.temperature_source_label(source),quality=quality,mode=self.raw('mode'),grid=grid,return_valid=probe_ok,
             control_power_basis=settings['control_power_basis'] if reserve_active else getattr(self,'power_source','unknown'),
             model_ready=self.model.get('validated',False),model_version=self.model['version'],
             calculation_pending=bool((getattr(self,'calculation_jobs',{}).get('plan') or {}).get('id')))
@@ -2093,7 +2106,7 @@ class HeatingClimate(HeatingRecovery,Hass):
         else:
             self.publish("sensor.heating_forecast","unavailable",friendly_name="Клімат — мінімум прогнозу",curve=[],
                          reason="Недостатньо актуальних даних або некоректні межі",planning_policy_version=4,created_at=now.isoformat())
-        planned_heat=bool(forecast and forecast["heat"])
+        planned_heat=bool(forecast and any(s['start']<=now.timestamp()<s['end'] for s in forecast['heat_segments']))
         if planned_heat and not manual_requested and not self.allow_insurance_now(
                 now,settings,forecast.get('day_insurance_window')):
             planned_heat=committed_heat=False

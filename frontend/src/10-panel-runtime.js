@@ -70,6 +70,24 @@ export class HeatingAIPanel extends HTMLElement {
   entity(key) { return this.hass?.states[this.id(key)]; }
   state(key) { return this.entity(key)?.state ?? 'unavailable'; }
   attrs(key) { return this.entity(key)?.attributes || {}; }
+  qualityAttributes() {
+    const attrs=this.attrs('controller_quality'), payload=this.accuracyPayload;
+    return payload&&payload.revision===attrs.accuracy_revision ? {...attrs,...payload} : attrs;
+  }
+  async loadForecastAccuracy() {
+    const revision=this.attrs('controller_quality').accuracy_revision;
+    if(!this.isConnected||this.tab!=='model'||!revision||!this.hass?.callWS||this.accuracyRequested===revision)return;
+    const hass=this.hass;
+    this.accuracyRequested=revision;
+    try {
+      const payload=await hass.callWS({type:'heating_ai_legacy/forecast_accuracy'});
+      if(this.attrs('controller_quality').accuracy_revision===payload?.revision) {
+        this.accuracyRequested=payload.revision;
+        this.accuracyPayload=payload;
+        this.render();
+      }
+    } catch { /* The next published revision can be requested after reconnect. */ }
+  }
   systemFields() {
     const a=this.attrs('system_settings');
     return Array.isArray(a.fields)?a.fields:SYSTEM_SCHEMA.map(f=>({...f,value:a.values?.[f.key]??f.default}));

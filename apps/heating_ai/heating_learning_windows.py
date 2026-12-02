@@ -466,7 +466,7 @@ def advisory_validation_update(previous, stamp, identity, *, outlook=None, repor
     for p in pending:
         due=p["due"];h=str(p["horizon"])
         # A qualified report may arrive at the next existing sample tick.
-        if (p["identity"]==list(identity) and observed is not None and actual is not None and due-1800<=observed<=due
+        if (p["identity"][1:]==list(identity)[1:] and observed is not None and actual is not None and due-1800<=observed<=due
                 and observed>p["issued"] and observed<=stamp):
             left,right=p["bracket"]
             if left[0]<=observed<=right[0] and right[0]>left[0]:

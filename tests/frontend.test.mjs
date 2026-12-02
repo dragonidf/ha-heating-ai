@@ -4,6 +4,28 @@ globalThis.HTMLElement=class {};
 globalThis.customElements={get:()=>false,define:()=>{}};
 globalThis.window={};
 const {HeatingAIPanel,numeric,escapeHTML,isTrue,mergeSegments,chartLayout,normalizeHistory,activityIntervals,historyPaths,calendarMidnight}=await import('../frontend/heating-panel.js');
+test('forecast accuracy loads once per published revision and ignores expired responses',async()=>{
+  const p=Object.create(HeatingAIPanel.prototype);
+  let revision='1', calls=0, resolve;
+  p.isConnected=true;p.tab='model';p.render=()=>{};
+  p.attrs=()=>({accuracy_revision:revision});
+  p._hass={callWS:message=>{
+    assert.equal(message.type,'heating_ai_legacy/forecast_accuracy');
+    calls++;
+    return new Promise(done=>{resolve=done;});
+  }};
+  const older=p.loadForecastAccuracy();
+  await p.loadForecastAccuracy();
+  assert.equal(calls,1);
+  revision='2';
+  resolve({revision:'1',accuracy_periods:{groups:[1]}});
+  await older;
+  assert.equal(p.qualityAttributes().accuracy_periods,undefined);
+  const current=p.loadForecastAccuracy();
+  resolve({revision:'2',accuracy_periods:{groups:[2]}});
+  await current;
+  assert.deepEqual(p.qualityAttributes().accuracy_periods.groups,[2]);
+});
 test('modulation distinguishes measured time, provisional power and applied profile',()=>{
   const p=Object.create(HeatingAIPanel.prototype);
   const band={return_min:24,return_max:26,measured_kw:6,minutes:60,stage_minutes:{0:10,6:40}};

@@ -761,7 +761,8 @@ def stress_scenarios(now,room,floor,outside,fire,model,weather,settings,nominal,
     return rows
 
 
-def stable_plan(now, room, floor, outside, fire, model, weather, settings, power_kw=9., previous=None):
+def stable_plan(now, room, floor, outside, fire, model, weather, settings, power_kw=9., previous=None,
+                *, include_auto_opportunity=True):
     settings=night_priority_settings(settings)
     prefer_night=settings.get('strategy')=='Переважно вночі'
     args = now,room,floor,outside,fire,model,weather,settings,power_kw
@@ -849,12 +850,15 @@ def stable_plan(now, room, floor, outside, fire, model, weather, settings, power
                                   parent_plan_id=previous.get('parent_plan_id'))
                     # Persist the identifier even when upgrading a legacy reference.
                     previous=dict(previous,plan_id=result['plan_id'])
-                    return attach_auto_opportunity(*args,result),previous
+                    if include_auto_opportunity:
+                        attach_auto_opportunity(*args,result)
+                    return result,previous
         reason='Нові умови, зміна запасу тепла або обмежень — план перебудовано'
     result=improved if improved is not None else search()
     result.update(plan_stable=False,stability_reason=reason,plan_id=uuid4().hex,
                   parent_plan_id=previous.get('plan_id') if previous else None)
-    result=attach_auto_opportunity(*args,result)
+    if include_auto_opportunity:
+        attach_auto_opportunity(*args,result)
     return result,reference(now,room,floor,outside,fire,model,weather,settings,result)
 
 
@@ -909,20 +913,20 @@ def recommend_power(now,room,floor,outside,fire,model,weather,settings,calibrati
 def background_plan_worker(now,room,floor,outside,fire,model,weather,settings,*,power_kw=3.,previous=None,
                            plan_fn=stable_plan,replay_fn=replay,reference_fn=reference):
     """Calculate and revalidate the published plan entirely in the executor."""
-    original,reference=plan_fn(now,room,floor,outside,fire,model,weather,settings,
-                                    power_kw=power_kw,previous=previous)
-    fresh=replay_fn(now,room,floor,outside,fire,model,weather,settings,reference['segments'],
-                 reference['split'],power_kw,reserve_checked=True,
-                 window_extensions=approved_extensions(settings,reference),
-                 day_window=reference.get('day_insurance_window'))
+    original,anchor=plan_fn(now,room,floor,outside,fire,model,weather,settings,
+                           power_kw=power_kw,previous=previous,include_auto_opportunity=False)
+    fresh=replay_fn(now,room,floor,outside,fire,model,weather,settings,anchor['segments'],
+                   anchor['split'],power_kw,reserve_checked=True,
+                   window_extensions=approved_extensions(settings,anchor),
+                   day_window=anchor.get('day_insurance_window'))
     if fresh is None:
-        return dict(status='replay_rejected',original=original,reference=reference)
+        return dict(status='replay_rejected',forecast=original)
     fresh['plan_fact_reporting_only']=True
     for name in (*SEARCH_FIELDS,'candidate_rejections','plan_id','parent_plan_id',
                  'plan_stable','outage_shifted','outage_preheat','split_reason'):
         if name in original:fresh[name]=original[name]
     apply_search_diagnostics(now,settings,fresh)
     fresh=attach_auto_opportunity(now,room,floor,outside,fire,model,weather,settings,power_kw,fresh)
-    return dict(status='ready',forecast=fresh,
-                reference=reference_fn(now,room,floor,outside,fire,model,weather,settings,fresh),
-                original=original)
+    if not original.get('plan_stable'):
+        anchor=reference_fn(now,room,floor,outside,fire,model,weather,settings,fresh)
+    return dict(status='ready',forecast=fresh,reference=anchor)

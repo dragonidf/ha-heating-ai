@@ -110,3 +110,24 @@ class KWSTests(unittest.TestCase):
             a.current_power_w=watts;a.power_observation=dict(quality=quality,at=self.at-age)
             with patch('heating_climate.time.time',return_value=self.at):a.verify_boiler_response()
             self.assertEqual(a.memory['command_diagnostic']['boiler_confirmed'],expected)
+
+    def test_recovery_notification_waits_for_measured_heat_and_is_sent_once(self):
+        a=self.app()
+        a.memory.update(owned=True,last_command='heat',command_at=self.at-180)
+        a._heat_recovery_notice_at=self.at-200
+        a.raw=lambda key,*args:{'mode':'Автоматичне керування','armed':'on'}.get(key)
+        a.grid_state=lambda:'on';a.decision_event=lambda *args,**kwargs:None
+        a.notify_once=lambda *args:None
+        a.enter_temporary_fallback=lambda *args:None
+        notifications=[]
+        a.call_service=lambda service,**data:notifications.append((service,data['notification_id']))
+        a.power_source='kws_phases'
+        with patch('heating_climate.time.time',return_value=self.at):
+            a.current_power_w=9000
+            a.power_observation=dict(quality='estimated',at=self.at)
+            a.verify_boiler_response()
+            self.assertEqual(notifications,[])
+            a.power_observation.update(quality='measured')
+            a.verify_boiler_response()
+            a.verify_boiler_response()
+        self.assertEqual(notifications,[('persistent_notification/create','heating_control_recovered')])
