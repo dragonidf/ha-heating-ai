@@ -4,6 +4,28 @@ globalThis.HTMLElement=class {};
 globalThis.customElements={get:()=>false,define:()=>{}};
 globalThis.window={};
 const {HeatingAIPanel,numeric,escapeHTML,isTrue,mergeSegments,chartLayout,normalizeHistory,activityIntervals,historyPaths,calendarMidnight}=await import('../frontend/heating-panel.js');
+test('forecast accuracy loads once per published revision and ignores expired responses',async()=>{
+  const p=Object.create(HeatingAIPanel.prototype);
+  let revision='1', calls=0, resolve;
+  p.isConnected=true;p.tab='model';p.render=()=>{};
+  p.attrs=()=>({accuracy_revision:revision});
+  p._hass={callWS:message=>{
+    assert.equal(message.type,'heating_ai_legacy/forecast_accuracy');
+    calls++;
+    return new Promise(done=>{resolve=done;});
+  }};
+  const older=p.loadForecastAccuracy();
+  await p.loadForecastAccuracy();
+  assert.equal(calls,1);
+  revision='2';
+  resolve({revision:'1',accuracy_periods:{groups:[1]}});
+  await older;
+  assert.equal(p.qualityAttributes().accuracy_periods,undefined);
+  const current=p.loadForecastAccuracy();
+  resolve({revision:'2',accuracy_periods:{groups:[2]}});
+  await current;
+  assert.deepEqual(p.qualityAttributes().accuracy_periods.groups,[2]);
+});
 test('modulation distinguishes measured time, provisional power and applied profile',()=>{
   const p=Object.create(HeatingAIPanel.prototype);
   const band={return_min:24,return_max:26,measured_kw:6,minutes:60,stage_minutes:{0:10,6:40}};
@@ -856,4 +878,25 @@ test('history night opportunity is conditional and missing measurements are not 
   p.attrs=()=>({morning_reserve:{}});assert.equal(p.nightOpportunity(),'');
   assert.match(p.historyBars([{label:'Немає виміру',value:null}]),/—/);
   assert.doesNotMatch(p.historyBars([{label:'Немає виміру',value:null}]),/NaN/);
+});
+
+
+test('accuracy chart retains pooled previous models when the active version has no long horizon yet',()=>{
+  const p=Object.create(HeatingAIPanel.prototype);
+  const scope={equipment_version:19,physical_mode:'auto',basis:'sensor_report',observation_cohort:'house',weather_known:true,schedule_known:false};
+  const make=(horizon,model_version,mae,count)=>({...scope,horizon,model_version,periods:{7:{mae,count,days:1},14:{mae:mae+.1,count:count+1,days:2}}});
+  const data={model:{active_version:11},power_model:{equipment_version:19,profile:{physical_mode:'auto'}},
+    controller_quality:{observation_cohort:'house',accuracy_periods:{groups:[make(6,9,.32,10),make(1,11,.19,1)],
+      rolling_groups:[make(6,null,.32,10),make(1,null,.19,1),{...make(12,null,8.,99),equipment_version:18}]}}};
+  p.attrs=k=>data[k]||{};p.state=()=>'';p.time=()=>'';p.compactMetric=()=>'';p.temperatureComparison=()=>'';p.modelTechnical=()=>'';p.historyBars=()=>'';
+  let markup=p.model();
+  assert.match(markup,/усі зіставні версії моделі/);
+  assert.match(markup,/0,32/);
+  assert.match(markup,/v11 · активна/);
+  assert.match(markup,/v9/);
+  assert.doesNotMatch(markup,/8,00/);
+  p.accuracyDays=14;
+  markup=p.model();
+  assert.match(markup,/data-accuracy-days="14" aria-pressed="true"/);
+  assert.match(markup,/0,42/);
 });

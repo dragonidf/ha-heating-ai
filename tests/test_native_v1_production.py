@@ -192,6 +192,19 @@ class ProductionTests(unittest.IsolatedAsyncioTestCase):
             boot_id="fixture-boot",owner_epoch=1,fenced=False))
         return hass, app
 
+    async def test_forecast_accuracy_stays_outside_recorder_attributes(self):
+        with package(self.root / "package") as (component, _):
+            hass,app=self.controller(component)
+            detail=dict(as_of=18000,groups=[{"row":n,"mae":.123} for n in range(1500)])
+            app.advisory_validation_view=lambda:{'groups':[]}
+            await asyncio.to_thread(app.publish,"sensor.heating_controller_quality","Цикл завершено",
+                                    accuracy_periods=detail,horizons=[{"hours":1,"count":1}])
+            attrs=hass.rows["sensor.heating_controller_quality"].attributes
+            self.assertGreater(len(json.dumps(detail).encode()),16384)
+            self.assertLess(len(json.dumps(attrs).encode()),1000)
+            self.assertEqual(attrs['accuracy_revision'],app.quality_accuracy_payload['revision'])
+            self.assertEqual(app.quality_accuracy_payload['accuracy_periods'],detail)
+
     async def test_outage_zero_heat_needs_exact_topology_and_no_conflicting_evidence(self):
         with package(self.root / "package") as (component, _):
             hass,app=self.controller(component)

@@ -101,6 +101,17 @@ def measure(package, case, profile_kind, progress=False, primary_only=False):
             if "error" in value:
                 raise RuntimeError(value["error"])
             value = value["result"]
+            if isinstance(value, dict) and inputs[0] == "plan":
+                if value.get("status") != "ready":
+                    raise RuntimeError(f"Unexpected plan status: {value.get('status')}")
+                value = value["forecast"], value["reference"]
+        if function is worker.calculate and inputs[0] == "plan":
+            # Reference lifetime is implementation state. Compare the applied
+            # forecast and verify the reference has the corresponding identity.
+            forecast, reference = value
+            assert reference.get("plan_id") == forecast.get("plan_id")
+            outputs[label] = forecast
+            return value
         outputs[label] = value
         return value
 
@@ -295,7 +306,7 @@ def main():
                                 raise AssertionError(f"{variant} differs from baseline: {case}/{label}")
                 if not opts.baseline_only:
                     golden = outputs["baseline"]
-                    passes = golden["stable_plan"][0].get("search_passes", [])
+                    passes = golden["stable_plan"].get("search_passes", [])
                     print("Exact output match, search widths:",
                           [p["beam_width"] for p in passes],
                           "| replay:", golden.get("replay") is not None,

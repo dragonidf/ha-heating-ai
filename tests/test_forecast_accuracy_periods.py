@@ -68,3 +68,42 @@ class ForecastAccuracyPeriodsTests(unittest.TestCase):
         self.assertIsNone(result["7"]["bias"])
         self.assertEqual(result["30"]["count"], 1)
         self.assertEqual(forecast_accuracy_periods([], self.now)["groups"], [])
+
+    def test_advisory_scenarios_have_separate_model_and_rolling_cohorts(self):
+        from heating_recovery import HeatingRecovery
+        app=HeatingRecovery();app.cfg=dict(boiler_power_mode='auto',observation_cohort='house')
+        report=(self.now-timedelta(hours=1)).timestamp()
+        app.memory=dict(equipment_version=1,temperature_errors=[],advisory_validation={'completed':[
+            dict(identity=[v,1,'auto','house'],horizon=36,issued=report-36*3600,
+                 reported=report,lead_hours=36.,error=error,basis=scenario,
+                 weather_known=False,schedule_known=False)
+            for v,error,scenario in [(9,.3,'conditional_coast'),(10,.5,'conditional_repeat'),
+                                     (11,.5,'conditional_repeat')]]})
+        view=app.forecast_accuracy_view(self.now)
+        self.assertEqual(len(view['groups']),3)
+        rolling={g['advisory_scenario']:g['periods']['7'] for g in view['rolling_groups']}
+        self.assertEqual(rolling['conditional_coast']['mae'],.3)
+        self.assertEqual(rolling['conditional_repeat']['count'],1)
+        self.assertEqual(rolling['conditional_repeat']['mae'],.5)
+
+    def test_rolling_versions_deduplicate_actual_reports_and_preserve_provenance(self):
+        from heating_recovery import forecast_accuracy_periods
+        a=self.row(1,.2,model_version=9,baseline_error=.5)
+        b=self.row(2,-.4,model_version=10,baseline_error=.8)
+        duplicate=dict(a,model_version=11,error=8.,actual_horizon_hours=6.2,issued_at=a['actual_at']-6.2*3600)
+        rows=[a,b,duplicate,self.row(3,4.,model_version=None),
+              self.row(1,5.,model_version=11,equipment_version=2),
+              self.row(1,6.,model_version=11,schedule_known=False)]
+        result=forecast_accuracy_periods(rows,self.now,pool_models=True)
+        self.assertEqual(result['count_basis'],'unique_report_across_versions')
+        self.assertEqual(len(result['groups']),3)
+        group=next(g for g in result['groups'] if g['equipment_version']==1 and g['schedule_known'])
+        p=group['periods']['7']
+        self.assertEqual(p['count'],2)
+        self.assertEqual(p['days'],2)
+        self.assertAlmostEqual(p['mae'],.3)
+        self.assertEqual(p['baseline_count'],2)
+        self.assertAlmostEqual(p['baseline_mae'],.65)
+        self.assertAlmostEqual(p['paired_mae'],.3)
+        original=forecast_accuracy_periods(rows,self.now)
+        self.assertTrue(any(g['model_version']==9 for g in original['groups']))

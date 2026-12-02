@@ -29,7 +29,7 @@ def availability(data, start, finish):
 def operational_schedule(published, stamp, grid_on_since=None, guard_seconds=600, confirmation_seconds=900):
     """Runtime-only forecast mask. Never mutate the published Svitlo schedule.
 
-    End heat 15 minutes before every published interruption. Within a
+    End heat 10 minutes before every published interruption. Within a
     published OFF period, expose the remaining interval only after BOTH:
     15 minutes from its scheduled start and 15 minutes of continuously
     confirmed physical grid. Loss/unknown grid immediately revokes the

@@ -29,7 +29,7 @@ def wire_values(value):
     if value is False:return 'false'
     return '0' if isinstance(value,(int,float)) and value==0 else value
 
-def forecast_accuracy_periods(rows, now):
+def forecast_accuracy_periods(rows, now, *, pool_models=False):
     """Read-only statistics of actual issued forecasts, grouped by provenance.
 
     Calendar periods include today (which may be partial). Counts are unique
@@ -53,9 +53,12 @@ def forecast_accuracy_periods(rows, now):
         if (horizon not in (1,3,6,12,24,36,48) or None in (issued,reported,lead,error)
                 or not earliest<=reported<=stamp or issued>=reported or abs(lead-horizon)>.5):
             continue
-        key=(int(horizon),label(row.get('model_version')),label(row.get('equipment_version')),
+        model=label(row.get('model_version'))
+        if pool_models and model is None:continue
+        key=(int(horizon),None if pool_models else model,label(row.get('equipment_version')),
              label(row.get('physical_mode')),label(row.get('actual_temperature_basis')),
-             flag(row.get('weather_known')),flag(row.get('schedule_known')),label(row.get('observation_cohort')))
+             flag(row.get('weather_known')),flag(row.get('schedule_known')),label(row.get('observation_cohort')),
+             label(row.get('advisory_scenario')))
         cohort=groups.setdefault(key,{})
         score=(abs(lead-horizon),-issued)
         old=cohort.get(reported)
@@ -80,13 +83,13 @@ def forecast_accuracy_periods(rows, now):
                 bias=sum(b[2] for b in buckets)/count if count else None,
                 baseline_count=paired, baseline_mae=sum(b[4] for b in buckets)/paired if paired else None,
                 paired_mae=sum(b[5] for b in buckets)/paired if paired else None)
-        horizon,model,equipment,mode,basis,weather,schedule_known,source=key
+        horizon,model,equipment,mode,basis,weather,schedule_known,source,scenario=key
         result.append(dict(horizon=horizon,model_version=model,equipment_version=equipment,
             physical_mode=mode,basis=basis,weather_known=weather,schedule_known=schedule_known,observation_cohort=source,
-            periods=metrics))
+            periods=metrics,**({'advisory_scenario':scenario} if scenario is not None else {})))
     return dict(groups=result,period_days=list(periods),as_of=stamp,
         period_basis='local_calendar_including_partial_today',
-        count_basis='unique_report_per_cohort',lead_tolerance_minutes=30,
+        count_basis='unique_report_across_versions' if pool_models else 'unique_report_per_cohort',lead_tolerance_minutes=30,
         provenance_basis='issued_full_forecast_coverage')
 
 
@@ -107,13 +110,22 @@ def cycle_quality_summary(entry,stamp):
     reported_error=error if entry.get('complete') or error is not None and error>0 else None
     thermal=entry.get('thermal_quality') or {}
     observed=max(0.,min(stamp,entry['end'])-entry['start'])
-    sessions=entry.get('initial_sessions');execution=entry.get('execution_quality')
-    if execution:
+    sessions=entry.get('initial_sessions');execution=entry.get('execution_quality') or {}
+    projection=entry.get('initial_window_projection') or {}
+    if execution or projection or 'requested_seconds' in entry:
         planned=sum(s['end']-s['start'] for s in sessions)/60 if isinstance(sessions,list) else None
         first=min((s['start'] for s in sessions or []),default=None)
         confirmed=number(entry.get('first_confirmed_heat_at'))
+        physical_minutes=execution.get('confirmed_heating_minutes')
+        requested=entry.get('requested_seconds')
         execution=dict(execution,planned_minutes=planned,unknown_seconds=entry.get('unknown_seconds'),
-            duration_difference_minutes=execution['confirmed_heating_minutes']-planned if planned is not None else None,
+            requested_minutes=round(requested/60,2) if requested is not None else execution.get('requested_minutes'),
+            confirmed_heating_minutes=physical_minutes,
+            forecast_available_minutes=projection.get('available_minutes'),
+            forecast_conditional_reserve_minutes=projection.get('conditional_reserve_minutes'),
+            grid_unconfirmed_minutes=round(entry['grid_unconfirmed_seconds']/60,2) if 'grid_unconfirmed_seconds' in entry else None,
+            schedule_blocked_minutes=round(entry['schedule_blocked_seconds']/60,2) if 'schedule_blocked_seconds' in entry else None,
+            duration_difference_minutes=physical_minutes-planned if planned is not None and physical_minutes is not None else None,
             first_confirmed_timing_error_seconds=confirmed-first if first is not None and confirmed is not None and entry.get('first_heat_edge_known') else None)
     return dict(start=entry['start'],end=entry['end'],completed=stamp>=entry['end'],initial_plan_kwh=expected,
         known_energy_kwh=known,calculated_energy_kwh=entry.get('calculated_kwh',0.),energy_complete=bool(entry.get('complete')),independent_energy_kwh=None,
@@ -130,7 +142,7 @@ def cycle_quality_summary(entry,stamp):
         comfort_violation_minutes=thermal.get('violation_minutes'),comfort_degree_hours=thermal.get('degree_hours'),
         overheat_minutes=thermal.get('overheat_minutes'),overheat_degree_hours=thermal.get('overheat_degree_hours'),
         sensor_coverage=round(thermal.get('known_seconds',0)/observed,4) if observed and thermal else None,
-        significant_replans=entry.get('significant_replans'),execution=execution,
+        significant_replans=entry.get('significant_replans'),execution=execution or None,
         review=entry.get('overrun_review'))
 
 def positive_exposure(left,right,seconds):
@@ -456,7 +468,9 @@ class HeatingRecovery:
     def forecast_accuracy_view(self,now):
         # At most once per hour, including after a restart or local-day change.
         # No archive reads, polling, worker or fitting; existing retained errors only.
-        key=(int(now.timestamp()//3600),now.date(),now.tzinfo)
+        cfg=getattr(self,'cfg',{})
+        scope=(self.memory.get('equipment_version',0),cfg.get('boiler_power_mode','unconfirmed'),cfg.get('observation_cohort'))
+        key=(int(now.timestamp()//3600),now.date(),now.tzinfo,scope)
         cached=getattr(self,'_forecast_accuracy_cache',None)
         if cached is None or cached[0]!=key:
             rows=list(self.memory.get('temperature_errors',[]))
@@ -468,8 +482,16 @@ class HeatingRecovery:
                     actual_horizon_hours=item['lead_hours'],error=item['error'],baseline_error=item.get('baseline_error'),
                     model_version=identity[0],equipment_version=identity[1],physical_mode=identity[2],
                     observation_cohort=identity[3] if len(identity)==4 else None,actual_temperature_basis='sensor_report',
+                    advisory_scenario=item.get('basis') or 'unknown',
                     weather_known=item.get('weather_known'),schedule_known=item.get('schedule_known')))
-            cached=(key,forecast_accuracy_periods(rows,now))
+            view=forecast_accuracy_periods(rows,now)
+            # Pool only the current, known measurement/equipment scope. The
+            # same actual report is counted once even if several model versions
+            # issued a prediction for it. Never reconstruct old forecasts.
+            comparable=[r for r in rows if isinstance(r,dict) and r.get('actual_temperature_basis')=='sensor_report'
+                        and (r.get('equipment_version'),r.get('physical_mode'),r.get('observation_cohort'))==scope]
+            view['rolling_groups']=forecast_accuracy_periods(comparable,now,pool_models=True)['groups']
+            cached=(key,view)
             self._forecast_accuracy_cache=cached
         return cached[1]
 
@@ -844,7 +866,7 @@ class HeatingRecovery:
                     model_version=self.model.get('version'))
         self.memory['peak_observation']=dict(at=stamp,request=requested)
 
-    def observe_cycle_energy(self,now,settings,power,energy,grid,automatic,temperature=None,temperature_valid=False):
+    def observe_cycle_energy(self,now,settings,power,energy,grid,automatic,temperature=None,temperature_valid=False,*,scheduled_off=None):
         cycle=heating_cycle(now,settings)
         if not cycle:return
         stamp=now.timestamp();ledger=self.memory.setdefault('cycle_energy',{})
@@ -853,7 +875,7 @@ class HeatingRecovery:
         counter_previous=self.memory.get('kws_cycle_counter') if kws else previous
         current=dict(at=stamp,energy=energy,cycle=cycle,automatic=automatic,grid=grid,power=power,
             calculated=power is not None and grid in ('on','off') and getattr(self,'power_source','') in ('fallback_inlet_stage','fallback_group_balance'),
-            temperature=temperature,temperature_valid=temperature_valid,
+            temperature=temperature,temperature_valid=temperature_valid,scheduled_off=scheduled_off,
             known=power is not None and grid in ('on','off') and
                   not getattr(self,'power_source','unknown').startswith(('unknown','unavailable')) and
                   not estimated_power(getattr(self,'power_source','unknown')))
@@ -892,8 +914,17 @@ class HeatingRecovery:
                     thermal['overheat_minutes']+=hot/60;thermal['overheat_degree_hours']+=hot_area/3600
             if b>a and 0<seconds<=45 and previous.get('grid')==grid=='off':
                 entry['outage_seconds']=entry.get('outage_seconds',0.)+b-a
-            if b>a and 0<seconds<=45 and previous['automatic'] and automatic:
-                entry['requested_seconds']=entry.get('requested_seconds',0.)+b-a
+            if b>a and 0<seconds<=45:
+                entry.setdefault('requested_seconds',0.)
+                if previous['automatic'] and automatic:
+                    entry['requested_seconds']+=b-a
+                if scheduled_off is not None and previous.get('scheduled_off') is not None:
+                    entry.setdefault('grid_unconfirmed_seconds',0.)
+                    entry.setdefault('schedule_blocked_seconds',0.)
+                    if previous['grid']!='on' and grid!='on':
+                        entry['grid_unconfirmed_seconds']+=b-a
+                    elif previous['grid']==grid=='on' and previous['scheduled_off'] and scheduled_off:
+                        entry['schedule_blocked_seconds']+=b-a
             if b>a and 0<seconds<=45 and previous['known'] and current['known']:
                 if power>=1500 and 'first_confirmed_heat_at' not in entry:
                     entry['first_confirmed_heat_at']=stamp if previous['power']<1500 else a
@@ -957,6 +988,7 @@ class HeatingRecovery:
         if entry is None:return {}
         stamp=now.timestamp();remaining=number(reserve.get('end_cycle_planned_kwh'))
         if remaining is None:return {}
+        entry.setdefault('significant_replans',0)
         legacy_base=entry.get('baseline')
         if stamp<entry['start']:
             entry['last_prestart']=dict(at=stamp,kwh=remaining)
@@ -975,6 +1007,11 @@ class HeatingRecovery:
         initial=entry.get('initial_plan') or {}
         if initial.get('at')==stamp and not initial.get('legacy'):
             entry.setdefault('initial_sessions',sessions)
+            opportunity=reserve.get('adaptive_auto_opportunity') or {}
+            available=number(reserve.get('available_cycle_minutes'))
+            if available is not None:
+                entry.setdefault('initial_window_projection',dict(available_minutes=available,
+                    conditional_reserve_minutes=number(opportunity.get('minutes')) or 0.))
         hashes={k:hashlib.sha256(json.dumps(v,sort_keys=True,separators=(',',':'),allow_nan=False).encode()).hexdigest()
                 for k,v in context.items()}
         previous=entry.get('projection_inputs')
@@ -986,15 +1023,24 @@ class HeatingRecovery:
         initial=entry.get('initial_plan') or baseline
         prior=entry.get('latest_plan') or {}
         deficit=number(reserve.get('deficit_degree_hours'))
+        prior_sessions=entry.get('current_sessions',sessions)
+        if prior and prior.get('plan_id')!=forecast.get('plan_id'):
+            before=[(max(stamp,s['start']),s['end']) for s in prior_sessions if s['end']>stamp]
+            after=[(max(stamp,s['start']),s['end']) for s in sessions if s['end']>stamp]
+            timing_changed=(len(before)!=len(after) or any(abs(a-c)>60 or abs(b-d)>60
+                for (a,b),(c,d) in zip(before,after)))
+            if timing_changed:
+                entry['significant_replans']=entry.get('significant_replans',0)+1
+        else:
+            timing_changed=False
         if prior and prior.get('plan_id')!=forecast.get('plan_id') and (
-                abs(total-(number(prior.get('kwh')) or total))>=.05 or sessions!=entry.get('current_sessions',sessions)):
-            entry['significant_replans']=entry.get('significant_replans',0)+1
+                timing_changed or abs(total-(number(prior.get('kwh')) or total))>=.05):
             previous_deficit=number(prior.get('deficit_degree_hours'))
             review=dict(at=stamp,plan_id=forecast.get('plan_id'),parent_plan_id=prior.get('plan_id'),
                 energy_increase_kwh=round(total-prior['kwh'],4) if number(prior.get('kwh')) is not None else None,
                 change_sources=changes,forecast_deficit_degree_hours=deficit,previous_deficit_degree_hours=previous_deficit,
                 projected_deficit_reduction=previous_deficit-deficit if previous_deficit is not None and deficit is not None else None,
-                comparison_basis='successive_forecasts_not_causal',
+                comparison_basis='successive_forecasts_not_causal',timing_changed=timing_changed,
                 conditional=bool(reserve.get('conditional') or not forecast.get('weather_complete') or not forecast.get('schedule_complete')),
                 reason=forecast.get('stability_reason') or 'Оновлено прогноз за фактичними входами; причинний внесок не визначено')
             entry['plan_reviews']=(entry.get('plan_reviews',[])+[review])[-32:]
@@ -1662,6 +1708,16 @@ class HeatingRecovery:
             power_checked_at=time.time(),confirmed_power_w=None if reserve or inlet else power,
             response_estimated=estimated_response,assumed_power_w=prior if estimated_response else None)
         self.decision_event('boiler_response',force=True)
+        recovered=getattr(self,'_heat_recovery_notice_at',None)
+        command_at=number(self.memory.get('command_at'))
+        if (recovered is not None and confirmed and kws and getattr(self,'power_source',None)=='kws_phases'
+                and command_at is not None and recovered<=command_at<=observation['at']):
+            sent=self.run_diagnostic('heating_recovery_notification',self.call_service,
+                'persistent_notification/create',title='Клімат — нагрів відновлено',
+                message='KWS підтвердив роботу котла після відновлення електромережі.',
+                notification_id='heating_control_recovered',default=False)
+            if sent is not False:
+                self._heat_recovery_notice_at=None
         if not confirmed and not estimated_response:
             self.notify_once("Команду heat прийнято, але нагрів котла за потужністю не підтвердився")
             self.enter_temporary_fallback('Запит нагріву прийнято, але потужність не підтверджена')

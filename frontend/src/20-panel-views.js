@@ -569,9 +569,9 @@
     const bases={sensor_report:'Фактичний звіт',interpolated_reports:'Інтерполяція між звітами'};
     const modes={fixed_3:'3 кВт',fixed_6:'6 кВт',fixed_9:'9 кВт',auto:'AUTO',unconfirmed:'Не підтверджено'};
     const cell=(p,days)=>`<td><strong>${fmt(p?.mae,3)} °C</strong><div class="muted">Bias ${fmt(p?.bias,3)}</div><div class="muted">${fmt(p?.count,0)} звітів · ${fmt(p?.days,0)}/${days} діб</div><div class="muted">${fmt(p?.missing_days,0)} без даних</div></td>`;
-    const rows=groups.map(g=>`<tr><td><strong>${fmt(g.horizon,0)} год · v${h(g.model_version??'—')}</strong><div>${g.equipment_version==null?'Обладнання невідоме':'Обладнання '+h(g.equipment_version)} · ${h(modes[g.physical_mode]||g.physical_mode||'Невідомий режим')}</div><div class="muted">${h(bases[g.basis]||g.basis||'Невідоме джерело')}</div><div class="muted">Погода: ${flag(g.weather_known)} · графік: ${flag(g.schedule_known)}</div></td>${[7,14,30].map(n=>cell(g.periods?.[n],n)).join('')}</tr>`).join('');
-    const advisory=q.advisory_validation||{},advisoryGroups=Array.isArray(advisory.groups)?advisory.groups:[];
     const scenarios={calculated_plan:'Розрахований план',conditional_repeat:'Умовний повтор нагріву',conditional_coast:'Умовне охолодження'};
+    const rows=groups.map(g=>`<tr><td><strong>${fmt(g.horizon,0)} год · v${h(g.model_version??'—')}</strong><div>${g.equipment_version==null?'Обладнання невідоме':'Обладнання '+h(g.equipment_version)} · ${h(modes[g.physical_mode]||g.physical_mode||'Невідомий режим')}</div><div class="muted">${h(bases[g.basis]||g.basis||'Невідоме джерело')}${g.advisory_scenario?' · Дорадчий: '+h(scenarios[g.advisory_scenario]||'невідомий сценарій'):''}</div><div class="muted">Погода: ${flag(g.weather_known)} · графік: ${flag(g.schedule_known)}</div></td>${[7,14,30].map(n=>cell(g.periods?.[n],n)).join('')}</tr>`).join('');
+    const advisory=q.advisory_validation||{},advisoryGroups=Array.isArray(advisory.groups)?advisory.groups:[];
     const advisoryRows=advisoryGroups.map(g=>`<tr><td><strong>${fmt(g.horizon,0)} год · ${h(scenarios[g.basis]||g.basis||'—')}</strong><div class="muted">Погода: ${flag(g.weather_known)} · графік: ${flag(g.schedule_known)}</div></td>${[7,14,30].map(n=>cell(g.periods?.[n],n)).join('')}</tr>`).join('');
     const advisoryTable=advisoryRows?`<p class="muted note">Дорадчий прогноз · незалежні неперекривні перевірки поточної моделі. У цих рядках кількість звітів означає незалежні перевірки, покриття днів — усі завершені спостереження.</p><div class="table-scroll validation-table"><table><thead><tr><th>Горизонт / сценарій</th><th>7 діб</th><th>14 діб</th><th>30 діб</th></tr></thead><tbody>${advisoryRows}</tbody></table></div>`:'';
     return `<details class="learning-evidence accuracy-periods"><summary>Точність за 7/14/30 діб</summary><p class="muted note">MAE і Bias (прогноз мінус факт), °C. Лише збережені видані прогнози; у межах групи однакові версія моделі, обладнання, режим, джерело та відомість погоди й графіка. Періоди перекриваються, сьогоднішня доба неповна. Звіти унікальні в групі, але не обов’язково незалежні. Дані не доводять покращення після навчання без незалежної перевірки.</p><div class="table-scroll validation-table"><table><thead><tr><th>Горизонт / умови</th><th>7 діб</th><th>14 діб</th><th>30 діб</th></tr></thead><tbody>${rows||'<tr><td colspan="4">Немає зіставних перевірок.</td></tr>'}</tbody></table></div>${advisoryTable}<p class="muted note">Знімок статистики: ${numeric(view.as_of)===null?'—':h(this.time(Number(view.as_of),true))} · оновлення щогодини.</p></details>`;
@@ -587,7 +587,7 @@
   }
   controllerQuality() {
     const metric=(label,value,unit='')=>this.compactMetric(label,value,unit,'controller_quality');
-    const q=this.attrs('controller_quality'),last=q.last_completed_cycle,horizons=Array.isArray(q.horizons)?q.horizons:[];
+    const q=this.qualityAttributes(),last=q.last_completed_cycle,horizons=Array.isArray(q.horizons)?q.horizons:[];
     const archive=q.archive_health,used=numeric(archive?.used_bytes),limit=numeric(archive?.max_bytes);
     const snapshotBytes=numeric(archive?.snapshot_bytes),dailyBytes=numeric(archive?.daily_log_bytes);
     const archiveBreakdown=snapshotBytes!==null&&dailyBytes!==null?
@@ -787,19 +787,30 @@
     </details>`;
   }
   model() {
-    const a=this.attrs('model'),q=this.attrs('controller_quality'),p=this.attrs('power_model'),f=this.attrs('forecast');
+    const a=this.attrs('model'),q=this.qualityAttributes(),p=this.attrs('power_model'),f=this.attrs('forecast');
     const m=p.measured_calibration||{},c=q.last_completed_cycle||{};
     const thermal=a.learning_eligibility||{},holdout=a.thermal_holdout||{};
     const label={collecting:'Збирає дані',insufficient_data:'Недостатньо даних',evaluating:'Перевіряє кандидата',accepted:'Коефіцієнти оновлено',rejected:'Кандидат відхилено',frozen:'Призупинено',rolled_back:'Відкат'};
     const gates={no_windows:'Немає незалежних теплових вікон',qualified_inputs_required:'Очікуємо фізичних вимірювань',independent_holdout:'Недостатньо контрольних днів',holdout_forecasts_required:'Очікуємо перевірку на 1 і 3 години',cooling_holdout_passed:'Перевірка тепловтрат пройдена',held_out_no_improvement:'На контрольних даних поліпшення немає',current_conditions_unqualified:'Умови не дозволяють застосувати модель'};
     const metric=(k,v,u='')=>this.compactMetric(k,v,u,'model');
-    const cohorts=(q.accuracy_periods?.groups||[]).filter(g=>g.model_version===(a.active_version??a.parameters?.version)&&g.equipment_version===p.equipment_version&&g.physical_mode===(p.profile?.physical_mode??this.state('power_model'))&&g.basis==='sensor_report'&&(g.observation_cohort??null)===(q.observation_cohort??null));
-    // Select one internally comparable weather/schedule cohort; never pool dissimilar conditions.
+    const period=[7,14,30].includes(this.accuracyDays)?this.accuracyDays:7;
+    const active=a.active_version??a.parameters?.version;
+    const sameScope=g=>!g.advisory_scenario&&g.equipment_version===p.equipment_version&&g.physical_mode===(p.profile?.physical_mode??this.state('power_model'))&&g.basis==='sensor_report'&&(g.observation_cohort??null)===(q.observation_cohort??null);
+    const versionGroups=(q.accuracy_periods?.groups||[]).filter(sameScope);
+    // Older backends lack pooled data: show the active version honestly,
+    // rather than double-counting actual reports across versions in JS.
+    const rolling=Array.isArray(q.accuracy_periods?.rolling_groups);
+    const cohorts=rolling?q.accuracy_periods.rolling_groups.filter(sameScope):versionGroups.filter(g=>g.model_version===active);
     const keys=[...new Set(cohorts.map(g=>`${g.weather_known}/${g.schedule_known}`))];
-    const size=k=>cohorts.filter(g=>`${g.weather_known}/${g.schedule_known}`===k).reduce((n,g)=>n+(numeric(g.periods?.['7']?.count)??0),0);
+    const size=k=>cohorts.filter(g=>`${g.weather_known}/${g.schedule_known}`===k).reduce((n,g)=>n+(numeric(g.periods?.[period]?.count)??0),0);
     keys.sort((a,b)=>size(b)-size(a));
     const chosen=cohorts.filter(g=>`${g.weather_known}/${g.schedule_known}`===keys[0]);
-    const rows=[1,3,6,12,24,36,48].map(hours=>({hours,...chosen.find(g=>g.horizon===hours)?.periods?.['7']}));
+    const rows=[1,3,6,12,24,36,48].map(hours=>({hours,...chosen.find(g=>g.horizon===hours)?.periods?.[period]}));
+    const versions=versionGroups.filter(g=>`${g.weather_known}/${g.schedule_known}`===keys[0]&&numeric(g.periods?.[period]?.count)>0);
+    const versionIds=[...new Set(versions.map(g=>g.model_version))].filter(v=>numeric(v)!==null).sort((a,b)=>b-a);
+    const versionRows=versionIds.map(v=>`<tr><td>v${h(v)}${v===active?' · активна':''}</td>${rows.map(r=>{const p=versions.find(g=>g.model_version===v&&g.horizon===r.hours)?.periods?.[period];return `<td>${numeric(p?.count)>0?h(fmt(p.mae,2))+'° · '+h(fmt(p.count,0)):'—'}</td>`;}).join('')}</tr>`).join('');
+    const versionDetails=versionRows?`<details class="learning-evidence"><summary>Точність за версіями моделі</summary><div class="table-scroll validation-table"><table><thead><tr><th>Модель</th>${rows.map(r=>`<th>${r.hours} год</th>`).join('')}</tr></thead><tbody>${versionRows}</tbody></table></div><p class="muted note">MAE · кількість звітів. Різні періоди спостережень не є незалежним A/B тестом навчання.</p></details>`:'';
+    const periodControls=`<div class="history-ranges" role="group" aria-label="Період точності прогнозу">${[7,14,30].map(n=>`<button data-accuracy-days="${n}" aria-pressed="${period===n}">${n} діб</button>`).join('')}</div>`;
     const max=Math.max(2.5,...rows.flatMap(r=>[numeric(r.mae)??0,numeric(r.baseline_mae)??0,numeric(r.paired_mae)??0]));
     const x=i=>34+i*45,y=v=>118-96*v/max;
     const valid=r=>numeric(r.mae)!==null&&numeric(r.count)>0;
@@ -811,7 +822,7 @@
       ?`${i&&numeric(rows[i-1].baseline_count)>0&&numeric(rows[i-1].paired_mae)!==null&&numeric(rows[i-1][key])!==null?'L':'M'}${x(i)},${y(Number(r[key]))}`:'').join(' ');
     const comparison=r=>numeric(r.baseline_count)>0&&numeric(r.baseline_mae)>0&&numeric(r.paired_mae)!==null
       ? `${fmt(100*(r.baseline_mae-r.paired_mae)/r.baseline_mae,0)}% · ${fmt(r.baseline_count,0)} пар` : '';
-    const chart=`<section class="card model-accuracy"><h2>Точність прогнозу</h2><p class="muted note">7 діб · поточна модель та обладнання · фактичні звіти. Менше — краще.</p><svg viewBox="0 0 320 146" role="img" aria-label="Середня абсолютна похибка за горизонтом у градусах"><rect x="34" y="${y(threshold)}" width="270" height="${118-y(threshold)}" fill="var(--success-color,#43a047)" opacity=".12"/>${[0,max/2,max].map(v=>`<line x1="34" y1="${y(v)}" x2="304" y2="${y(v)}" stroke="currentColor" opacity=".13"/><text x="29" y="${y(v)+3}" text-anchor="end" fill="currentColor" font-size="9">${h(fmt(v,1))}</text>`).join('')}<path d="${line('mae')}" fill="none" stroke="var(--primary-color,#009688)" stroke-width="2.5"/>${benchmark?`<path d="${pairedLine('paired_mae')}" fill="none" stroke="var(--primary-color,#009688)" stroke-dasharray="3 2"/><path d="${pairedLine('baseline_mae')}" fill="none" stroke="var(--secondary-text-color,#777)" stroke-dasharray="4 3"/>${rows.map((r,i)=>eligible(r,'baseline_mae')?`<circle cx="${x(i)}" cy="${y(Number(r.baseline_mae))}" r="2.5" fill="var(--secondary-text-color,#777)"/>`:'').join('')}`:''}${rows.map((r,i)=>`${valid(r)?`<circle cx="${x(i)}" cy="${y(Number(r.mae))}" r="3.5" fill="var(--primary-color,#009688)"><title>${h(fmt(r.mae,2))} °C · ${h(fmt(r.count,0))} звітів / ${h(fmt(r.days,0))} днів</title></circle>`:''}<text x="${x(i)}" y="133" text-anchor="middle" fill="currentColor" font-size="9">${r.hours}г</text>`).join('')}</svg><div class="accuracy-legend"><span>● MAE моделі</span><span>Орієнтир ≤ 0,5 °C</span>${benchmark?'<span>– – Модель / еталон на парних даних</span>':'<span>Еталон: ще немає парних вимірів</span>'}</div><div class="accuracy-points">${rows.map(r=>`<div><small>${r.hours} год</small><strong>${valid(r)?h(fmt(r.mae,2))+'°':'—'}</strong><small>${valid(r)?h(fmt(r.count,0))+' зв. · '+h(fmt(r.days,0))+' дн.':'Немає даних'}</small>${comparison(r)?`<small title="Зменшення похибки проти незмінної температури">${h(comparison(r))}</small>`:''}</div>`).join('')}</div><p class="muted note">${chosen.length?`Погода: ${isTrue(chosen[0].weather_known)?'відома':'не підтверджена'} · графік: ${isTrue(chosen[0].schedule_known)?'відомий':'умовний'}. `:'Немає зіставної вибірки. '}Зелена зона — орієнтир інтерфейсу, не доказ точності та не захист котла.</p></section>`;
+    const chart=`<section class="card model-accuracy"><h2>Точність прогнозу</h2>${periodControls}<p class="muted note">${period} діб · ${rolling?'усі зіставні версії моделі':'активна версія моделі'} · поточне обладнання · фактичні звіти. Менше — краще.</p><svg viewBox="0 0 320 146" role="img" aria-label="Середня абсолютна похибка за горизонтом у градусах"><rect x="34" y="${y(threshold)}" width="270" height="${118-y(threshold)}" fill="var(--success-color,#43a047)" opacity=".12"/>${[0,max/2,max].map(v=>`<line x1="34" y1="${y(v)}" x2="304" y2="${y(v)}" stroke="currentColor" opacity=".13"/><text x="29" y="${y(v)+3}" text-anchor="end" fill="currentColor" font-size="9">${h(fmt(v,1))}</text>`).join('')}<path d="${line('mae')}" fill="none" stroke="var(--primary-color,#009688)" stroke-width="2.5"/>${benchmark?`<path d="${pairedLine('paired_mae')}" fill="none" stroke="var(--primary-color,#009688)" stroke-dasharray="3 2"/><path d="${pairedLine('baseline_mae')}" fill="none" stroke="var(--secondary-text-color,#777)" stroke-dasharray="4 3"/>${rows.map((r,i)=>eligible(r,'baseline_mae')?`<circle cx="${x(i)}" cy="${y(Number(r.baseline_mae))}" r="2.5" fill="var(--secondary-text-color,#777)"/>`:'').join('')}`:''}${rows.map((r,i)=>`${valid(r)?`<circle cx="${x(i)}" cy="${y(Number(r.mae))}" r="3.5" fill="var(--primary-color,#009688)"><title>${h(fmt(r.mae,2))} °C · ${h(fmt(r.count,0))} звітів / ${h(fmt(r.days,0))} днів</title></circle>`:''}<text x="${x(i)}" y="133" text-anchor="middle" fill="currentColor" font-size="9">${r.hours}г</text>`).join('')}</svg><div class="accuracy-legend"><span>● MAE моделі</span><span>Орієнтир ≤ 0,5 °C</span>${benchmark?'<span>– – Модель / еталон на парних даних</span>':'<span>Еталон: ще немає парних вимірів</span>'}</div><div class="accuracy-points">${rows.map(r=>`<div><small>${r.hours} год</small><strong>${valid(r)?h(fmt(r.mae,2))+'°':'—'}</strong><small>${valid(r)?h(fmt(r.count,0))+' зв. · '+h(fmt(r.days,0))+' дн.':'Немає даних'}</small>${comparison(r)?`<small title="Зменшення похибки проти незмінної температури">${h(comparison(r))}</small>`:''}</div>`).join('')}</div><p class="muted note">${chosen.length?`Погода: ${isTrue(chosen[0].weather_known)?'відома':'не підтверджена'} · графік: ${isTrue(chosen[0].schedule_known)?'відомий':'умовний'}. `:'Немає зіставної вибірки. '}Зелена зона — орієнтир інтерфейсу, не доказ точності та не захист котла.</p>${versionDetails}</section>`;
     const last=a.last_successful_learning||a.last_adaptive_promotion;
     const analyzed=a.last_completed_analysis;
     const rejects=Object.entries(a.rejection_counts||{}).sort((a,b)=>b[1]-a[1]).slice(0,3);
@@ -836,13 +847,23 @@
     const currentIssue=current.filter(k=>!['unknown_ventilation','ventilation_changed','circulation'].includes(k));
     const cycleBars=q.last_completed_cycle?this.historyBars([{label:'Початковий план',value:c.initial_plan_kwh},
       {label:isTrue(c.energy_complete)?'Фактичне споживання':'Облік · частково',value:c.known_energy_kwh,tone:'secondary'}],'кВт·год',null,1):'';
+    const execution=c.execution||{};
+    const executionBars=this.historyBars([
+      {label:'Умовно доступно',value:execution.forecast_available_minutes},
+      {label:'Основний план',value:execution.planned_minutes},
+      {label:'Умовний резерв AUTO',value:execution.forecast_conditional_reserve_minutes},
+      {label:'Автоматичний запит',value:execution.requested_minutes,tone:'secondary'},
+      {label:c.energy_basis==='kws_counter_delta'?'Нагрів за KWS':'Підтверджений нагрів',value:execution.confirmed_heating_minutes,tone:'secondary'}
+    ],'хв',null,0);
+    const blocking=execution.grid_unconfirmed_minutes!=null||execution.schedule_blocked_minutes!=null
+      ?`<details class="history-raw"><summary>Блокування нагріву</summary><p class="muted note">Мережа відсутня або не підтверджена · ${fmt(execution.grid_unconfirmed_minutes,0)} хв. Обмеження за графіком при наявній мережі · ${fmt(execution.schedule_blocked_minutes,0)} хв.</p></details>`:'';
     return `<div class="model-page compact-page"><div class="page-title"><h1>Історія</h1></div>
       <section class="card model-status-new"><div class="model-status-head"><strong>Модель v${h(a.active_version??a.parameters?.version??'—')}</strong><span>${h(label[a.learning_status]||'Стан невідомий')}</span></div>
       <p>${h(gates[a.learning_gate]||label[a.learning_status]||'Очікуємо звіт')}</p><div class="fact-grid">${metric('Теплові вікна',fmt(a.independent_windows,0))}${metric('Придатні дані',fmt(a.qualified_minutes,0),'хв')}${metric('Кімнатні звіти',fmt(a.verified_reports,0))}${metric('Вікна без мережі',fmt(numeric(thermal.outage_physics_windows)===null&&numeric(thermal.return_conditioned_off_grid_windows)===null?null:(numeric(thermal.outage_physics_windows)??0)+(numeric(thermal.return_conditioned_off_grid_windows)??0),0))}</div>
       <div class="history-status-line"><span>Оновлення моделі <strong>${last?h(this.time(last,true)):'—'}</strong></span><span>Наступний аналіз <strong>${a.next_learning?h(this.time(a.next_learning,true)):'—'}</strong></span></div>
       ${currentIssue.length?`<p class="muted note">Зараз: ${currentIssue.slice(0,2).map(k=>h(reasons[k]||'Неповні вимірювання')).join(' · ')}</p>`:''}</section>
       ${chart}${this.temperatureComparison()}<section class="card history-cycle-summary"><h2>Останній цикл опалення</h2>
-      ${q.last_completed_cycle?`<p class="muted note">${h(this.time(Number(c.start),true))} – ${h(this.time(Number(c.end),true))}</p>${cycleBars}<div class="fact-grid">${metric('Поза комфортом',fmt(c.comfort_violation_minutes,0),'хв')}${metric('Покриття даних',numeric(c.sensor_coverage)===null?'—':fmt(c.sensor_coverage*100,0),'%')}</div>`:'<p class="muted note">Немає завершеного циклу з обліком.</p>'}</section>${this.modelTechnical()}</div>`;
+      ${q.last_completed_cycle?`<p class="muted note">${h(this.time(Number(c.start),true))} – ${h(this.time(Number(c.end),true))}</p>${cycleBars}${executionBars}${blocking}<div class="fact-grid">${metric('Поза комфортом',fmt(c.comfort_violation_minutes,0),'хв')}${metric('Покриття даних',numeric(c.sensor_coverage)===null?'—':fmt(c.sensor_coverage*100,0),'%')}</div>`:'<p class="muted note">Немає завершеного циклу з обліком.</p>'}</section>${this.modelTechnical()}</div>`;
   }
   modelTechnical() {
     const a=this.attrs('model'),env=this.attrs('environment'),s=this.attrs('summary').last_24h||{},f=this.attrs('forecast');
@@ -924,5 +945,6 @@
     this.mountNative();
     this.loadHistory();
     this.loadComparison();
+    this.loadForecastAccuracy();
   }
 }

@@ -34,10 +34,48 @@ class EnergyQualityTests(unittest.TestCase):
         entry=next(iter(app.memory['cycle_energy'].values()))
         self.assertEqual(entry['initial_plan']['kwh'],6.)
         self.assertEqual(entry['initial_sessions'],[segment])
-        self.assertEqual(entry['significant_replans'],1)
+        # Keep the energy review without counting an unchanged session as a replan.
+        self.assertEqual(entry.get('significant_replans',0),0)
         self.assertEqual(entry['plan_reviews'][-1]['energy_increase_kwh'],2.)
         self.assertAlmostEqual(entry['plan_reviews'][-1]['projected_deficit_reduction'],.3)
         self.assertEqual(entry['plan_reviews'][-1]['comparison_basis'],'successive_forecasts_not_causal')
+
+    def test_replans_compare_only_future_session_boundaries(self):
+        at=datetime(2026,11,1,23,tzinfo=ZoneInfo('Europe/Kyiv'))
+        app=recovery.HeatingRecovery();app.memory={};app.power_source='balance'
+        settings=dict(start='23:00',end='07:00')
+        app.observe_cycle_energy(at,settings,0.,100.,'on',False)
+        from heating_model import heating_cycle
+        c=heating_cycle(at,settings);start=c['cycle_start']
+        entry=next(iter(app.memory['cycle_energy'].values()))
+        reserve=dict(c,end_cycle_planned_kwh=4.,available_cycle_minutes=420.,
+                     adaptive_auto_opportunity={'minutes':115.})
+        for minutes,end,kwh in [(0,60,4.),(7,60,3.),(10,59.5,2.8),(15,75,4.5)]:
+            now=at+timedelta(minutes=minutes)
+            app.cycle_budget(now,dict(plan_id=str(minutes),
+                heat_segments=[dict(start=now.timestamp(),end=start+end*60)],
+                morning_reserve=dict(reserve,end_cycle_planned_kwh=kwh)),{})
+            self.assertEqual(entry.get('significant_replans',0),int(minutes==15))
+        report=recovery.cycle_quality_summary(entry,at.timestamp()+3600)
+        self.assertEqual(report['execution']['planned_minutes'],60.)
+        self.assertEqual(report['execution']['forecast_available_minutes'],420.)
+        self.assertEqual(report['execution']['forecast_conditional_reserve_minutes'],115.)
+
+    def test_blocking_minutes_and_actual_request_survive_missing_power_reports(self):
+        at=datetime(2026,11,1,23,tzinfo=ZoneInfo('Europe/Kyiv'))
+        app=recovery.HeatingRecovery();app.memory={};app.power_source='kws_phases'
+        settings=dict(start='23:00',end='07:00')
+        for i,(grid,blocked,request) in enumerate([
+                ('on',False,True),('on',False,True),
+                ('on',True,False),('on',True,False),('off',True,False),('unknown',True,False)]):
+            app.observe_cycle_energy(at+timedelta(seconds=15*i),settings,None,100.,grid,request,
+                                     scheduled_off=blocked)
+        entry=next(iter(app.memory['cycle_energy'].values()))
+        report=recovery.cycle_quality_summary(entry,at.timestamp()+75)['execution']
+        self.assertEqual(report['requested_minutes'],.25)
+        self.assertIsNone(report['confirmed_heating_minutes'])
+        self.assertEqual(report['grid_unconfirmed_minutes'],.25)
+        self.assertEqual(report['schedule_blocked_minutes'],.25)
 
     def test_upcoming_night_also_retains_its_immutable_initial_energy_reference(self):
         at=datetime(2026,11,1,18,tzinfo=ZoneInfo('Europe/Kyiv'));captured=[]

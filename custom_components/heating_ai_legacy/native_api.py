@@ -18,6 +18,21 @@ from .manual_energy import MAX_TARGET_KWH, valid_target
 
 
 def register(hass):
+    @websocket_command({"type": "heating_ai_legacy/forecast_accuracy"})
+    @async_response
+    async def forecast_accuracy(hass, connection, msg):
+        if connection.user is None or not connection.user.is_admin:
+            connection.send_error(msg["id"], "forbidden", "Administrator access required")
+            return
+        for runtime in hass.data.get(DOMAIN, {}).values():
+            controller = getattr(runtime, "controller", None)
+            if controller is not None and controller._running and controller._writer:
+                payload = getattr(controller, "quality_accuracy_payload", None)
+                if payload is not None:
+                    connection.send_result(msg["id"], payload)
+                    return
+        connection.send_error(msg["id"], "unavailable", "Forecast accuracy is not yet available")
+
     @websocket_command({
         "type": "heating_ai_legacy/native_snapshot",
         probatio.Required("entry_id"): str,
@@ -194,6 +209,7 @@ def register(hass):
         connection.send_result(msg["id"], controller.manual_energy_snapshot())
 
     websocket_api.async_register_command(hass, manual_energy_command)
+    websocket_api.async_register_command(hass, forecast_accuracy)
     websocket_api.async_register_command(hass, preview)
     websocket_api.async_register_command(hass, settings_read)
     websocket_api.async_register_command(hass, settings_save)
