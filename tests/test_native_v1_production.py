@@ -225,7 +225,7 @@ class ProductionTests(unittest.IsolatedAsyncioTestCase):
                 readings.update({"sensor.energy_meter_kotel_napruga_"+p:v for p,v in zip("abc",kws)})
                 for entity,value in readings.items():
                     hass.rows[entity]=State(entity,value,at=at)
-            with patch.object(app,"save"), patch.object(app,"publish"), \\
+            with patch.object(app,"save"), patch.object(app,"publish"), \
                  patch.object(app,"_manual_verified_power",return_value=(6000.,None)):
                 for at in (1000,1031,1061,1091,1121,1151):
                     sample(at)
@@ -238,7 +238,7 @@ class ProductionTests(unittest.IsolatedAsyncioTestCase):
                 app.memory["manual_energy"]=session
                 for at,deye,v,connection in ((1166,"off",0,"on"),(1181,"unavailable","unavailable","off"),(1196,"on",230,"on")):
                     sample(at,deye=deye,deye_v=v,connection=connection)
-                    with patch.object(component.time,"time",return_value=at), \\
+                    with patch.object(component.time,"time",return_value=at), \
                          patch.object(app,"_manual_kws_snapshot",return_value=(100.,at,None)):
                         self.assertEqual(app.grid_state(),"on")
                         report=app.async_kws_status()

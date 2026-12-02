@@ -64,7 +64,9 @@ class LearnerGates(unittest.TestCase):
     def test_outage_zero_requires_explicit_isolation_and_no_contradiction(self):
         fn=self.method('_learning_proven_zero_heat')
         ctrl=types.SimpleNamespace(cfg={'power_accounting_method':'kws'},args={'grid_presence_helper':'binary_sensor.grid'},
-            planning_grid_state='off',get_state=lambda key:'off',voltage_status={},power_quality='unknown')
+            planning_grid_state='off',get_state=lambda key:'off',voltage_status={},power_quality='unknown',
+            _kws_grid_presence_binding=lambda:('binary_sensor.grid',False),
+            _physical_presence=lambda value,inverted=False:value)
         self.assertFalse(fn(ctrl,None))
         ctrl.cfg['boiler_outage_isolation_relay']='switch.energy_meter_kotel'
         self.assertFalse(fn(ctrl,None))
