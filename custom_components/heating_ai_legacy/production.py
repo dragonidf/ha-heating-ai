@@ -196,8 +196,9 @@ class NativeController(HeatingClimate):
                 or self.cfg.get("power_accounting_method")!="kws"
                 or getattr(self,"planning_grid_state",None)!="off"):
             return False
-        helper=self.args.get("grid_presence_helper")
-        if not helper or self.get_state(helper) not in ("off","Відсутня мережа"):
+        presence, inverted = self._kws_grid_presence_binding()
+        value = self.get_state(presence) if presence else None
+        if self._physical_presence(value, inverted) != "off":
             return False
         phases=(self.voltage_status or {}).get("phases_v") or []
         if len(phases) != 3 or any((v:=number(value)) is None or not 0<=v<50 for value in phases):
@@ -1344,6 +1345,9 @@ class NativeController(HeatingClimate):
         for entity in self.args["voltage_entities"]:
             self.listen_state(self.voltage_changed, entity, attribute="all")
         self.listen_state(self.voltage_changed, self.args["grid_presence_helper"])
+        direct, inverted = self._kws_grid_presence_binding()
+        if inverted and direct != self.args["grid_presence_helper"]:
+            self.listen_state(self.voltage_changed, direct)
         # Recovery is attempted from the existing periodic control tick only.
         self._on_loop(self._async_listen_kws_manual_intent)
         self._on_loop(self._async_listen_room_reports)
@@ -1765,36 +1769,31 @@ class NativeController(HeatingClimate):
             self._dispatch_manual_signature = None
             self._dispatch_manual_epoch = None
 
-    def grid_state(self):
-        # The main three-phase input remains the physical source. Deye is
-        # supplementary, not a mandatory heartbeat during a transport outage.
-        legacy = super().grid_state()
-        if legacy != "unknown" or self.cfg.get("power_accounting_method") != "kws":
-            return legacy
+    def _kws_grid_presence_binding(self):
+        # The installed house's display helper can be set ON by Deye.
+        # Its existing physical Z2M detector is independent and inverted:
+        # contact OFF = mains present, ON = mains absent.
         helper = self.args.get("grid_presence_helper")
-        phases = self.args.get("voltage_entities") or []
-        if not helper or self.get_state(helper) not in ("on", "Наявна мережа") or len(phases) != 3:
-            return legacy
-        # Preserve a live contradictory inverter observation. Do not treat
-        # unknown or stale inverter telemetry as a physical outage.
-        if self.raw("connection") == "on" and self.fresh(self.cfg["grid_voltage"], 90):
-            grid, volts = self.raw("grid"), self.val("grid_voltage")
-            if grid == "off" or (volts is not None and volts < 150):
-                return legacy
-        def current(entity):
-            value = number(self.get_state(entity))
-            return value if value is not None and self.fresh(entity, 90) else None
-        primary = [current(entity) for entity in phases]
-        backup = [current("sensor.energy_meter_kotel_napruga_"+p) for p in "abc"] if any(v is None for v in primary) else []
-        selected, _ = select_phase_voltages(primary, backup, self.args.get("min_voltage_v", 190),
-                                            self.args.get("max_voltage_v", 260))
-        return "on" if all(v is not None and 150 <= v <= 350 for v in selected) else legacy
+        if helper == SOURCE_HINTS["grid"]:
+            return SOURCE_HINTS["grid_direct_contact"], True
+        return helper, False
+
+    @staticmethod
+    def _physical_presence(value, inverted=False):
+        if inverted:
+            return "on" if value == "off" else "off" if value == "on" else "unknown"
+        return ("on" if value in ("on", "Наявна мережа") else
+                "off" if value in ("off", "Відсутня мережа") else "unknown")
 
     @callback
-    def async_voltage_status(self):
+    def _async_grid_voltage_snapshot(self):
+        """One independent mains observation, shared by planner and guards."""
         now = time.time()
-        presence = self.hass.states.get(self.args["grid_presence_helper"])
-        confirmed = presence is not None and presence.state in ("on", "Наявна мережа")
+        kws = self.cfg.get("power_accounting_method") == "kws"
+        entity, inverted = (self._kws_grid_presence_binding() if kws
+                            else (self.args.get("grid_presence_helper"), False))
+        presence = self.hass.states.get(entity) if entity else None
+        physical = self._physical_presence(presence.state if presence else None, inverted)
         def current(entity):
             state = self.hass.states.get(entity)
             try:
@@ -1803,13 +1802,30 @@ class NativeController(HeatingClimate):
                 return voltage if isfinite(voltage) and 0 <= voltage <= 350 and -5 <= age <= 90 else None
             except (ValueError, TypeError, AttributeError):
                 return None
-        primary = [current(entity) for entity in self.args["voltage_entities"]]
+        primary = [current(entity) for entity in self.args.get("voltage_entities", [])]
         backup = []
-        if (confirmed and self.cfg.get("power_accounting_method") == "kws"
-                and any(v is None for v in primary)):
+        if physical == "on" and kws and any(v is None for v in primary):
             backup = [current("sensor.energy_meter_kotel_napruga_"+p) for p in "abc"]
-        phases, voltage_source = select_phase_voltages(
+        phases, source = select_phase_voltages(
             primary, backup, self.args.get("min_voltage_v", 190), self.args.get("max_voltage_v", 260))
+        # Missing/unsafe phase evidence cannot prove mains availability.
+        # Keep the contact's explicit OFF independent of any stale voltages.
+        grid = physical
+        if physical == "on" and (len(phases) != 3 or not all(v is not None and 150 <= v <= 350 for v in phases)):
+            grid = "unknown"
+        changed = getattr(presence, "last_changed", None)
+        epoch = changed.timestamp() if grid == "on" and changed is not None else None
+        return now, physical, grid, phases, source, epoch
+
+    def grid_state(self):
+        if self.cfg.get("power_accounting_method") != "kws":
+            return super().grid_state()
+        return self._on_loop(self._async_grid_voltage_snapshot)[2]
+
+    @callback
+    def async_voltage_status(self):
+        now, physical, grid, phases, voltage_source, epoch = self._async_grid_voltage_snapshot()
+        confirmed = physical == "on"
         self.voltage_status = self.voltage_guard.evaluate(
             now, confirmed, phases,
             minimum_v=self.args.get("min_voltage_v", 190),
@@ -1817,7 +1833,8 @@ class NativeController(HeatingClimate):
             recovery_seconds=self.args.get("voltage_recovery_seconds", 30),
         )
         self.voltage_status.update(physical_commands_enabled=self._writer,
-                                   physical_authority=self._writer, voltage_source=voltage_source)
+                                   physical_authority=self._writer, voltage_source=voltage_source,
+                                   physical_grid=grid, physical_grid_epoch=epoch)
         return self.voltage_status
 
     @callback
@@ -1837,41 +1854,13 @@ class NativeController(HeatingClimate):
             return dict(value=value, at=state.last_reported.timestamp(),
                         **({"fault_code": state.attributes["fault_code"]}
                            if "fault_code" in state.attributes else {}))
-        grid = row(self.cfg["grid"])
-        connection = row(self.cfg["connection"])
-        deye_voltage = row(self.cfg["grid_voltage"])
-        # Binary statuses may legitimately stay unchanged. A live voltage
-        # report from this inverter proves link liveness, not their change time.
-        deye_fresh = (deye_voltage.get("at") is not None
-                      and -5 <= now-deye_voltage["at"] <= 90)
-        physical = ("on" if deye_fresh and connection.get("value") == "on"
-                    and grid.get("value") == "on" and
-                    isinstance(deye_voltage.get("value"), (int, float)) and
-                    deye_voltage["value"] >= 150 else
-                    "off" if deye_fresh and connection.get("value") == "on" and
-                    grid.get("value") == "off" and isinstance(deye_voltage.get("value"), (int, float))
-                    and deye_voltage["value"] < 50 else "unknown")
         rows = {"status": row(self.cfg.get("kws_status", "sensor.energy_meter_kotel_status")),
                 "relay": row(self.cfg.get("kws_relay", "switch.energy_meter_kotel")),
                 "fault": row(self.cfg.get("kws_fault", "binary_sensor.energy_meter_kotel_problema"))}
         rows.update({p: row("sensor.energy_meter_kotel_napruga_"+p) for p in "abc"})
-        epochs = []
-        for entity in (self.cfg["grid"], self.cfg["grid_presence_helper"]):
-            state = self.hass.states.get(entity)
-            changed = getattr(state, "last_changed", None)
-            if state is not None and state.state in ("on", "Наявна мережа") and changed is not None:
-                epochs.append(changed.timestamp())
-        grid_epoch = max(epochs) if len(epochs) == 2 else None
         voltage_report = self.async_voltage_status()
-        if physical == "unknown" and voltage_report["voltage_qualified"]:
-            # The live independent input guard already established three safe
-            # phases and confirmed the main grid helper. A missing Deye
-            # connection is not an additional reason to cut power.
-            contradictory = (deye_fresh and connection.get("value") == "on" and
-                (grid.get("value") == "off" or
-                 (isinstance(deye_voltage.get("value"), (int, float)) and deye_voltage["value"] < 150)))
-            if not contradictory:
-                physical = "on"
+        physical = voltage_report["physical_grid"]
+        grid_epoch = voltage_report["physical_grid_epoch"]
         # Controller confirmation is independent of hardware relay reclosure.
         # A longer configured hardware reset time must not be shortened.
         delay = self.cfg.get("kws_reset_delay", 120)
