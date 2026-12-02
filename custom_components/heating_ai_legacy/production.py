@@ -111,6 +111,9 @@ class NativeController(HeatingClimate):
         self._learning_job = None
         self._auto_previous = None
         self._auto_interval = None
+        self._auto_external_mode = False
+        self._auto_external_request_at = None
+        self._auto_external_signature = None
         self._learning_status = dict(status="collecting",reason="qualified_inputs_required")
 
     def sample(self, room, probe, outside, power, fire, source, primary, thermostat, quality, settings=None):
@@ -130,19 +133,68 @@ class NativeController(HeatingClimate):
             self.log("Adaptive sample skipped: %s", type(exc).__name__, level="WARNING")
         return result
 
+    def _external_auto_request(self, now):
+        """Demand evidence from the real thermostat, not inferred from KWS watts.
+        
+        No demand means no AUTO duty sample: OFF/idle is not zero modulation.
+        Devices without hvac_action need a fresh, unambiguous temperature gap.
+        """
+        record=self.raw("thermostat",attribute="all")
+        if not isinstance(record,dict) or record.get("state") not in ("heat","auto"):
+            return None
+        attrs=record.get("attributes") or {}
+        try:
+            stamp=datetime.fromisoformat(record["last_reported"].replace("Z","+00:00")).timestamp()
+        except (AttributeError,KeyError,TypeError,ValueError):
+            return None
+        if not -5<=now-stamp<=300:
+            return None
+        action=attrs.get("hvac_action")
+        target=number(attrs.get("temperature"))
+        current=number(attrs.get("current_temperature"))
+        if action=="heating":
+            return (record["state"],target,"heating")
+        if (action not in (None,"unknown","unavailable") or target is None or current is None
+                or not 5<=current<=40 or not 5<=target<=35 or target-current<1.):
+            return None
+        return (record["state"],target,"temperature_demand")
+
     def _capture_auto_power(self,power,probe):
         """Integrate only adjacent, qualified KWS ticks within one AUTO request."""
         command=number(self.memory.get("command_at"))
         now=time.time()
         previous=self._auto_previous
         self._auto_previous=None
-        if (self.cfg.get("boiler_power_mode")!="auto" or self.cfg.get("power_accounting_method")!="kws"
-                or not self.memory.get("owned") or self.memory.get("last_command")!="heat"
-                or command is None or now-command<90):
+        self._auto_external_mode=False
+        if self.cfg.get("boiler_power_mode")!="auto" or self.cfg.get("power_accounting_method")!="kws":
+            self._auto_external_request_at=self._auto_external_signature=None
+            return
+        mode=self.raw("mode")
+        owned=(self.memory.get("owned") and self.memory.get("last_command")=="heat"
+               and mode not in ("Спостереження","Штатний auto","Вимкнено","unknown","unavailable")
+               and not self.memory.get("temporary_fallback"))
+        if not owned:
+            self._auto_external_mode=True
+            signature=(self._external_auto_request(now)
+                       if getattr(self,"planning_grid_state",None)=="on"
+                       and (self.voltage_status or {}).get("voltage_qualified") is True
+                       and (getattr(self,"equipment_status",None) or {}).get("ready") is True else None)
+            if signature is None:
+                self._auto_external_request_at=self._auto_external_signature=None
+                return
+            if signature!=getattr(self,"_auto_external_signature",None):
+                self._auto_external_signature=signature
+                self._auto_external_request_at=now
+            command=number(getattr(self,"_auto_external_request_at",None))
+        else:
+            self._auto_external_request_at=self._auto_external_signature=None
+        if command is None or now-command<90:
             return
         identity=(command,self.memory.get("equipment_version",0))
         if self._auto_interval is None or self._auto_interval["identity"]!=identity:
             self._auto_interval=dict(identity=identity,seconds=0.,max_kw=0.,bands={},rejections={})
+            if self._auto_external_mode:
+                self._auto_interval["request_source"]="external"
         result=self._auto_interval
         kw=number(power)
         if (getattr(self,"planning_grid_state",None)!="on"
@@ -271,6 +323,8 @@ class NativeController(HeatingClimate):
         if control_mode != self._learning_control_mode:
             reasons.add("control_mode_changed")
             self._learning_control_mode = control_mode
+        if control_mode in ("Спостереження","Штатний auto","Вимкнено") or self.memory.get("temporary_fallback"):
+            reasons.add("external_control")
         if (power is not None and power>=1.5 and
                 (control_mode != "Автоматичне керування" or not self.memory.get("owned")
                  or self.memory.get("last_command")!="heat")):
@@ -444,8 +498,11 @@ class NativeController(HeatingClimate):
             epoch=self._learning_epoch, weather_issue_at=issue,
             solar_factor=solar, solar_weather=solar_weather, shadow_reasons=tuple(sorted(reasons)), interval_kw=interval_kw,
             room_source_status=(self.memory.get("room_source_check") or {}).get("status"))
+        fit_reasons=learning.FIT_SOFT_REASONS
+        if compact.get("manual_extra_active") is False:
+            fit_reasons=fit_reasons | learning.PHYSICAL_CONTROL_REASONS
         if (not getattr(self,"_learning_fit_invalid",True)
-                and not set(reasons).difference(learning.FIT_SOFT_REASONS)
+                and not set(reasons).difference(fit_reasons)
                 and compact.get("thermal_inputs_ok") is True
                 and compact.get("grid")=="on" and not compact.get("power_estimated")):
             # last_sample is the row timestamp; previous sample remains in

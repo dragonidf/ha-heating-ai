@@ -76,6 +76,24 @@ def fit_evidence(row):
 
 
 FIT_SOFT_REASONS={"equipment_not_ready","unqualified_kws","unavailable_physical_input"}
+# Command ownership is a property of plan execution, not of heat transfer.
+# Only the physics fit may ignore these labels, with independent KWS evidence.
+PHYSICAL_CONTROL_REASONS={"external_control","unplanned_heat","manual_extra_request",
+                          "unknown_execution","control_mode_changed","temporary_fallback"}
+
+
+def external_physics_row(row):
+    reasons=set(row.get("shadow_reasons") or ())
+    external=(row.get("execution")=="manual_or_native"
+              or bool(reasons.intersection({"external_control","unplanned_heat","temporary_fallback"})))
+    kw=number(row.get("interval_kw"))
+    power=number(row.get("power"))
+    return (external and row.get("manual_extra_active") is False
+            and row.get("thermal_inputs_ok") is True and row.get("grid")=="on"
+            and row.get("voltage_qualified") is True
+            and (row.get("power_source"),row.get("power_quality"))==("kws_phases","measured")
+            and not row.get("power_estimated") and power is not None and 0<=power<=10.5
+            and (kw is not None and 0<=kw<=10.5 or fit_evidence(row) is not None))
 
 
 def row_reasons(row, *, strict, physics=False):
@@ -135,10 +153,21 @@ def row_reasons(row, *, strict, physics=False):
         reasons.difference_update(("missing_weather_issue", "stale_weather", "missing_solar_context"))
     if physics and fit_evidence(row):
         reasons.difference_update(FIT_SOFT_REASONS)
+    if physics and external_physics_row(row):
+        reasons.difference_update(PHYSICAL_CONTROL_REASONS)
+    # A mode transition cannot invalidate a fully measured physical interval.
+    # Explicit additional-energy session boundaries stay checked in _continuous.
+    if (physics and row.get("manual_extra_active") is False
+            and row.get("thermal_inputs_ok") is True
+            and row.get("power_source")=="kws_phases" and row.get("power_quality")=="measured"
+            and not row.get("power_estimated") and row.get("voltage_qualified") is True
+            and row.get("grid")=="on" and (kw:=number(row.get("interval_kw"))) is not None
+            and 0<=kw<=10.5):
+        reasons.discard("control_mode_changed")
     if physics and proven_outage_row(row):
         reasons.difference_update(("missing_kws","estimated_power","unqualified_kws",
             "unqualified_outage","unknown_or_unqualified_voltage","equipment_not_ready",
-            "temporary_fallback","unavailable_physical_input"))
+            "temporary_fallback","unavailable_physical_input","external_control","control_mode_changed"))
     return reasons
 
 
@@ -391,10 +420,14 @@ def build_observation_windows(samples, tz):
         heating = sum(seconds for seconds, _, kw, _, _ in steps if kw >= 1.5)
         idle = sum(seconds for seconds, _, kw, _, _ in steps if kw <= .05)
         sun = sum(seconds*factor for seconds, _, _, factor, _ in steps)/(end-start)
+        external=any(external_physics_row(r) for r in rows[max(0,bisect_right(times,start)-1):
+                         bisect_left(times,end)+1])
         windows.append(dict(start=start,end=end,day=day,room_start=first["room"],room_end=row["room"],
                             floor=steps[0][4],steps=steps,heat=heating,idle=idle,sun=sun,
-                            manual=first.get("manual_measurement_id") is not None,
+                            manual=first.get("manual_measurement_id") is not None or external,
                             equipment=list(identity[2:]),**fit_meta))
+        if external:
+            windows[-1]["external_physics"]=True
         if solar_only:
             windows[-1]["solar_only"]=True
         if proven_outage_row(first) and proven_outage_row(row):
@@ -415,7 +448,8 @@ def build_observation_windows(samples, tz):
     weather_report=dict(latest=observation.get("solar_weather") or {},
         paired_daylight_samples=len(weather_deltas),factor_mae=(round(sum(map(abs,weather_deltas))/len(weather_deltas),4)
             if weather_deltas else None),basis="provider_current_estimate_not_irradiance")
-    eligibility_counts = dict(manual_physics_windows=sum(w["manual"] and not w.get("solar_only") for w in windows),
+    eligibility_counts = dict(external_physics_windows=sum(bool(w.get("external_physics")) for w in windows),
+                              manual_physics_windows=sum(w["manual"] and not w.get("solar_only") for w in windows),
                               automatic_physics_windows=sum(not w["manual"] and not w.get("solar_only") for w in windows),
                               outage_physics_windows=sum(bool(w.get("outage_physics")) for w in windows),
                               outage_physics_minutes=round(sum((w["end"]-w["start"])/60 for w in windows if w.get("outage_physics")),1),
