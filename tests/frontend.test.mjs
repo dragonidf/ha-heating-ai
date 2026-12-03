@@ -918,3 +918,25 @@ test('KWS countdown and exact manual refusal are rendered without a separate tim
   await p.manualEnergyClick('start');
   assert.match(p.manualEnergyMessage,/Запуск заблоковано: KWS: ще 75 с/);
 });
+
+test('stale sessions and coast projections do not look executable',()=>{
+  const panel=Object.create(HeatingAIPanel.prototype);
+  const now=Date.now()/1000;
+  const data={
+    forecast:{created_at:new Date().toISOString(),policy_revision:4,heat_segments:[{start:now+600,end:now+1200}]},
+    diagnostics:{planning_revision:5,planning_health:'pending'},
+  };
+  panel.attrs=key=>data[key]||{};
+  panel.state=()=>null;
+  panel.section=(title,body)=>body;
+  assert.match(panel.heatingPlan(),/Попередній план застарів/);
+  assert.equal(panel.nextHeatText(),'уточнюється');
+  data.diagnostics.planning_health='worker_error';
+  assert.match(panel.heatingPlan(),/Розрахунок не завершився/);
+  data.forecast.policy_revision=5;
+  data.forecast.planning_status='no_feasible_plan';
+  data.forecast.heat_segments=[];
+  data.diagnostics.planning_health='no_feasible_plan';
+  assert.match(panel.heatingPlan(),/Пошук не знайшов допустимого плану/);
+  assert.equal(panel.nextHeatText(),'план недоступний');
+});

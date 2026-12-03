@@ -2176,7 +2176,8 @@ class NativeController(HeatingClimate):
         if set(getattr(self, "control_input_faults", ["unknown"])) - {"power"}:
             return False
         context = getattr(self, "decision_context", None) or {}
-        if context.get("coast_overheat") or context.get("demand") is not True:
+        if (context.get("coast_overheat") or context.get("demand") is not True
+                or not self.planned_settings_current(context.get("settings") or {})):
             return False
         now = time.time()
         grid = self.grid_state()

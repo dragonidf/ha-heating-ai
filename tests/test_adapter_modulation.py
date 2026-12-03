@@ -45,6 +45,17 @@ class AdapterModulationTests(unittest.TestCase):
         actions=[]
         app.apply_action=lambda action,once:actions.append(action)
         if before_tick:before_tick(app)
+        # These tests start between full calculations with a plan already
+        # accepted for the fixture's initial policy.
+        plan_input_key=app.plan_input_key
+        def seed_key(settings,signature):
+            key=plan_input_key(settings,signature)
+            app._plan_input_key=key
+            app._plan_revision=1
+            app.plan_input_key=plan_input_key
+            return key
+        app._plan_input_key=None
+        app.plan_input_key=seed_key
         with patch('heating_climate.time.time',return_value=at.timestamp()):
             app.tick_inner()
         return actions

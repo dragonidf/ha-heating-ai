@@ -17,7 +17,7 @@ import traceback
 import shutil
 import copy
 import zlib
-from heating_model import number,in_window,heating_cycle,step,held_action,comfort_at,local_boundary
+from heating_model import number,in_window,heating_cycle,step,held_action,comfort_at,local_boundary,night_priority_settings
 from heating_outages import schedule,blocked,operational_schedule
 from heating_fallback import estimated_power
 
@@ -360,7 +360,10 @@ class HeatingRecovery:
     def calculate_snapshot(kind,job_id,callback,args,kwargs):
         started=time.monotonic()
         try:return dict(kind=kind,id=job_id,result=callback(*args,**kwargs),seconds=time.monotonic()-started)
-        except Exception as exc:return dict(kind=kind,id=job_id,error=str(exc),seconds=time.monotonic()-started)
+        except Exception as exc:
+            frames=[f'{Path(f.filename).name}:{f.lineno}:{f.name}' for f in traceback.extract_tb(exc.__traceback__,limit=-8)]
+            return dict(kind=kind,id=job_id,error=str(exc),error_type=type(exc).__name__,
+                        error_frames=frames,seconds=time.monotonic()-started)
 
     async def calculation_finished(self,kwargs=None,**extra):
         result=(kwargs or extra).get('result')
@@ -397,7 +400,8 @@ class HeatingRecovery:
                 del self.calculation_jobs[kind]
                 if job['key']==key:
                     if done.get('error'):
-                        self.calculation_rejection(kind,'worker_error',job_id=job['id'])
+                        self.calculation_rejection(kind,'worker_error',job_id=job['id'],
+                            error_type=done.get('error_type'),frames=done.get('error_frames',[]))
                         raise RuntimeError(done['error'])
                     self.calculation_durations=getattr(self,'calculation_durations',{})
                     self.calculation_durations[kind]=done['seconds']
@@ -405,7 +409,7 @@ class HeatingRecovery:
                         self.calculation_late_results=getattr(self,'calculation_late_results',{})
                         self.calculation_late_results[kind]=dict(
                             job_id=job['id'],seconds=done.get('seconds'),accepted_for_replay=True)
-                    self.calculation_rejection(kind)
+                    if kind!='plan':self.calculation_rejection(kind)
                     return dict(job,result=done['result'],seconds=done['seconds'])
                 else:
                     self.calculation_stale_results=getattr(self,'calculation_stale_results',{})
@@ -415,6 +419,7 @@ class HeatingRecovery:
                     self.calculation_rejection(kind,'changed_inputs',job_id=job['id'])
             job=dict(id=uuid4().hex,key=copy.deepcopy(key),args=copy.deepcopy(args),kwargs=copy.deepcopy(kwargs),at=time.time())
             self.calculation_jobs[kind]=job
+            if kind=='plan':self._last_plan_attempt=job['at']
         try:self.submit_to_executor(self.calculate_snapshot,kind,job['id'],callback,job['args'],job['kwargs'],callback=self.calculation_finished)
         except Exception:
             with self.calculation_lock:self.calculation_jobs.pop(kind,None)
@@ -446,6 +451,13 @@ class HeatingRecovery:
             journal_max_bytes=getattr(getattr(self,'decision_journal',None),'max_bytes',None),
             storage_degraded=bool(storage),validation_health='degraded' if active or recent else 'healthy',control_health=control,
             diagnostic_errors=active,validation_rejections=self.memory.get('forecast_validation_rejections',{}),
+            planning_health=getattr(self,'_planning_status','starting'),
+            planning_revision=getattr(self,'_plan_revision',0),
+            planning_error=getattr(self,'_planning_error',None),
+            planning_last_success=getattr(self,'_last_plan_success',None),
+            learning_health='degraded' if self.memory.get('learning_storage_error') or 'learning' in active else 'healthy',
+            planning_last_attempt=(getattr(self,'calculation_jobs',{}).get('plan') or {}).get('at')
+                or getattr(self,'_last_plan_attempt',None),
             last_successful_tick=last_tick,heartbeat_state=heartbeat_state,
             heartbeat_age_seconds=round(heartbeat_age,1) if heartbeat_age is not None else None,
             writer_state=writer_state,incident_id=incident.get('incident_id'),
@@ -1452,6 +1464,23 @@ class HeatingRecovery:
                     getattr(self,'_heat_exception_policy',None)==(strategy,start,end))
         return True
 
+    def planned_settings_current(self, settings):
+        """Recheck helper values after the final control snapshot refresh."""
+        if 'strategy' not in settings:
+            return True
+        current=night_priority_settings(dict(strategy=self.raw('strategy'),
+            start=self.raw('start') or '23:00',end=self.raw('end') or '07:00'))
+        if current['strategy']!=settings['strategy']:
+            return False
+        if any(current[key][:5]!=settings[key][:5] for key in ('start','end') if key in settings):
+            return False
+        defaults=dict(target=22.,lower=21.5,upper=22.5,monthly_budget=0.)
+        if any(self.val(key,default)!=settings[key] for key,default in defaults.items() if key in settings):
+            return False
+        return all(self.val('night_'+key,settings.get(key,defaults[key])-.5)==settings['night_'+key]
+                   for key in ('target','lower','upper') if 'night_'+key in settings) and all(
+            self.raw(key)==settings[key] for key in ('sleep_start','sleep_end') if key in settings)
+
     def apply_action(self,action,once):
         requested_action=action
         if getattr(getattr(self,'_tick_read_local',None),'states',None) is not None:self.refresh_tick_snapshot()
@@ -1493,6 +1522,12 @@ class HeatingRecovery:
                         for s in (plan_forecast or {}).get('heat_segments',[]))
         manual_active=bool(getattr(self,'manual_energy_demand',False)
                            and (self.memory.get('manual_energy') or {}).get('status')=='active')
+        if (action=='heat' and not once and not manual_active and (planned_now or adaptive_requested)
+                and not self.planned_settings_current(context.get('settings') or {})):
+            self.next_compute=0
+            planned_now=adaptive_requested=False
+            if not committed:
+                action='off'
         # An adaptive-only run has no authority to inherit the ordinary
         # minimum-on commitment after its conditional permission disappears.
         # The marker is restrictive only, never a persisted heat permission.

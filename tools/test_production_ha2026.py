@@ -343,6 +343,67 @@ async def exercise(directory):
         assert all(s["start"] >= stamp+3600 for s in ready["reference"]["segments"])
         assert len(commands) == before_commands
         print("NATIVE_VALID_PLAN_CONTRACT_OK")
+        # The same packaged process must return a coast projection when
+        # a held heat request invalidates every numerical candidate.
+        worker_result.clear()
+        finished.clear()
+        earlier = now.replace(hour=8, minute=34)
+        exhausted_settings = dict(plan_settings, strategy="Переважно вночі",
+            outage_schedule=dict(valid=True, mode="scheduled", known_until=earlier.timestamp()+7200,
+                                 outages=[], slots=[]),
+            actuator=dict(action="heat", changed_at=earlier.timestamp()-60))
+        controller.submit_to_executor(controller.calculate_snapshot, "plan", "spawn-no-feasible-plan",
+            background_plan_worker, (earlier, 19.77, 54., -4., 0., plan_model, [], exhausted_settings),
+            dict(power_kw=3.), callback=collect)
+        await asyncio.wait_for(finished.wait(), 30)
+        assert worker_result.get("error") is None, worker_result
+        coast = worker_result["result"]
+        assert coast["status"] == "no_feasible_plan" and coast["reference"] is None, coast["status"]
+        assert len(coast["forecast"]["curve"]) == 48 and not coast["forecast"]["heat_segments"]
+        assert len(commands) == before_commands
+        print("NATIVE_NO_FEASIBLE_PLAN_CONTRACT_OK")
+        strict, preferred, comfort = ("Тільки в дозволені години", "Переважно вночі", "Комфорт протягом доби")
+        transitions = (
+            (strict, preferred, "off", "auto"),
+            (strict, comfort, "on", "fixed_3"),
+            (preferred, strict, "unknown", "fixed_6"),
+            (preferred, comfort, "recovered", "fixed_9"),
+            (comfort, strict, "on", "auto"),
+            (comfort, preferred, "unknown", "fixed_9"),
+        )
+        for previous_strategy, strategy, supply, physical_mode in transitions:
+            settings = dict(plan_settings, strategy=strategy,
+                actuator=dict(action="off", changed_at=stamp-900, safety_stop=supply in ("off", "unknown"),
+                              safety_stop_reason="temporary_supply" if supply in ("off", "unknown") else None),
+                modulation_profile=dict(physical_mode=physical_mode, validated=False,
+                    electrical_validated=physical_mode=="auto", assumption="electrical_auto_estimate",
+                    source_schema="kws_auto_v1", power_source="kws_phases", observed_upper_kw=9.))
+            old_settings = dict(settings, strategy=previous_strategy)
+            args = (now, 19.8, 20., -8., 0., plan_model, [])
+            worker_result.clear()
+            finished.clear()
+            controller.submit_to_executor(controller.calculate_snapshot, "plan", "matrix-previous",
+                background_plan_worker, (*args, old_settings), {}, callback=collect)
+            await asyncio.wait_for(finished.wait(), 30)
+            old_reference = worker_result["result"]["reference"]
+            assert old_reference["policy"]["strategy"] == previous_strategy
+            worker_result.clear()
+            finished.clear()
+            job_id = f"matrix-{previous_strategy}-{strategy}"
+            controller.submit_to_executor(controller.calculate_snapshot, "plan", job_id,
+                background_plan_worker, (*args, settings), dict(previous=old_reference), callback=collect)
+            await asyncio.wait_for(finished.wait(), 30)
+            assert worker_result["id"] == job_id and not worker_result.get("error"), worker_result
+            result = worker_result["result"]
+            assert result["status"] == "ready", (strategy, supply, physical_mode, result["status"])
+            assert result["reference"]["policy"]["strategy"] == strategy
+            forecast = result["forecast"]
+            assert len(forecast["curve"]) == 48
+            segments = forecast["heat_segments"]
+            assert all(segment["start"] >= stamp+3600 for segment in segments)
+            assert all(a["end"] <= b["start"] for a,b in zip(segments,segments[1:]))
+            assert len(commands) == before_commands
+        print("NATIVE_STRATEGY_SUPPLY_POWER_MATRIX_OK")
         await controller._dispatch(controller.tick,{})
         assert controller.memory.get("last_successful_tick"), controller.memory.get("control_incident")
         assert not commands, "Manual observation must not actuate equipment at startup"

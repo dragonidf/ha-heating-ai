@@ -256,16 +256,30 @@
     const reason=fan.reason||(!['unknown','unavailable'].includes(this.state('fan_status'))?this.state('fan_status'):'Очікуємо даних про циркуляцію');
     return `<section class="card fireplace-card" data-phase="${h(phase)}"><div class="card-heading"><h2>Камін</h2><span class="fire-phase" aria-label="${h(valid?phase:phase==='Датчик недоступний'?phase:'Немає даних')}"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M13 2c1 5-5 6-3 11 1-1 2-2 2-4 4 3 6 6 4 9-2 4-9 3-10-1-2-5 2-8 2-11 1 1 2 2 2 3 1-3 3-4 3-7Z"/></svg><strong class="fire-state">${h(valid?phase:phase==='Датчик недоступний'?phase:'Немає даних')}</strong></span></div><button class="fire-temperature entity-value" data-info="${h(this.id('fireplace_status'))}">${fmt(valid?fire.temperature:null)} <small>°C</small></button><div class="source-support"><button data-info="${h(this.id('fan'))}"><span>Циркуляція</span><strong class="fan-actual">${running?fmt(this.attrs('fan').percentage,0)+' %':this.state('fan')==='off'?'Вимк.':'—'}</strong></button>${waiting?'<span class="fan-waiting">Очікує запуску</span>':''}</div>${this.sourceFanModes()}<div class="source-fan-auto">${this.field('fan_control','Автоматика')}</div><details class="fire-details"><summary>Деталі</summary><p class="fan-reason">${h(reason)}</p>${this.row('До кімнати',signed(valid?fire.delta:null)+' °C','fireplace_status')}${this.row('Вентилятор',running?'Увімкнено':this.state('fan')==='off'?'Вимкнено':'Немає даних','fan')}${this.row('Корисне тепло',active?'Є':valid?'Немає':'Немає даних')}${this.row('Зміна різниці',signed(valid?fire.trend:null)+' °C/год')}${this.row('Режим циркуляції',this.entity('fan_mode')?this.state('fan_mode'):'—')}${this.row('Рівень циркуляції',fmt(fan.selected_level,0))}${this.row('Швидкість за планом',fmt(fan.proposed_percentage,0)+' %')}${numeric(fire.cooldown_remaining_seconds)>0?this.row('До вимкнення',fmt(fire.cooldown_remaining_seconds/60,1)+' хв'):''}<button class="text-button" data-tab="settings" data-settings-target="fireplace-settings">Налаштувати циркуляцію ↗</button></details></section>`;
   }
+  planningMessage(forecast) {
+    const diagnostics=this.attrs('diagnostics'),status=diagnostics.planning_health;
+    if(status==='worker_error'||status==='replay_rejected')return 'Розрахунок не завершився. Контролер повторить спробу.';
+    if(status==='timed_out')return 'Розрахунок триває довше звичайного.';
+    if(status==='invalid_inputs')return 'Бракує актуальних вимірювань або коректних налаштувань.';
+    if((diagnostics.planning_revision!=null&&forecast.policy_revision!=null&&
+        diagnostics.planning_revision!==forecast.policy_revision)||status==='changed_inputs')
+      return 'Попередній план застарів. Триває перерахунок.';
+    return '';
+  }
   forecastOverview() {
     const f=this.forecastData(),outlook=this.hass?.states?.['sensor.heating_forecast_outlook']?.attributes;
     const extended=outlook?.plan_id===f.plan_id&&numeric(outlook?.horizon_hours)>24;
     const stale=this.equipmentPlanPending()||!Number.isFinite(Date.parse(f.created_at))||Date.now()-Date.parse(f.created_at)>420000;
-    return `<section class="card chart-card"><div class="card-heading"><h2>Прогноз</h2><div class="forecast-heading-tools">${extended?`<div class="history-ranges" role="group" aria-label="Горизонт прогнозу"><button data-forecast-horizon="24" aria-pressed="${!this.forecastExtended}">24 год</button><button data-forecast-horizon="extended" aria-pressed="${!!this.forecastExtended}">Увесь</button></div>`:'<span class="muted">24 год</span>'}<details class="forecast-help"><summary aria-label="Як читати прогноз">${icon('info')}</summary><div><strong>Прогноз температури</strong><p>Тло — межі комфорту. Доріжки — запланований нагрів, залишкове тепло каміна та відключення. Час майбутнього горіння невідомий.</p><p>Умовні сеанси перевіряються контролером перед виконанням. ${h(this.time(f.created_at,true))}</p></div></details></div></div>${stale?'<p class="forecast-warning warn note">Попередній сценарій · очікується оновлення</p>':''}${this.forecastChart()}</section>`;
+    const notice=this.planningMessage(f)||(f.planning_status==='no_feasible_plan'?'Прогноз температури без додаткового нагріву.':stale?'Попередній сценарій · очікується оновлення':'');
+    return `<section class="card chart-card"><div class="card-heading"><h2>Прогноз</h2><div class="forecast-heading-tools">${extended?`<div class="history-ranges" role="group" aria-label="Горизонт прогнозу"><button data-forecast-horizon="24" aria-pressed="${!this.forecastExtended}">24 год</button><button data-forecast-horizon="extended" aria-pressed="${!!this.forecastExtended}">Увесь</button></div>`:'<span class="muted">24 год</span>'}<details class="forecast-help"><summary aria-label="Як читати прогноз">${icon('info')}</summary><div><strong>Прогноз температури</strong><p>Тло — межі комфорту. Доріжки — запланований нагрів, залишкове тепло каміна та відключення. Час майбутнього горіння невідомий.</p><p>Умовні сеанси перевіряються контролером перед виконанням. ${h(this.time(f.created_at,true))}</p></div></details></div></div>${notice?`<p class="forecast-warning warn note">${h(notice)}</p>`:''}${this.forecastChart()}</section>`;
   }
   heatingPlan(diagnostics=false) {
     const metric=(label,value,unit='')=>this.compactMetric(label,value,unit,'forecast');
     if(!diagnostics&&this.equipmentPlanPending())return this.section('План нагріву','<p class="muted">Перераховуємо план за оновленим профілем котла.</p>','plan-card');
-    const f=this.attrs('forecast'),segments=mergeSegments(f.heat_segments);
+    const f=this.attrs('forecast');
+    const notice=this.planningMessage(f)||(f.planning_status==='no_feasible_plan'?'Пошук не знайшов допустимого плану нагріву.':'');
+    if(notice)return this.section('План нагріву',`<p class="warn note">${h(notice)}</p>`,'plan-card');
+    const segments=mergeSegments(f.heat_segments);
     const morning=Array.isArray(f.morning_runs_minutes)?f.morning_runs_minutes.reduce((sum,v)=>sum+(numeric(v)??0),0):null;
     const stale=this.equipmentPlanPending()||!Number.isFinite(Date.parse(f.created_at))||Date.now()-Date.parse(f.created_at)>420000;
     const reserve=f.morning_reserve&&typeof f.morning_reserve==='object'?f.morning_reserve:null;
@@ -296,6 +310,8 @@
     if((this.state('mode')||this.attrs('controller').mode)==='Спостереження')return 'призупинене';
     if(this.equipmentPlanPending())return 'перераховується';
     const f=this.attrs('forecast'),now=Date.now()/1000;
+    if(this.planningMessage(f))return 'уточнюється';
+    if(f.planning_status==='no_feasible_plan')return 'план недоступний';
     if(!Number.isFinite(Date.parse(f.created_at))||Date.now()-Date.parse(f.created_at)>420000)return 'уточнюється';
     if(this.boilerActual().heating===true){
       const current=mergeSegments(f.heat_segments).find(s=>s.start<=now&&s.end>now);
