@@ -27,7 +27,7 @@ def policy(settings):
             'outage_mode':(settings.get('outage_schedule') or {}).get('mode'),
             'runtime_supply_override':(settings.get('outage_schedule') or {}).get('runtime_supply_override'),
             'search_policy_version':SEARCH_POLICY_VERSION,
-            **({'night_priority_policy':1} if settings.get('strategy')=='Переважно вночі' else {})}
+            **({'night_priority_policy':2} if settings.get('strategy')=='Переважно вночі' else {})}
 
 
 def approved_extensions(settings, proposal):
@@ -541,6 +541,7 @@ def attach_auto_opportunity(now,room,floor,outside,fire,model,weather,settings,p
     rejected=set()
     rejection_evidence=[]
     deadline=monotonic()+.25
+    prefer_night=settings.get('strategy')=='Переважно вночі'
     best=None;best_extra=();best_metrics=None;best_energy=None
 
     def evaluate(proposal,extra):
@@ -607,6 +608,17 @@ def attach_auto_opportunity(now,room,floor,outside,fire,model,weather,settings,p
     full_accepted=evaluate(full,full_extra)
     if not full_accepted:
         gaps=sorted(extras,key=lambda gap:(gap[1]-gap[0],gap[1]),reverse=True)
+        # Prefer coverage of several safe gaps over searching many trims
+        # of the first one while untouched night windows remain.
+        if prefer_night:
+            for a,b in gaps:
+                if monotonic()>=deadline:break
+                current=runs
+                # The comparison horizon extends beyond the visible 24 h.
+                if best:
+                    current=heat_runs(s for row in best['_calculation_curve'] for s in row['heat_segments'])
+                proposal=heat_runs(dict(start=x,end=y) for x,y in (*current,(a,b)))
+                evaluate(proposal,_interval_difference(proposal,runs))
         for gap_start,gap_end in gaps:
             if monotonic()>=deadline:break
             gap_minutes=(gap_end-gap_start)/60
@@ -619,7 +631,8 @@ def attach_auto_opportunity(now,room,floor,outside,fire,model,weather,settings,p
                 variants.extend(((gap_start,gap_start+duration),(gap_end-duration,gap_end)))
             for a,b in variants:
                 if b-a<600:continue
-                proposal=heat_runs([dict(start=x,end=y) for x,y in (*runs,(a,b))])
+                seed=heat_runs(s for row in best['_calculation_curve'] for s in row['heat_segments']) if prefer_night and best else runs
+                proposal=heat_runs([dict(start=x,end=y) for x,y in (*seed,(a,b))])
                 extra=_interval_difference(proposal,runs)
                 evaluate(proposal,extra)
                 if monotonic()>=deadline:break
@@ -633,6 +646,20 @@ def attach_auto_opportunity(now,room,floor,outside,fire,model,weather,settings,p
                 'Кандидати порушують чинні температурні або часові обмеження')
         reserve['adaptive_auto_rejection_reason']=reason
         return result
+    if prefer_night:
+        best,best_extra,guaranteed=trim_assisted_day(
+            now,room,floor,outside,fire,model,weather,settings,power_kw,result,best,best_extra,
+            runs,left,right,nominal_settings,replay_options,deadline)
+        if guaranteed is not None:
+            result.update(guaranteed,plan_stable=False,plan_id=uuid4().hex,
+                          parent_plan_id=result.get('plan_id'),
+                          outage_shifted=result.get('outage_shifted',False),
+                          outage_preheat=result.get('outage_preheat',False))
+            apply_search_diagnostics(now,settings,result)
+            reserve=result['morning_reserve']
+        best_energy=best['energy']
+        best_metrics=best['morning_reserve']['comfort_deficit']
+        result['intended_night_plan']=intended_night_plan(best,best_extra)
     remaining=max(0.,reserve.get('available_cycle_minutes',0.)-
                      reserve.get('planned_cycle_minutes',0.)-
                      sum(b-a for a,b in best_extra)/60.)
@@ -655,6 +682,96 @@ def attach_auto_opportunity(now,room,floor,outside,fire,model,weather,settings,p
         remainder_reason=remainder_reason,
         reason='Умовний AUTO: додатковий нагрів лише за безпечними фактичними вимірами')
     return result
+
+
+def night_period_deficits(now,forecast,settings,left,right,until):
+    """Integrate the same replay trajectory against the three local periods."""
+    totals=[0.,0.,0.]
+    previous=now.timestamp()
+    for row in forecast['_calculation_curve']:
+        for point in row['_fine']:
+            stop=min(point['ts'],until)
+            for period,(a,b) in enumerate(((previous,left),(left,right),(right,until))):
+                begin,end=max(a,previous),min(b,stop)
+                if end>begin:
+                    _,lower,_,_=comfort_at(datetime.fromtimestamp((begin+end)/2,now.tzinfo),settings)
+                    totals[period]+=max(0.,lower-point['temperature'])*(end-begin)/3600
+            previous=stop
+            if stop>=until:
+                return totals
+    return totals
+
+
+def trim_assisted_day(now,room,floor,outside,fire,model,weather,settings,power_kw,base,best,extra,
+                      runs,left,right,nominal_settings,replay_options,deadline):
+    """Use the nominal night to test whether an executable day tail still helps."""
+    segments=best['_calculation_curve']
+    combined=heat_runs(s for row in segments for s in row['heat_segments'])
+    until=base['morning_reserve']['assessment_until']
+    limit=night_period_deficits(now,best,settings,left,right,until)
+    min_temperature=best['minimum']
+    budget=settings.get('cycle_energy_budget')
+    selected=None
+    # Post-night tails first, then pre-night tails. Preserve the start of any
+    # daytime recovery, and preserve all intended night heat in every trial.
+    edges=[(max(a,right),b) for a,b in reversed(combined) if b>right]
+    edges += [(a,min(b,left)) for a,b in reversed(combined) if a<left]
+    for a,b in edges:
+        for length in (b-a, min(900., b-a)):
+            if monotonic()>=deadline:
+                return best,extra,selected
+            if length<.01:
+                continue
+            cut=((b-length,b),)
+            proposal=_interval_difference(combined,cut)
+            guaranteed=_interval_difference(runs,cut)
+            if proposal==combined or any(y-x<600 for x,y in proposal):
+                continue
+            candidate=replay(now,room,floor,outside,fire,model,weather,nominal_settings,
+                [dict(start=x,end=y) for x,y in proposal],base['split_comfort_applied'],power_kw,**replay_options)
+            if candidate is None or heat_runs(s for row in candidate['_calculation_curve'] for s in row['heat_segments'])!=proposal:
+                continue
+            deficits=night_period_deficits(now,candidate,settings,left,right,until)
+            # 0.02 °C·h per period is at most 0.02 °C over an hour.
+            # Also cap the change in worst shortfall to avoid a brief deep dip.
+            if any(after>before+.02 for after,before in zip(deficits,limit)):
+                continue
+            if candidate['minimum']<min_temperature-.05:
+                continue
+            safe=replay(now,room,floor,outside,fire,model,weather,settings,
+                [dict(start=x,end=y) for x,y in guaranteed],base['split_comfort_applied'],power_kw,**replay_options)
+            if safe is None or heat_runs(s for row in safe['_calculation_curve'] for s in row['heat_segments'])!=guaranteed:
+                continue
+            if budget and any(sum(
+                    s['power_kw']*max(0.,min(s['end'],budget['end'])-max(s['start'],budget['start']))/3600
+                    for row in plan['_calculation_curve'] for s in row['heat_segments'])
+                    >budget['remaining_kwh']+.001 for plan in (safe,candidate)):
+                continue
+            offer=_interval_difference(proposal,guaranteed)
+            if any(x<left or y>right for x,y in offer):
+                continue
+            best,extra,selected,combined,runs=candidate,offer,safe,proposal,guaranteed
+            break
+    return best,extra,selected
+
+
+def intended_night_plan(forecast,extra):
+    """Compact nominal projection; the adaptive intervals never enter the reference."""
+    segments=[]
+    for s in (s for row in forecast['_calculation_curve'] for s in row['heat_segments']):
+        a,b=s['start'],s['end']
+        cuts=sorted({a,b,*[t for interval in extra for t in interval if a<t<b]})
+        for x,y in zip(cuts,cuts[1:]):
+            adaptive=any(left<=x and y<=right for left,right in extra)
+            segments.append(dict(s,start=x,end=y,kwh=s['kwh']*(y-x)/(b-a),
+                                 conditional=s['conditional'] or adaptive,adaptive_auto=adaptive))
+    curve=[{k:v for k,v in row.items() if k not in ('heat_segments','_fine','comfort_zone')}
+           for row in forecast['curve']]
+    public_end=curve[-1]['ts']
+    outlook=[{k:row[k] for k in ('ts','temperature','kwh')} for row in forecast['_calculation_curve']]
+    return dict(curve=curve,heat_segments=[s for s in segments if s['end']<=public_end],
+                energy=forecast['energy'],minimum=forecast['minimum'],
+                outlook=outlook,outlook_segments=segments)
 
 
 def adaptive_auto_safe(now,room,floor,probe,outside,fire,model,weather,settings,offer,return_limit=50.):
@@ -803,6 +920,9 @@ def stable_plan(now, room, floor, outside, fire, model, weather, settings, power
                             gain_at(now+timedelta(hours=h),weather,
                                     {'environment':previous.get('environment',{})}))>=.1
                          for h in (0,3,12,18))
+        if small and prefer_night:
+            previous_time=datetime.fromtimestamp(previous['at'],now.tzinfo)
+            small=heating_cycle(previous_time,settings)==heating_cycle(now,settings)
         if small and not changed_weather and not changed_power and not changed_gain:
             key=search_input_key(now,room,floor,outside,fire,model,weather,settings)
             checked=previous.get('search_check_key')==key
@@ -825,7 +945,7 @@ def stable_plan(now, room, floor, outside, fire, model, weather, settings, power
                         def deficit(candidate):
                             until=(candidate.get('morning_reserve') or {}).get('assessment_until',now.timestamp()+86400)
                             return trajectory_metrics(now,room,candidate.get('_calculation_curve',candidate['curve']),settings,until,0.)['deficit_degree_hours']
-                        if deficit(counterfactual)<=deficit(result)+.00001:
+                        if deficit(counterfactual)<=deficit(result)+.01:
                             # Re-run the normal night-first optimiser instead of
                             # persisting a stale daytime plan/reference.
                             result=None
@@ -855,6 +975,8 @@ def stable_plan(now, room, floor, outside, fire, model, weather, settings, power
                     previous=dict(previous,plan_id=result['plan_id'])
                     if include_auto_opportunity:
                         attach_auto_opportunity(*args,result)
+                        if not result['plan_stable']:
+                            previous=reference(now,room,floor,outside,fire,model,weather,settings,result)
                     return result,previous
         reason='Нові умови, зміна запасу тепла або обмежень — план перебудовано'
     result=improved if improved is not None else search()
@@ -951,6 +1073,6 @@ def background_plan_worker(now,room,floor,outside,fire,model,weather,settings,*,
         if name in original:fresh[name]=original[name]
     apply_search_diagnostics(now,settings,fresh)
     fresh=attach_auto_opportunity(now,room,floor,outside,fire,model,weather,settings,power_kw,fresh)
-    if not original.get('plan_stable'):
+    if not fresh.get('plan_stable'):
         anchor=reference_fn(now,room,floor,outside,fire,model,weather,settings,fresh)
     return dict(status='ready',forecast=fresh,reference=anchor)

@@ -2017,6 +2017,9 @@ class HeatingClimate(HeatingRecovery,Hass):
             if manual_ending and not planned_now:committed_heat=False
             offer=self.memory.get('planned_adaptive_night')
             adaptive=bool(not demand and getattr(self,'decision_context',None) and adaptive_request(offer))
+            if (offer and self.memory.get('adaptive_night_active') and not adaptive
+                    and not planned_now and grid=='on' and equipment.get('ready') is True):
+                self.next_compute=0
             if adaptive or once or committed_heat:
                 demand=True
             if outage_now or (room is not None and room>=upper) or coast_overheat and not once:
@@ -2103,7 +2106,7 @@ class HeatingClimate(HeatingRecovery,Hass):
                 self.run_diagnostic('advisory_validation_issue',self.remember_advisory_outlook,now,long_outlook)
             self.publish('sensor.heating_forecast_outlook','Прогноз температури',
                 advisory_48h=long_outlook,**forecast_outlook_for_panel(forecast,now,settings))
-            self.publish("sensor.heating_forecast",forecast["minimum"],friendly_name="Клімат — мінімум прогнозу",
+            self.publish("sensor.heating_forecast",panel_forecast["minimum"],friendly_name="Клімат — мінімум прогнозу",
                          unit_of_measurement="°C",device_class="temperature",curve=panel_forecast["curve"],
                          actual_curve=[{"ts":r["ts"],"temperature":r["room"] if r.get('room_valid',r.get('quality')) else None} for r in self.samples[-1:]],
                          solar_nominal_curve=forecast.get('solar_nominal_curve',[]),
@@ -2111,12 +2114,13 @@ class HeatingClimate(HeatingRecovery,Hass):
                          public_projection_version=2,history_entity='sensor.heating_history_page',
                          cycle_energy=forecast['cycle_energy'],
                          stress_scenarios=forecast['stress_scenarios'],
-                         planned_kwh=forecast["energy"],horizon_hours=forecast["horizon_hours"],
+                         planned_kwh=panel_forecast["energy"],horizon_hours=forecast["horizon_hours"],
+                         intended_night_heat=panel_forecast["intended_night_heat"],
                          day_insurance_window=forecast.get('day_insurance_window'),
                          control_power_basis=settings['control_power_basis'] if reserve_active else getattr(self,'power_source','unknown'),
                          electrical_inputs_unavailable=measured_power is None,grid_state=grid,return_estimated=not probe_ok,
                          estimated_morning_request_minutes=settings.get('estimated_morning_request_minutes',0.),
-                         validated=accuracy_confirmed and not environment_quality['degraded'] and not profile.get('assumed',True) and measured_power is not None,
+                         validated=not panel_forecast['intended_night_heat'] and accuracy_confirmed and not environment_quality['degraded'] and not profile.get('assumed',True) and measured_power is not None,
                          power_assumption=profile.get('assumption'),
                          equipment_version=settings.get('equipment_version'),
                          structural_model_validated=self.model.get('validated',False),
@@ -2134,7 +2138,8 @@ class HeatingClimate(HeatingRecovery,Hass):
                          fireplace_segments=project_fireplace(now.timestamp(),fireplace_delta,fire_active),
                          schedule_known_until=forecast["schedule_known_until"],
                          weather_known_until=forecast["weather_known_until"],
-                         conditional_heat_minutes=forecast["conditional_heat_minutes"],
+                         conditional_heat_minutes=round(sum((s["end"]-s["start"])/60 for s in panel_forecast["heat_segments"]
+                             if s.get("conditional")),1) if panel_forecast["intended_night_heat"] else forecast["conditional_heat_minutes"],
                          schedule_complete=forecast["schedule_complete"],
                          outage_mode=forecast.get('outage_mode',outage_data['mode']),
                          weather_complete=forecast["weather_complete"],

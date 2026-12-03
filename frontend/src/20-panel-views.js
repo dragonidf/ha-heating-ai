@@ -99,7 +99,7 @@
     const main=this.attrs('forecast'),outlook=this.hass?.states?.['sensor.heating_forecast_outlook']?.attributes;
     if(this.forecastExtended&&outlook&&typeof outlook.plan_id==='string'&&outlook.plan_id===main.plan_id&&Array.isArray(outlook.curve)) {
       return {...main,...outlook,curve:outlook.curve.map(p=>({ts:p[0],temperature:p[1],lower:p[2],upper:p[3],target:p[4]})),
-        heat_segments:(outlook.heat_segments||[]).map(s=>Array.isArray(s)?{start:s[0],end:s[1],conditional:Number(s[2])===1}:s)};
+        heat_segments:(outlook.heat_segments||[]).map(s=>Array.isArray(s)?{start:s[0],end:s[1],conditional:Number(s[2])===1,adaptive_auto:Number(s[3])===1}:s)};
     }
     return main;
   }
@@ -130,7 +130,7 @@
     svg+=`<path d="${path} L${x(rows.at(-1).ts)},${g.bottom+8} L${x(rows[0].ts)},${g.bottom+8} Z" fill="url(#curve-fill)"/><path d="${path}" fill="none" stroke="var(--forecast)" stroke-width="3" stroke-dasharray="5 4" vector-effect="non-scaling-stroke"/>`;
     for(const r of rows) svg+=`<circle cx="${x(r.ts)}" cy="${y(r.temperature)}" r="6" fill="transparent"><title>${h(this.time(r.ts))} · ${fmt(r.temperature)} °C</title></circle>`;
     svg+=`<text x="0" y="${g.bottom+23}" fill="currentColor" font-size="11">Котел</text>`;
-    for(const s of mergeSegments(a.heat_segments)) if(s.end>start&&s.start<end) svg+=`<rect x="${x(s.start)}" y="${g.bottom+12}" width="${Math.max(1,x(s.end)-x(s.start))}" height="12" rx="4" fill="var(--planned-heat)" opacity="${isTrue(s.conditional)?.45:1}"><title>${h(this.time(s.start))}–${h(this.time(s.end))}${isTrue(s.conditional)?' · умовно':''}</title></rect>`;
+    for(const s of mergeSegments(a.heat_segments)) if(s.end>start&&s.start<end) svg+=`<rect x="${x(s.start)}" y="${g.bottom+12}" width="${Math.max(1,x(s.end)-x(s.start))}" height="12" rx="4" fill="var(--planned-heat)" opacity="${isTrue(s.conditional)?.45:1}"><title>${h(this.time(s.start))}–${h(this.time(s.end))}${isTrue(s.adaptive_auto)?' · умовний AUTO':isTrue(s.conditional)?' · умовно':''}</title></rect>`;
     const outages=mergeSegments(this.attrs('outages').outages).filter(s=>s.end>start&&s.start<end);
     if(outages.length)svg+=`<text x="0" y="${g.bottom+63}" fill="currentColor" font-size="11">Мережа</text>`;
     for(const s of outages) svg+=`<rect x="${x(s.start)}" y="${g.bottom+52}" width="${Math.max(1,x(s.end)-x(s.start))}" height="12" rx="4" fill="var(--blocked)"><title>Відключення ${h(this.time(s.start))}–${h(this.time(s.end))}</title></rect>`;
@@ -270,7 +270,7 @@
     const f=this.forecastData(),outlook=this.hass?.states?.['sensor.heating_forecast_outlook']?.attributes;
     const extended=outlook?.plan_id===f.plan_id&&numeric(outlook?.horizon_hours)>24;
     const stale=this.equipmentPlanPending()||!Number.isFinite(Date.parse(f.created_at))||Date.now()-Date.parse(f.created_at)>420000;
-    const notice=this.planningMessage(f)||(f.planning_status==='no_feasible_plan'?'Прогноз температури без додаткового нагріву.':stale?'Попередній сценарій · очікується оновлення':'');
+    const notice=this.planningMessage(f)||(f.planning_status==='no_feasible_plan'?'Прогноз температури без додаткового нагріву.':stale?'Попередній сценарій · очікується оновлення':isTrue(f.intended_night_heat)?'Номінальний прогноз з урахуванням умовного нічного AUTO.':'');
     return `<section class="card chart-card"><div class="card-heading"><h2>Прогноз</h2><div class="forecast-heading-tools">${extended?`<div class="history-ranges" role="group" aria-label="Горизонт прогнозу"><button data-forecast-horizon="24" aria-pressed="${!this.forecastExtended}">24 год</button><button data-forecast-horizon="extended" aria-pressed="${!!this.forecastExtended}">Увесь</button></div>`:'<span class="muted">24 год</span>'}<details class="forecast-help"><summary aria-label="Як читати прогноз">${icon('info')}</summary><div><strong>Прогноз температури</strong><p>Тло — межі комфорту. Доріжки — запланований нагрів, залишкове тепло каміна та відключення. Час майбутнього горіння невідомий.</p><p>Умовні сеанси перевіряються контролером перед виконанням. ${h(this.time(f.created_at,true))}</p></div></details></div></div>${notice?`<p class="forecast-warning warn note">${h(notice)}</p>`:''}${this.forecastChart()}</section>`;
   }
   heatingPlan(diagnostics=false) {
