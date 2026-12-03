@@ -79,8 +79,8 @@ class BackgroundControlTests(unittest.IsolatedAsyncioTestCase):
 
 
 class BackgroundTickSafetyTests(unittest.TestCase):
-    def app(self):
-        fixture=execution.PlannedExecutionTests();actions,_=fixture.cycle()
+    def app(self,**settings):
+        fixture=execution.PlannedExecutionTests();actions,_=fixture.cycle(**settings)
         app=fixture.created_app;app.runtime_ready=True;app.next_compute=0
         app.calculation_lock=RLock();app.calculation_jobs={};app.submitted=[]
         app.submit_to_executor=lambda *a,**k:app.submitted.append((a,k))
@@ -261,12 +261,13 @@ class BackgroundPlanAcceptanceTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_current_key_with_failed_replay_is_rejected_with_bounded_reason(self):
         app,settings=self.app();now=app.now()
-        with patch('heating_climate.replay',return_value=None):
+        with patch('heating_climate.replay',return_value=None), patch('heating_climate.time.time',return_value=now.timestamp()):
             app.background_plan(now,21.5,22.,11.,0.,[],settings,app.outage_signature)
             await self.finish(app)
             self.assertIsNone(app.background_plan(now,21.5,22.,11.,0.,[],settings,app.outage_signature))
         self.assertEqual(app.calculation_rejections['plan']['reason'],'replay_rejected')
-        self.assertEqual(len(app.submitted),2)
+        self.assertEqual(app.next_compute,now.timestamp()+300)
+        self.assertEqual(len(app.submitted),1)
 
     async def test_background_replay_retains_validated_auto_opportunity(self):
         from test_full_night_variant import FullNightReplayTests

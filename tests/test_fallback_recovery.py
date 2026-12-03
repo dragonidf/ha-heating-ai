@@ -157,6 +157,14 @@ class FinalDispatchGuardTests(unittest.TestCase):
                 app.source_temperature=lambda:(room,'Вітальня',room,23.)
                 self.run_action(app,'heat')
                 self.assertLessEqual(app.attrs['temperature'],21.)
+    def test_strategy_change_between_decision_and_dispatch_vetoes_old_heat(self):
+        app=self.app(19)
+        stamp=app.at.timestamp()
+        app.decision_context=dict(settings=dict(strategy='Комфорт протягом доби'),
+            forecast=dict(heat_segments=[dict(start=stamp,end=stamp+600)]),planned_demand=True)
+        self.run_action(app,'heat')
+        self.assertLessEqual(app.attrs['temperature'],21.)
+
     def test_manual_disarm_or_observe_before_dispatch_blocks_heat_and_fallback(self):
         for action in ('heat','fallback'):
             for guard in ('armed','mode'):

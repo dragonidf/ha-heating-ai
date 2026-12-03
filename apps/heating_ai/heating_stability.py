@@ -766,10 +766,13 @@ def stable_plan(now, room, floor, outside, fire, model, weather, settings, power
     settings=night_priority_settings(settings)
     prefer_night=settings.get('strategy')=='Переважно вночі'
     args = now,room,floor,outside,fire,model,weather,settings,power_kw
+    failures=[]
 
     def search():
         forecast_context = ForecastContext(now,weather,outside,model,settings)
-        baseline = optimise(*args,forecast_context=forecast_context)
+        baseline = optimise(*args,forecast_context=forecast_context,failures=failures)
+        if baseline is None:
+            return None
         try:
             refined=refine_night_plan(*args,baseline,forecast_context=forecast_context)
             return insure_day(*args,refined,forecast_context)
@@ -834,10 +837,10 @@ def stable_plan(now, room, floor, outside, fire, model, weather, settings, power
                     result[name]=previous.get(name,False)
                 if settings.get('split_comfort') and 'night_target' in settings and reserve.get('deficit_degree_hours',0)>.00001 and not checked:
                     alternative=search()
-                    other=alternative.get('morning_reserve',{}).get('deficit_degree_hours',0)
-                    if other<reserve['deficit_degree_hours']-.00001:
+                    other=(alternative or {}).get('morning_reserve',{}).get('deficit_degree_hours',0)
+                    if alternative is not None and other<reserve['deficit_degree_hours']-.00001:
                         improved=alternative
-                    else:
+                    elif alternative is not None:
                         result.update({k:alternative.get(k) for k in (*SEARCH_FIELDS,'candidate_rejections')})
                         previous=dict(previous,search_check_key=key,
                             search={k:result.get(k) for k in (*SEARCH_FIELDS,'candidate_rejections')})
@@ -855,8 +858,25 @@ def stable_plan(now, room, floor, outside, fire, model, weather, settings, power
                     return result,previous
         reason='Нові умови, зміна запасу тепла або обмежень — план перебудовано'
     result=improved if improved is not None else search()
-    result.update(plan_stable=False,stability_reason=reason,plan_id=uuid4().hex,
-                  parent_plan_id=previous.get('plan_id') if previous else None)
+    if result is None:
+        # A physical continuation is decided by the live safety arbiter.
+        # This comparison assumes zero additional boiler input.
+        coast_settings=dict(settings,actuator=None,morning_min_minutes=0)
+        coast=replay(now,room,floor,outside,fire,model,weather,coast_settings,[],False,
+                     power_kw,reserve_checked=True)
+        coast.update(planning_status='no_feasible_plan',search_status='search_exhausted',search_failures=failures,
+                     plan_stable=False,stability_reason='Пошук не знайшов допустимого плану. Прогноз без додаткового нагріву.',
+                     plan_id=None,plan_fact_reporting_only=True)
+        return coast,None
+    same_sessions=False
+    if previous and previous.get('plan_id') and previous['policy'].get('strategy')!=settings.get('strategy'):
+        stamp=now.timestamp()
+        old_runs=heat_runs(dict(s,start=max(stamp,s['start'])) for s in previous['segments'] if s['end']>stamp)
+        new_runs=heat_runs(s for row in result.get('_calculation_curve',result['curve']) for s in row['heat_segments'])
+        same_sessions=old_runs==new_runs
+    result.update(plan_stable=False,stability_reason=reason,
+                  plan_id=previous['plan_id'] if same_sessions else uuid4().hex,
+                  parent_plan_id=previous.get('parent_plan_id' if same_sessions else 'plan_id') if previous else None)
     if include_auto_opportunity:
         attach_auto_opportunity(*args,result)
     return result,reference(now,room,floor,outside,fire,model,weather,settings,result)
@@ -913,8 +933,12 @@ def recommend_power(now,room,floor,outside,fire,model,weather,settings,calibrati
 def background_plan_worker(now,room,floor,outside,fire,model,weather,settings,*,power_kw=3.,previous=None,
                            plan_fn=stable_plan,replay_fn=replay,reference_fn=reference):
     """Calculate and revalidate the published plan entirely in the executor."""
+    if any(number(value) is None for value in (room,floor,outside,fire,power_kw)):
+        return dict(status='invalid_inputs',reason='non_finite_thermal_input')
     original,anchor=plan_fn(now,room,floor,outside,fire,model,weather,settings,
                            power_kw=power_kw,previous=previous,include_auto_opportunity=False)
+    if anchor is None:
+        return dict(status='no_feasible_plan',forecast=original,reference=None)
     fresh=replay_fn(now,room,floor,outside,fire,model,weather,settings,anchor['segments'],
                    anchor['split'],power_kw,reserve_checked=True,
                    window_extensions=approved_extensions(settings,anchor),

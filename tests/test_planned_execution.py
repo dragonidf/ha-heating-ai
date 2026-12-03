@@ -8,7 +8,7 @@ from heating_model import DEFAULT_MODEL
 
 
 class PlannedExecutionTests(unittest.TestCase):
-    def cycle(self, planned=True, room=21.5, peak=21.5, overheat=False, grid='on', once=False,weather_missing=42,outage_sequence=None,weather_age=None,missing_policy=None,measured_power=0,reserve_prior=None,probe_available=True,stored_floor=None,grid_sequence=None,real_planner=False,mode='Автоматичне керування',migration_margin=None,hour_errors=()):
+    def cycle(self, planned=True, room=21.5, peak=21.5, overheat=False, grid='on', once=False,weather_missing=42,outage_sequence=None,weather_age=None,missing_policy=None,measured_power=0,reserve_prior=None,probe_available=True,stored_floor=None,grid_sequence=None,real_planner=False,mode='Автоматичне керування',migration_margin=None,hour_errors=(),strategy='Тільки в дозволені години',monthly_budget=0,month_used=None):
         app=HeatingClimate()
         self.created_app=app
         app.control_power_prior=reserve_prior
@@ -33,13 +33,13 @@ class PlannedExecutionTests(unittest.TestCase):
         app.source_temperature=lambda:(room,'Вітальня',room,22.5)
         app.val=lambda key,default=None,attribute=None:dict(
             **{'return':22},outside=11,target=22,lower=21.5,upper=22.5,
-            night_target=21.5,night_lower=21,night_upper=22,monthly_budget=0,tariff=1.32).get(key,default)
+            night_target=21.5,night_lower=21,night_upper=22,monthly_budget=monthly_budget,tariff=1.32).get(key,default)
         app.raw=lambda key,attribute=None:dict(start='23:00',end='07:00',sleep_start='23:00',sleep_end='07:00',
-            strategy='Тільки в дозволені години',armed='on',mode=mode,thermostat='heat').get(key)
+            strategy=strategy,armed='on',mode=mode,thermostat='heat').get(key)
         outage=[None]
         if outage_sequence:
             app.cfg.update(outage_source='sensor.svitlo',outage_emergency='binary_sensor.emergency')
-        app.get_state=lambda entity,**kwargs:outage[0] if entity=='sensor.svitlo' else 'off' if entity=='binary_sensor.emergency' else None
+        app.get_state=lambda entity,**kwargs:outage[0] if entity=='sensor.svitlo' else 'off' if entity=='binary_sensor.emergency' else month_used if entity=='monthly' else None
         app.heartbeat_fresh=lambda *a:probe_available
         current_grid=[grid];app.grid_state=lambda:current_grid[0]
         app.update_heating_power=lambda:measured_power

@@ -785,19 +785,57 @@ class HeatingClimate(HeatingRecovery,Hass):
         result.update(computed_at=stamp,input_key=key,changed_at=stamp if result.get('mode')!=old.get('mode') else old.get('changed_at',stamp))
         self.memory['power_recommendation']=result
 
-    def background_plan(self,now,room,floor,outside,fire,weather,settings,signature):
-        policy=planning_policy(settings)
+    def plan_input_key(self,settings,signature):
         schedule_key=signature[:2]+signature[3:] if isinstance(signature,(tuple,list)) and len(signature)==5 else signature
-        key=(self.model,policy,schedule_key,self.raw('mode'),self.raw('armed'),self.planning_grid_state,getattr(self,'_supply_recovered_at',None))
+        budget=settings.get('cycle_energy_budget') or {}
+        budget_policy=tuple(budget.get(k) for k in ('start','end','initial_kwh'))
+        policy=planning_policy(settings)
+        # Meter progress affects the next cost calculation. It does not revoke
+        # a safe session or invalidate every in-flight job while heat is active.
+        policy.pop('budget_multiplier')
+        return (dict(self.model),policy,schedule_key,self.raw('mode'),self.raw('armed'),
+                bool(self.cfg.get('allow_actuation')),self.planning_grid_state,
+                getattr(self,'_supply_recovered_at',None),budget_policy,settings.get('monthly_budget'),
+                self.cfg.get('return_limit'))
+
+    def invalidate_plan_execution(self):
+        self.memory['planned_heat_segments']=[]
+        self.memory.pop('planned_adaptive_night',None)
+        self.memory.pop('planned_day_insurance',None)
+        if getattr(self,'decision_context',None):
+            self.decision_context.update(forecast=None,planned_demand=False,
+                                         adaptive_night_opportunity=False,adaptive_night_offer=None)
+
+    def background_plan(self,now,room,floor,outside,fire,weather,settings,signature):
+        key=(getattr(self,'_plan_revision',0),self.plan_input_key(settings,signature))
         args=(now,room,floor,outside,fire,self.model,weather,settings)
-        try:job=self.poll_calculation('plan',key,background_plan_worker,*args,power_kw=3.,previous=self.memory.get('plan_reference'))
-        except Exception:
+        previous=self.memory.get('plan_reference')
+        rejection=getattr(self,'calculation_rejections',{}).get('plan')
+        if getattr(self,'_planning_result',None)=='no_feasible_plan' or (rejection or {}).get('reason')=='replay_rejected':
+            previous=None
+        try:
+            job=self.poll_calculation('plan',key,background_plan_worker,*args,power_kw=3.,previous=previous)
+        except Exception as exc:
+            current=getattr(self,'calculation_rejections',{}).get('plan')
+            if current is rejection or (current or {}).get('reason')!='worker_error':
+                self.calculation_rejection('plan','worker_error',error_type=type(exc).__name__)
+            failure=self.calculation_rejections['plan']
+            self._planning_error=failure
+            self.log('Heating plan calculation failed: %s',failure,level='WARNING')
+            self.invalidate_plan_execution()
             self.next_compute=time.time()+300
-            raise
+            return None
         if job is None:return None
         worker=job['result'];issued=job['args'];stamp=now.timestamp()
-        if not isinstance(worker,dict) or worker.get('status') not in ('ready','replay_rejected'):
-            self.calculation_rejection('plan','worker_error',job_id=job['id'])
+        status=worker.get('status') if isinstance(worker,dict) else None
+        if (status not in ('ready','replay_rejected','no_feasible_plan') or
+                not isinstance(worker.get('forecast'),dict) or
+                not isinstance(worker['forecast'].get('curve'),list) or
+                status=='ready' and not isinstance(worker.get('reference'),dict)):
+            self.calculation_rejection('plan','invalid_inputs' if status=='invalid_inputs' else 'worker_error',job_id=job['id'],stage='result_contract')
+            self._planning_error=self.calculation_rejections['plan']
+            self.invalidate_plan_execution()
+            self.next_compute=time.time()+300
             return None
         fresh=worker['forecast']
         # The replay starts at the submitted measurements even when the
@@ -815,15 +853,19 @@ class HeatingClimate(HeatingRecovery,Hass):
             gain_at(now+timedelta(hours=h),issued[6],issued[7]))>=.1 for h in (0,3,12,18))
         if not small or changed_weather or changed_gain:
             self.calculation_rejection('plan','changed_inputs',job_id=job['id'])
-            self.poll_calculation('plan',key,background_plan_worker,*args,power_kw=3.,previous=self.memory.get('plan_reference'))
+            self.poll_calculation('plan',key,background_plan_worker,*args,power_kw=3.,previous=previous)
             return None
-        if worker.get('status')=='replay_rejected':
+        if status=='replay_rejected':
             self.calculation_rejection('plan','replay_rejected',job_id=job['id'])
-            self.poll_calculation('plan',key,background_plan_worker,*args,power_kw=3.,previous=self.memory.get('plan_reference'))
+            self._planning_error=self.calculation_rejections['plan']
+            self.invalidate_plan_execution()
+            self.next_compute=time.time()+300
             return None
-        fresh.update(calculation_started_at=job['at'],calculation_seconds=job['seconds'],
-                     stability_reason='План розраховано у фоні та перевірено за поточними вимірами')
+        fresh.update(calculation_started_at=job['at'],calculation_seconds=job['seconds'])
+        if status=='ready':
+            fresh['stability_reason']='План розраховано у фоні та перевірено за поточними вимірами'
         self.calculation_rejection('plan')
+        self._planning_error=None
         return fresh,worker['reference']
 
     def publish_equipment(self):
@@ -1727,6 +1769,7 @@ class HeatingClimate(HeatingRecovery,Hass):
                      outages=upcoming,known_until=outage_data.get("known_until"),
                      warning=outage_data['warning'])
         budget=self.val("monthly_budget",0)
+        settings['monthly_budget']=budget
         month_used=number(self.get_state(self.cfg["monthly_energy"]))
         if self.cfg.get('power_accounting_method')=='inlet':
             month=(self.memory.get('inlet_energy',{}).get('months') or {}).get(now.strftime('%Y-%m')) or {}
@@ -1940,8 +1983,12 @@ class HeatingClimate(HeatingRecovery,Hass):
         if manual_ending and not planned_now:committed_heat=False
         background=getattr(self,'runtime_ready',False) and callable(getattr(self,'submit_to_executor',None))
         ready=None
-        if background and not forecast_quality:
-            self.calculation_rejection('plan','missing_thermal_inputs')
+        input_key=self.plan_input_key(settings,signature) if forecast_quality and valid else None
+        if not hasattr(self,'_plan_input_key') or input_key!=self._plan_input_key:
+            self._plan_input_key=input_key
+            self._plan_revision=getattr(self,'_plan_revision',0)+1
+            self.invalidate_plan_execution()
+            self.next_compute=0
         if background and forecast_quality and valid:
             self.run_diagnostic('power_recommendation',self.update_power_recommendation,now,room,floor,outside,fire,usable_weather,settings,signature)
             if time.time()>=self.next_compute:
@@ -2000,6 +2047,9 @@ class HeatingClimate(HeatingRecovery,Hass):
                     'Заплановано нагрів' if demand else
                     'Розрахунок безпечного нагріву після відновлення живлення'
                     if settings.get('recovery_deficit') else 'Очікування за поточним планом')
+            failure=(getattr(self,'calculation_rejections',{}).get('plan') or {}).get('reason')
+            self._planning_status=('invalid_inputs' if input_key is None else failure or
+                ('pending' if control_attrs['calculation_pending'] else getattr(self,'_planning_result','unavailable')))
             self.publish_control_decision(action,reason,demand,thermostat,**control_attrs,
                 minimum_heat_commit=committed_heat,adaptive_night_opportunity=adaptive and demand)
             self.apply_action(action,False)
@@ -2020,9 +2070,14 @@ class HeatingClimate(HeatingRecovery,Hass):
         if forecast_quality and valid:
             forecast,reference=ready if background else stable_plan(now,room,floor,outside,fire,self.model,usable_weather,settings,
                           power_kw=3.0,previous=self.memory.get('plan_reference'))
+            self._planning_result=forecast.get('planning_status','ready')
+            self._planning_status=self._planning_result
+            executable=self._planning_result=='ready'
+            if not executable:
+                plan_execution_state='no_feasible_plan'
             forecast['issued_at']=time.time()
             self.run_diagnostic('temperature_history',self.observe_temperature_history,now,settings,room,power,
-                                source=='Вітальня' and room is not None,forecast)
+                                source=='Вітальня' and room is not None,forecast if executable else None)
             if not background:self.run_diagnostic('power_recommendation',self.update_power_recommendation,now,room,floor,outside,fire,usable_weather,settings,signature)
             forecast['cycle_energy']=self.run_diagnostic('cycle_projection',self.cycle_budget,now,forecast,dict(weather=usable_weather,
                 grid={k:outage_data.get(k) for k in ('mode','valid','outages')},
@@ -2030,19 +2085,21 @@ class HeatingClimate(HeatingRecovery,Hass):
                     gain={k:((settings.get('environment') or {}).get('solar') or {}).get(k) for k in ('coefficient','validated','observed_gain')}),
                 power=dict(physical_mode=profile.get('physical_mode'),equipment_version=settings.get('equipment_version'),bands=[{k:b.get(k) for k in ('return_min','return_max','measured_kw')} for b in profile.get('bands',[])],anchor=anchor),
                 manual=dict(mode=self.raw('mode'),armed=self.raw('armed')),
-                fallback=bool(self.memory.get('temporary_fallback')),model=self.model),default={})
+                fallback=bool(self.memory.get('temporary_fallback')),model=self.model),default={}) if executable else {}
             forecast['stress_scenarios']=self.run_diagnostic('stress_scenarios',stress_scenarios,
                 now,room,floor,outside,fire,self.model,usable_weather,settings,forecast,
-                default=[dict(name='unavailable',available=False,hypothetical=True)])
+                default=[dict(name='unavailable',available=False,hypothetical=True)]) if executable else []
             snapshot=self.remember_plan_inputs(now,room,floor,outside,fire,usable_weather,settings,forecast,previous_reference)
-            self.memory['plan_reference']=reference
+            if executable:
+                self._last_plan_success=now.timestamp()
+                self.memory['plan_reference']=reference
             self.memory['plan_execution']=dict(plan_id=forecast.get('plan_id'),calculated_at=now.timestamp(),status=plan_execution_state)
             panel_forecast=forecast_for_panel(forecast)
             advisory_settings=settings
             long_outlook=self.run_diagnostic('advisory_48h',advisory_outlook_48,
                 now,room,floor,outside,fire,self.model,usable_weather,advisory_settings,forecast,
                 default=dict(status='unavailable',reason='projection_failed',curve=[]))
-            if source=='Вітальня' and room_check['status'] not in ('pending','room_source_disagreement') and hasattr(self,'remember_advisory_outlook'):
+            if executable and source=='Вітальня' and room_check['status'] not in ('pending','room_source_disagreement') and hasattr(self,'remember_advisory_outlook'):
                 self.run_diagnostic('advisory_validation_issue',self.remember_advisory_outlook,now,long_outlook)
             self.publish('sensor.heating_forecast_outlook','Прогноз температури',
                 advisory_48h=long_outlook,**forecast_outlook_for_panel(forecast,now,settings))
@@ -2069,6 +2126,7 @@ class HeatingClimate(HeatingRecovery,Hass):
                          external_heat=((settings.get('environment') or {}).get('solar') or {}).get('observed_gain',0.),
                          uncertainty='Точність знижена; обережне планування' if environment_quality['degraded'] else 'Оцінка; калібрування триває',
                          created_at=now.isoformat(),execution_state=plan_execution_state,outage_shifted=forecast["outage_shifted"],
+                         strategy=settings['strategy'],policy_revision=self._plan_revision,planning_status=self._planning_status,
                          plan_stable=forecast['plan_stable'],stability_reason=forecast['stability_reason'],
                          outage_preheat=forecast["outage_preheat"],outside_minutes=forecast["outside_minutes"],
                          comfort_shortfall=forecast["comfort_shortfall"],outage_status=forecast["outage_status"],
@@ -2096,7 +2154,7 @@ class HeatingClimate(HeatingRecovery,Hass):
                          power_prior_kw=3.,power_estimate_provisional=True,
                          actual_session_kwh=self.actual_session_energy(),session_energy_estimated=self.cfg.get('power_accounting_method')=='inlet')
             one_hour=next((r for r in forecast["curve"] if r["ts"]>=time.time()+3500),None)
-            if one_hour and not manual_requested:
+            if executable and one_hour and not manual_requested:
                 expected_energy=sum(r["kwh"] for r in forecast["curve"][:2])
                 self.memory.setdefault("predictions",[]).append({**one_hour,"version":self.model["version"],
                     "start_energy":self.val("energy"),"expected_energy":expected_energy})
@@ -2109,6 +2167,7 @@ class HeatingClimate(HeatingRecovery,Hass):
                         self.memory['predictions'][-1].update(learning_attempt_id=candidate['attempt_id'],
                                                             candidate_temperature=point['temperature'])
         else:
+            self._planning_status="invalid_inputs"
             self.publish("sensor.heating_forecast","unavailable",friendly_name="Клімат — мінімум прогнозу",curve=[],
                          reason="Недостатньо актуальних даних або некоректні межі",planning_policy_version=4,created_at=now.isoformat())
         planned_heat=bool(forecast and any(s['start']<=now.timestamp()<s['end'] for s in forecast['heat_segments']))
@@ -2148,6 +2207,7 @@ class HeatingClimate(HeatingRecovery,Hass):
                 "Мінімальний сеанс — утримуємо 10 хв" if committed_heat and demand and not planned_heat else
                 "Завчасний нагрів перед відключенням 3.1" if demand and preheat else
                 "Ранковий підігрів підлоги" if demand and morning_comfort else
+                'Пошук не знайшов допустимого плану' if not demand and self._planning_status=='no_feasible_plan' else
                 reserve['impossibility_reason'] if not demand and reserve.get('impossibility_reason') else
                 'Запас до наступного вікна умовний: недостатньо перевірених даних' if not demand and reserve.get('reserve_sufficient') is None and reserve else
                 "Нагрів не потрібен / запас тепла" if peak is not None and peak>=target and room>=lower and not demand else
@@ -2163,7 +2223,7 @@ class HeatingClimate(HeatingRecovery,Hass):
                      upper_risk_peak=round(upper_peak,2) if upper_peak is not None else None,
                      room_source_check=room_check['status'],primary_entity=self.cfg.get('room'))
         if forecast:self.memory['plan_execution'].update(
-            status='advisory' if action in ('observe','release') else 'fallback' if action=='fallback' else 'intended',
+            status='no_feasible_plan' if self._planning_status=='no_feasible_plan' else 'advisory' if action in ('observe','release') else 'fallback' if action=='fallback' else 'intended',
             intended_action=action)
         self.publish_control_decision(action,reason,demand,thermostat,**control_attrs,
                      outage_preheat=preheat,outage_shifted=bool(forecast and forecast["outage_shifted"]),
@@ -2203,7 +2263,7 @@ class HeatingClimate(HeatingRecovery,Hass):
         if snapshot is None:
             snapshot=self.remember_plan_inputs(now,room,floor,outside,fire,usable_weather,settings,forecast,previous_reference)
         self.decision_event('full_recompute',force=True,snapshot=snapshot)
-        if forecast:
+        if forecast and executable:
             self.run_diagnostic('forecast_validation',self.validate_reserve_predictions,now,room,power,quality and source=='Вітальня',forecast,
                                              measurements=dict(floor=floor,outside=outside,fire=measured_fire))
         self.apply_action(action,once)
