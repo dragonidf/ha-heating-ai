@@ -657,7 +657,7 @@ def _plan(now, room, floor, outside, fire_delta, model, forecast, settings, powe
     def rank(value):
         excess=max(0.,value[11]-budget['remaining_kwh']) if budget else 0.
         if prefer_night:
-            return (round(value[8],5),round(value[16],4),round(excess,4),value[0])
+            return (round(excess,4),round(value[8],2),round(value[16],4),value[0])
         return (round(value[8],5),round(excess,4),value[0]) if cycle_policy or settings.get('recovery_deficit') else (value[0],)
     night_target=max(settings["lower"], settings["target"]-.5)
     profile=settings.get('modulation_profile')
@@ -726,7 +726,7 @@ def _plan(now, room, floor, outside, fire_delta, model, forecast, settings, powe
             minutes=tm.hour*60+tm.minute
             values=(stamp,elapsed_minutes,out,gains,limit_low,limit_high,desired,middle,
                     morning,evening,morning_bucket,fire_gain,fire_upper_gain,in_window(tm,settings["start"],settings["end"]),
-                    (420-minutes)%1440)
+                    (420-minutes)%1440,max(0.,((1380-minutes)%1440-tm.second/60)/60) if prefer_night else 0.)
             time_inputs[key]=values
         return values
 
@@ -797,10 +797,23 @@ def _plan(now, room, floor, outside, fire_delta, model, forecast, settings, powe
                                     (deadline,finish,deadline_inputs,end_stamp))
                     for tm,end,values,stop_stamp in pieces:
                         (stamp,elapsed_minutes,out,gains,limit_low,limit_high,desired,middle,
-                         morning,evening,morning_bucket,fire_gain,fire_upper_gain,inside,until_morning)=values
+                         morning,evening,morning_bucket,fire_gain,fire_upper_gain,inside,until_morning,until_night)=values
                         dt=(stop_stamp-stamp)/3600
                         reserved_here=reserved_exact and reserved_exact[0]<=tm and end<=reserved_exact[1]
                         active = (heat or reserved_here) and masks[j]
+                        if active and prefer_night and not inside and until_night<.25 and command!='heat':
+                            # Starting minutes before an available night yields
+                            # little room heat within the daytime period.
+                            night_start=stamp+until_night*3600
+                            if not blocked(night_start,night_start+600,outages):
+                                active=False
+                        if active and prefer_night and not inside and nr>limit_low+.01:
+                            # Judge daytime heat against the nearby lower limit.
+                            # It cannot accumulate heat for a deficit after the
+                            # next night starts. The floor response bounds lead time.
+                            lead=min(until_night,settings.get('_day_lead_hours',1.))
+                            coast_room,_=integrate(nr,nf,out,0.,fire_gain,lead,gains[0])
+                            active=coast_room<limit_low+.01
                         # Reject new short pulses near the hard cut; continued
                         # heating may finish normally until the safe boundary.
                         if active:
@@ -877,7 +890,8 @@ def _plan(now, room, floor, outside, fire_delta, model, forecast, settings, powe
                 if unsafe:
                     rejections['upper_temperature']+=1
                     continue
-                if energy_limit is not None and energy+used>energy_limit+.001:
+                if ((energy_limit is not None and energy+used>energy_limit+.001) or
+                    prefer_night and budget and cycle_used+cycle_added>budget['remaining_kwh']+.001):
                     rejections['energy_limit']+=1
                     continue
                 if used and other_block:
@@ -981,6 +995,8 @@ def plan(now, room, floor, outside, fire_delta, model, forecast, settings, power
     priority=bool(settings.get('split_comfort') and 'night_target' in settings)
     horizon=max(24.,math.ceil((context['assessment_until']-now.timestamp())/1800)/2) if priority and context else 24.
     settings['_reserve_context']=context
+    if prefer_night and context:
+        settings['_day_lead_hours']=context['response_delay_minutes']/60
     settings['_reserve_margin']=uncertainty_reserve(settings,horizon) or 0.
     settings['_reserve_needed']=bool(context and coast_reserve_needed(now,room,floor,outside,fire_delta,model,forecast,settings,context,power_kw))
 
@@ -1056,7 +1072,7 @@ def plan(now, room, floor, outside, fire_delta, model, forecast, settings, power
             return night
         deficits=(assisted['initial_deficit_degree_hours'],assisted['alternative_deficit_degree_hours'])
         best=min(value for value in deficits if value is not None)
-        return assisted if best<night['initial_deficit_degree_hours']-.00001 else night
+        return assisted if best<night['initial_deficit_degree_hours']-.01 else night
     ordinary = scheduled_search()
     result = scheduled_search(outages=outages) if outages else ordinary
     if result is None:
