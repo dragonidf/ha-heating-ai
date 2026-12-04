@@ -137,6 +137,32 @@ class TemperatureComparisonTests(unittest.TestCase):
         self.assertIsNone(app.history_queued)
 
 
+    def test_diagnostics_snapshot_only_rollback_stages(self):
+        class ValidationRows(list):
+            copies=0
+            def __iter__(self):
+                self.copies+=1
+                return super().__iter__()
+
+        app=HeatingRecovery()
+        app.record_failure=lambda *args:None
+        app.reject_validation=lambda *args:None
+        app.now=lambda:datetime.fromtimestamp(self.end,timezone.utc)
+        for stage in ('history', 'forecast_validation', 'peak_validation'):
+            with self.subTest(stage=stage):
+                reserve=ValidationRows([1]);forecast=ValidationRows([2])
+                app.memory=dict(reserve_errors=reserve,forecast_validation=forecast,
+                                reserve_predictions=[3])
+                def fail():
+                    reserve.append(0);forecast.clear()
+                    raise ValueError('diagnostic')
+                self.assertEqual(app.run_diagnostic(stage,fail,default='fallback'),'fallback')
+                rollback=stage!='history'
+                self.assertEqual((reserve.copies,forecast.copies),(int(rollback),int(rollback)))
+                self.assertEqual(app.memory['reserve_errors'],[1] if rollback else [1,0])
+                self.assertEqual(app.memory['forecast_validation'],[2] if rollback else [])
+                self.assertEqual(app.memory['reserve_predictions'],[] if stage=='forecast_validation' else [3])
+
     def test_history_timeout_publishes_bounded_human_error_and_ignores_late_result(self):
         app=HeatingRecovery();app.memory={};app.history_loading=True
         app.history_loading_id='slow';app.history_loading_start=self.start;app.history_loading_end=self.end

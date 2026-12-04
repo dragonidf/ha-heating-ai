@@ -61,6 +61,20 @@ class TickStateSnapshotTests(unittest.TestCase):
         self.assertEqual(app.get_state('sensor.heating_controller'),'Тимчасовий auto')
         self.assertEqual(len(calls),2)
 
+    def test_publish_compares_without_copying_previous_state(self):
+        app=self.app();calls=[];app.set_state=lambda entity,**kwargs:calls.append(kwargs)
+        entity='sensor.heating_controller';details={'rows':[1]}
+        app.publish(entity,'on',details=details)
+        with patch('heating_climate.deepcopy',side_effect=AssertionError('Unnecessary previous-state copy')):
+            app.publish(entity,'on',details=details)
+        self.assertEqual(len(calls),1)
+        details['rows'].append(2)
+        self.assertEqual(app.get_state(entity,attribute='details'),{'rows':[1]})
+        row=app.get_state(entity,attribute='all');row['attributes']['details']['rows'].clear()
+        app.publish(entity,'on',details=details)
+        self.assertEqual(len(calls),2)
+        self.assertEqual(app.get_state(entity,attribute='details'),details)
+
     def test_dispatch_refresh_observes_newly_disabled_permissions(self):
         app=fallback.FallbackRecoveryTests().app();app._tick_read_local=local();app._tick_read_local.states={}
         calls=[]
