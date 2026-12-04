@@ -1,6 +1,9 @@
 import copy
 import json
 import unittest
+from datetime import datetime, timezone
+from threading import RLock
+from unittest.mock import Mock
 import heating_recovery as recovery
 import tempfile
 import heating_ui
@@ -9,12 +12,55 @@ import heating_ui
 class HistoryTransportTests(unittest.TestCase):
     def test_old_open_panel_gets_a_bounded_refresh_explanation_instead_of_silence(self):
         app=recovery.HeatingRecovery();app.memory={};app.history_protocol=1
-        app.history_comparison=dict(start=1,end=2,actual=[dict(ts=i,temperature=21.) for i in range(9000)],cycles=[])
         published=[];app.publish=lambda entity,state,**attrs:published.append(attrs)
-        app.publish_plan_history();result=published[-1]['comparison']
+        app.plan_history_loaded(dict(result=dict(request_id='old',start=1,end=2,
+            actual=[dict(ts=i,temperature=21.) for i in range(9000)],cycles=[])))
+        result=published[-1]['comparison']
         self.assertEqual(result['actual'],[]);self.assertEqual(result['cycles'],[])
         self.assertTrue(result['requires_panel_reload']);self.assertIn('Оновіть панель',result['error'])
         self.assertLess(len(json.dumps(published[-1]).encode()),8192)
+
+    def test_ttl_maintenance_preserves_exact_boundary_and_releases_expired_results(self):
+        app=recovery.HeatingRecovery();app.memory={};app.history_protocol=2
+        app.history_request_lock=RLock()
+        app.now=lambda:datetime.fromtimestamp(1000,timezone.utc)
+        app.publish=Mock()
+        app.history_results={
+            'expired':dict(at=399,start=1,end=2,items=[]),
+            'boundary':dict(at=400,start=1,end=2,items=[]),
+        }
+        app.expire_history_results()
+        self.assertEqual(list(app.history_results),['boundary'])
+        request=dict(request_id='page',start=1,end=2,protocol=2)
+        app.plan_history_requested('history',dict(request,result_id='expired'))
+        app.publish.assert_not_called()
+        app.plan_history_requested('history',dict(request,result_id='boundary'))
+        self.assertEqual(app.publish.call_args.kwargs['result_id'],'boundary')
+        app.now=lambda:datetime.fromtimestamp(1001,timezone.utc)
+        app.expire_history_results()
+        self.assertEqual(app.history_results,{})
+
+    def test_summary_retains_counts_without_holding_paginated_rows(self):
+        app=recovery.HeatingRecovery();app.memory={};app.history_protocol=2
+        app.now=lambda:datetime.fromtimestamp(1000,timezone.utc)
+        app.publish=Mock()
+        result=dict(request_id='load',start=1,end=2,warnings=['coverage'],
+            actual=[dict(ts=i,temperature=21.) for i in range(130)],
+            cycles=[dict(cycle_id='night',forecast=dict(curve=[dict(ts=2,temperature=None)]))],
+            markers=[dict(ts=2)],energy_cycles=[dict(cycle_id='night',plan_reviews=[dict(at=2)])])
+        app.plan_history_loaded(dict(result=result))
+        first=app.publish.call_args_list[0].kwargs
+        summary=app.publish.call_args.kwargs['comparison']
+        self.assertEqual(summary,dict(start=1,end=2,actual_count=130,cycle_count=1,
+                                      warnings=['coverage'],error=None))
+        self.assertEqual(app.history_comparison,summary)
+        rows=list(first['items']);offset=first['next_offset']
+        while offset is not None:
+            app.plan_history_requested('history',dict(request_id='load',start=1,end=2,
+                protocol=2,result_id=first['result_id'],offset=offset))
+            page=app.publish.call_args.kwargs
+            rows.extend(page['items']);offset=page['next_offset']
+        self.assertEqual(rows,recovery.wire_values(recovery.comparison_items(result)))
 
     def test_cycle_reviews_are_paginated_separately_from_the_cycle_totals(self):
         cycle=dict(cycle_id='night',start=100,end=200,observed_kwh=12.,plan_reviews=[dict(at=i,reason='Оновлення '*100) for i in range(32)])

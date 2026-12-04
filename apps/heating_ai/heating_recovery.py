@@ -22,6 +22,7 @@ from heating_outages import schedule,blocked,operational_schedule
 from heating_fallback import estimated_power
 
 CALCULATION_TIMEOUT_SECONDS=60
+HISTORY_RESULT_TTL_SECONDS=600
 
 def wire_values(value):
     if isinstance(value,dict):return {k:wire_values(v) for k,v in value.items()}
@@ -337,12 +338,15 @@ class HeatingRecovery:
 
     def run_diagnostic(self,stage,callback,*args,default=None,**kwargs):
         started=time.monotonic()
-        completed={k:list(self.memory[k]) if isinstance(self.memory.get(k),list) else [] for k in ('reserve_errors','forecast_validation')}
+        restores_validation=stage in ('forecast_validation','peak_validation')
+        if restores_validation:
+            completed={k:list(self.memory[k]) if isinstance(self.memory.get(k),list) else []
+                       for k in ('reserve_errors','forecast_validation')}
         try:
             result=callback(*args,**kwargs)
         except Exception as exc:
             self.record_failure(stage,exc)
-            if stage in ('forecast_validation','peak_validation'):
+            if restores_validation:
                 self.memory.update(completed)
             if stage=='forecast_validation':
                 self.reject_validation('diagnostic_exception',self.memory.get('reserve_predictions'),self.now().timestamp())
@@ -1212,6 +1216,27 @@ class HeatingRecovery:
                 actual.append(dict(ts=stamp,temperature=room if quality else None))
         self.memory['temperature_history']={k:v for k,v in history.items() if v['started_at']>stamp-30*86400}
 
+    @staticmethod
+    def summarize_history_comparison(result):
+        summary={k:result.get(k) for k in ('start','end','warnings','error')}
+        summary.update(actual_count=len(result.get('actual',[])),cycle_count=len(result.get('cycles',[])))
+        if 'error_code' in result:summary['error_code']=result['error_code']
+        return summary
+
+    def expire_history_results(self):
+        if not getattr(self,'history_results',None):return
+        # A history callback may be publishing a page. Leave cleanup to the
+        # next tick if taking the history lock would delay the controller.
+        lock=self.history_request_lock
+        if not lock.acquire(blocking=False):return
+        try:
+            stamp=self.now().timestamp()
+            cache=self.history_results
+            for key in tuple(cache):
+                if stamp-cache[key]['at']>HISTORY_RESULT_TTL_SECONDS:del cache[key]
+        finally:
+            lock.release()
+
     def publish_plan_history(self,cycle_id=None,request_id=None,source=None):
         history=({k:v for k,v in source.items() if k!='__energy_cycles'} if source is not None else self.memory.get('temperature_history') or {})
         energy=source.get('__energy_cycles',{}) if source is not None else self.memory.get('cycle_energy') or {}
@@ -1227,8 +1252,8 @@ class HeatingRecovery:
             if value is False:return 'false'
             return '0' if isinstance(value,(int,float)) and value==0 else value
         comparison=getattr(self,'history_comparison',None)
-        summary=({k:comparison.get(k) for k in ('start','end','warnings','error')} if comparison else None)
-        if summary is not None:summary.update(actual_count=len(comparison.get('actual',[])),cycle_count=len(comparison.get('cycles',[])))
+        summary=({k:comparison[k] for k in ('start','end','warnings','error','actual_count','cycle_count')}
+                 if comparison else None)
         if summary is not None and getattr(self,'history_protocol',1)!=2:
             summary.update(actual=[],cycles=[],requires_panel_reload=True,
                 error='Оновіть панель Heating AI після встановлення оновлення, щоб завантажити історію.')
@@ -1261,14 +1286,14 @@ class HeatingRecovery:
             if data.get('protocol')==2 and data.get('result_id'):
                 if not isinstance(data['result_id'],str) or len(data['result_id'])>128:return
                 cached=(getattr(self,'history_results',{}) or {}).get(data['result_id'])
-                if not cached or cached['start']!=start or cached['end']!=end or now-cached['at']>600:return
+                if not cached or cached['start']!=start or cached['end']!=end or now-cached['at']>HISTORY_RESULT_TTL_SECONDS:return
                 try:page=comparison_page(cached['items'],data.get('offset',0),data['request_id'],data['result_id'],start,end,compact=data.get('compact') is True)
                 except ValueError:return
                 self.publish('sensor.heating_history_page','Історія · сторінка',**wire_values(page))
                 return
             if data.get('protocol')==2 and not data.get('refresh'):
                 cached=next(((key,value) for key,value in (getattr(self,'history_results',{}) or {}).items()
-                    if value['start']==start and value['end']==end and now-value['at']<=600),None)
+                    if value['start']==start and value['end']==end and now-value['at']<=HISTORY_RESULT_TTL_SECONDS),None)
                 if cached:
                     key,value=cached
                     page=comparison_page(value['items'],0,data['request_id'],key,start,end,compact=data.get('compact') is True)
@@ -1324,7 +1349,7 @@ class HeatingRecovery:
                         actual=[],cycles=[],markers=[],energy_cycles=[],
                         error='Історія не відповіла вчасно. Повторіть завантаження.',
                         error_code='history_timeout',request_id=request_id)
-            self.history_comparison=result
+            self.history_comparison=self.summarize_history_comparison(result)
             self.publish('sensor.heating_history_page','Історія · сторінка',
                          **wire_values(comparison_page(comparison_items(result),0,request_id,
                                                        uuid4().hex,result['start'],result['end'],
@@ -1346,10 +1371,10 @@ class HeatingRecovery:
             try:self.cancel_timer(handle)
             except (AttributeError,TypeError):pass
         if isinstance(result,dict):
-            self.history_comparison=result
+            self.history_comparison=self.summarize_history_comparison(result)
             if getattr(self,'history_protocol',1)==2 and 'start' in result and 'end' in result:
                 cache=getattr(self,'history_results',{});stamp=self.now().timestamp()
-                cache={k:v for k,v in cache.items() if stamp-v['at']<=600}
+                cache={k:v for k,v in cache.items() if stamp-v['at']<=HISTORY_RESULT_TTL_SECONDS}
                 while len(cache)>=4:cache.pop(next(iter(cache)))
                 result_id=uuid4().hex
                 cache[result_id]=dict(at=stamp,start=result['start'],end=result['end'],items=comparison_items(result))

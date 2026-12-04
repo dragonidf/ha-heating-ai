@@ -4,7 +4,7 @@ import json
 import tempfile
 from pathlib import Path
 import unittest
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from unittest.mock import patch
 from zoneinfo import ZoneInfo
 import test_plan_accountability as accountability
@@ -238,10 +238,11 @@ class QATruthfulnessTests(unittest.TestCase):
         self.assertEqual(attrs['last_request_id'],'saved')
 
     def test_history_summary_does_not_publish_a_month_of_points(self):
-        app=HeatingRecovery();app.memory={};app.history_comparison=dict(start=1,end=2,
-            actual=[dict(ts=i,temperature=21.) for i in range(9000)],cycles=[])
+        app=HeatingRecovery();app.memory={};app.history_protocol=2
+        app.now=lambda:datetime.fromtimestamp(1000,timezone.utc)
         sent=[];app.publish=lambda entity,state,**attrs:sent.append(attrs)
-        app.publish_plan_history()
+        app.plan_history_loaded(dict(result=dict(request_id='loaded',start=1,end=2,
+            actual=[dict(ts=i,temperature=21.) for i in range(9000)],cycles=[])))
         self.assertLess(len(json.dumps(sent[-1]).encode()),8192)
         self.assertEqual(sent[-1]['comparison']['actual_count'],9000)
 

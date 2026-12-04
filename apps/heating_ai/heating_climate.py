@@ -465,7 +465,7 @@ class HeatingClimate(HeatingRecovery,Hass):
             self.cache_published_state(entity,state,attributes);return
         try:
             digest=hashlib.sha256(json.dumps([state,attributes],sort_keys=True,separators=(',',':'),allow_nan=False).encode()).hexdigest()[:20]
-            existing=self.get_state(entity,attribute='all') or {}
+            existing=self.get_state(entity,attribute='all',copy=False) or {}
             if not isinstance(existing,dict):existing={}
             if existing.get('state')==state and (existing.get('attributes') or {}).get('data_digest')==digest:return
             attributes['data_digest']=digest
@@ -1581,6 +1581,7 @@ class HeatingClimate(HeatingRecovery,Hass):
                 self._tick_read_local.hits=0;self.state_snapshot_seconds=0.
                 self.refresh_tick_snapshot()
             self.tick_inner()
+            self.expire_history_results()
             self.control_tick_seconds=time.monotonic()-started
             self.memory['last_successful_tick']=self.now().isoformat()
             incident=self.memory.get('control_incident')
