@@ -20,11 +20,14 @@ class CalculationProcessTest(unittest.TestCase):
             package = Path(directory) / "worker_fixture"
             engine = package / "native_engine"
             engine.mkdir(parents=True)
-            (package / "__init__.py").write_text("")
             (engine / "__init__.py").write_text("")
-            shutil.copy(ROOT / "custom_components/heating_ai_legacy/calculation_worker.py", package)
+            source = ROOT / "custom_components/heating_ai_legacy"
+            for name in ("__init__.py", "const.py", "calculation_worker.py"):
+                shutil.copy(source / name, package)
             (engine / "heating_stability.py").write_text(
-                "import os\n"
+                "import os, sys\n"
+                "assert not any(name == 'homeassistant' or name.startswith('homeassistant.') "
+                "for name in sys.modules), 'numerical worker imported Home Assistant'\n"
                 "def background_plan_worker(*inputs, **options):\n"
                 "    if not inputs: raise ValueError('invalid numerical input')\n"
                 "    return dict(status='ready', forecast=dict(inputs=inputs), reference=dict(options=options))\n"

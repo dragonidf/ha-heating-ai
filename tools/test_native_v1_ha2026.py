@@ -29,6 +29,7 @@ def row(state, attributes=None, *, age_seconds=0):
 async def lifecycle(readings, directory) -> None:
     """Exercise HA 2026.11 native panel lifecycle without production or writes."""
     from unittest.mock import AsyncMock, Mock, patch
+    from homeassistant.components import frontend, panel_custom
     from custom_components import heating_ai_legacy as component
     from custom_components.heating_ai_legacy.native_runtime import V1ShadowCoordinator
 
@@ -69,8 +70,8 @@ async def lifecycle(readings, directory) -> None:
     )
     with (
         patch.object(V1ShadowCoordinator, "async_config_entry_first_refresh", first_refresh),
-        patch.object(component.panel_custom, "async_register_panel", new_callable=AsyncMock) as panel,
-        patch.object(component.frontend, "async_remove_panel") as removed,
+        patch.object(panel_custom, "async_register_panel", new_callable=AsyncMock) as panel,
+        patch.object(frontend, "async_remove_panel") as removed,
         patch("custom_components.heating_ai_legacy.native_api.websocket_api.async_register_command") as api,
     ):
         assert await component.async_setup_entry(hass, entry)
