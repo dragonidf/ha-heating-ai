@@ -6,23 +6,13 @@ automations or physical command transport.
 """
 from __future__ import annotations
 
-import asyncio
-from hashlib import sha256
-from pathlib import Path
-
-from homeassistant.components import frontend, panel_custom
-from homeassistant.components.http.server import StaticPathConfig
-from homeassistant.components.weather.const import DATA_COMPONENT as WEATHER_ENTITIES
-from homeassistant.config_entries import ConfigEntry
-from homeassistant.exceptions import ConfigEntryNotReady
-from homeassistant.core import HomeAssistant
+from typing import TYPE_CHECKING
 
 from .const import DOMAIN, PLATFORMS, SOURCE_UI
-from .native_runtime import V1ShadowCoordinator
-from .native_api import register as register_preview_api
-from .native_persistence import bootstrap
-from .native_model import load as load_model_checkpoint
-from .native_floor import load as load_floor_checkpoint
+
+if TYPE_CHECKING:
+    from homeassistant.config_entries import ConfigEntry
+    from homeassistant.core import HomeAssistant
 
 
 async def _async_update_listener(hass: HomeAssistant, entry: ConfigEntry) -> None:
@@ -42,6 +32,23 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         return await async_setup_production(hass, entry)
     if entry.data.get("shadow") is not True:
         raise ValueError("V1 native physical commissioning is not implemented")
+    # Spawn imports this package to resolve calculation_worker. Load HA and
+    # the shadow coordinator only when Core actually sets up a shadow entry.
+    import asyncio
+    from hashlib import sha256
+    from pathlib import Path
+
+    from homeassistant.components import frontend, panel_custom
+    from homeassistant.components.http.server import StaticPathConfig
+    from homeassistant.components.weather.const import DATA_COMPONENT as WEATHER_ENTITIES
+    from homeassistant.exceptions import ConfigEntryNotReady
+
+    from .native_api import register as register_preview_api
+    from .native_floor import load as load_floor_checkpoint
+    from .native_model import load as load_model_checkpoint
+    from .native_persistence import bootstrap
+    from .native_runtime import V1ShadowCoordinator
+
     coordinator = V1ShadowCoordinator(
         hass, dict(room=entry.data["room"], outside=entry.data["outside"]), entry
     )
@@ -156,6 +163,8 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         await entry.runtime_data.close()
         hass.data.get(DOMAIN, {}).pop(entry.entry_id, None)
         return True
+    from homeassistant.components import frontend
+
     if not await hass.config_entries.async_unload_platforms(entry, PLATFORMS):
         return False
     frontend.async_remove_panel(hass, "heating-v1-preview", warn_if_unknown=False)
