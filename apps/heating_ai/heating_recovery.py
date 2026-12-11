@@ -705,6 +705,11 @@ class HeatingRecovery:
         errors=self.memory['reserve_errors'];results=self.memory['forecast_validation'];rejected=self.memory['forecast_validation_rejections']
         grid=self.grid_state();energy=number(self.val('energy'))
         inputs=measurements or {}
+        direct_kws=(getattr(self,'power_source',None)=='kws_phases'
+                    and getattr(self,'power_quality',None)=='measured')
+        counter=(self.memory.get('kws_energy') or {}) if direct_kws else {}
+        counter_at=number(counter.get('at'))
+        counter_reset=counter.get('reset_count',0)
         source_ok=(quality and power is not None and grid in ('on','off') and
                    not str(getattr(self,'power_source','balance') or 'unknown').startswith(('unknown','unavailable')) and
                    not estimated_power(getattr(self,'power_source','balance')) and
@@ -734,27 +739,57 @@ class HeatingRecovery:
                     observed['valid']=False
                 if observed['valid']:
                     before=number(observed.get('energy'))
-                    if energy is not None and before is not None and energy<before:
+                    measured_kws=direct_kws and observed.get('direct_kws') is True
+                    reset=(energy is not None and before is not None and energy<before) or (
+                        measured_kws and (counter.get('reset_candidate') or observed.get('counter_reset')!=counter_reset))
+                    if reset:
                         observed['valid']=False
+                        if measured_kws:
+                            prediction['valid']=False;prediction['timeline_valid']=False
                         if 'counter_reset' not in reasons:reasons.append('counter_reset')
                     else:
-                        kw=((energy-before)*3600/seconds if energy is not None and before is not None else
-                            (observed['power_kw']+power/1000)/2)
-                        if not 0<=kw<=10.5:
+                        phase_kw=(observed['power_kw']+power/1000)/2
+                        counter_kw=(energy-before)*3600/seconds if energy is not None and before is not None else None
+                        kw=phase_kw if measured_kws or counter_kw is None else counter_kw
+                        if measured_kws and counter_kw is not None and counter_kw>10.5:
+                            # The monotone ledger advances only on an accepted KWS report.
+                            # Use its reporting interval for plausibility, not control-tick cadence.
+                            previous_at=number(observed.get('counter_at'))
+                            batched=(counter_at is not None and previous_at is not None
+                                     and previous_at<counter_at<=stamp+5 and stamp-previous_at<=1800
+                                     and energy-before<=10.5*(counter_at-previous_at)/3600)
+                            # Do not grant additional control/reserve credit from advisory replay.
+                            prediction['valid']=False;prediction['timeline_valid']=False
+                            diagnostic='counter_batched' if batched else 'counter_jump'
+                            if diagnostic not in reasons:reasons.append(diagnostic)
+                            if not batched:observed['valid']=False
+                        if not 0<=kw<=10.5 or (measured_kws and
+                                not (0<=observed['power_kw']<=10.5 and 0<=power/1000<=10.5)):
                             observed['valid']=False;prediction['valid']=False;prediction['timeline_valid']=False
-                            if 'counter_jump' not in reasons:reasons.append('counter_jump')
-                        else:
+                            diagnostic='invalid_phase_power' if measured_kws else 'counter_jump'
+                            if diagnostic not in reasons:reasons.append(diagnostic)
+                        if observed['valid']:
                             observed['room'],observed['floor']=step(observed['room'],observed['floor'],
                                 (observed['outside']+inputs['outside'])/2,kw,
                                 (observed['fire']+inputs['fire'])/2,prediction['model'],seconds/3600)
                             observed['request_seconds']+=seconds if requested else 0.
                 observed.update(at=stamp,energy=energy,power_kw=power/1000 if power is not None else None,
                                 outside=inputs.get('outside'),fire=inputs.get('fire'))
+                if direct_kws or observed.get('direct_kws') is True:
+                    observed.update(direct_kws=direct_kws,counter_at=counter_at,counter_reset=counter_reset)
             if prediction['ts']<=stamp and stamp-prediction['ts']<=45 and room is not None:
                 start_energy=number(prediction.get('start_energy'))
                 expected=prediction.get('expected_energy',0.)
                 actual_energy=energy-start_energy if energy is not None and start_energy is not None and energy>=start_energy else None
                 matched=actual_energy is not None and abs(actual_energy-expected)<=max(.05,expected*.05)
+                if 'start_counter_at' in prediction or direct_kws:
+                    start_report=number(prediction.get('start_counter_at'))
+                    if (start_report is None or counter_at is None or not direct_kws
+                            or not -5<=prediction.get('start_at',stamp)-start_report<=45
+                            or not -5<=prediction['ts']-counter_at<=45
+                            or 'counter_reset' in reasons or 'counter_jump' in reasons):
+                        # Do not present a stale batch as energy measured at an exact boundary.
+                        actual_energy=None
                 if prediction['valid'] and matched:
                     errors.append(dict(hours=prediction['hours'],error=prediction['temperature']-room,
                         validated=True,at=stamp,model_version=self.model.get('version')))
@@ -819,6 +854,10 @@ class HeatingRecovery:
                         start_energy=self.val('energy'),expected_energy=sum(s.get('kwh',0.)*
                             max(0.,min(s['end'],point['ts'])-s['start'])/(s['end']-s['start'])
                             for s in segments if s['start']<point['ts'])))
+                    if direct_kws:
+                        pending[-1]['start_counter_at']=counter_at
+                        if observed is not None:
+                            observed.update(direct_kws=True,counter_at=counter_at,counter_reset=counter_reset)
 
     def validation_summary(self):
         groups={};stamp=self.now().timestamp()

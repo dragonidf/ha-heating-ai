@@ -229,6 +229,31 @@ class CirculationTests(unittest.TestCase):
         app.fan_tick('on',True)
         self.assertFalse(app.memory['fan_owned'])
 
+    def test_native_fan_error_is_never_formatted_by_worker_log(self):
+        class TranslatedError(Exception):
+            def __str__(self):
+                raise RuntimeError('translation requires event loop')
+        for request in (True,False):
+            with self.subTest(request=request):
+                app=self.app()
+                app.states['fan']='off' if request else 'on'
+                app.memory['fan_owned']=not request
+                messages=[]
+                app.log=lambda message,*args,**kw:messages.append(message % args)
+                def send(service,**data):
+                    app.calls.append((service,data))
+                    raise TranslatedError()
+                app.call_service=send
+                for stamp in (10000,10015,10030):
+                    with patch('heating_climate.time.time',return_value=stamp):
+                        app.fan_tick('on',request)
+                expected='fan/turn_on' if request else 'fan/turn_off'
+                self.assertEqual([c[0] for c in app.calls],[expected,expected])
+                self.assertEqual(app.memory['fan_owned'],not request)
+                self.assertEqual(len(messages),2)
+                self.assertIn('TranslatedError',messages[0])
+                self.assertIn('повторимо',app.published['sensor.heating_fan']['reason'])
+
     def test_owned_fan_keeps_ownership_until_stop_is_observed(self):
         app=self.app();app.memory['fan_owned']=True;app.states['fan']='on'
         app.fan_tick('on',False)

@@ -2112,6 +2112,7 @@ class HeatingClimate(HeatingRecovery,Hass):
                          actual_curve=[{"ts":r["ts"],"temperature":r["room"] if r.get('room_valid',r.get('quality')) else None} for r in self.samples[-1:]],
                          solar_nominal_curve=forecast.get('solar_nominal_curve',[]),
                          solar_nominal_assumption=forecast.get('solar_nominal_assumption'),
+                         solar_preview=forecast.get('solar_preview'),
                          public_projection_version=2,history_entity='sensor.heating_history_page',
                          cycle_energy=forecast['cycle_energy'],
                          stress_scenarios=forecast['stress_scenarios'],
@@ -2461,7 +2462,7 @@ class HeatingClimate(HeatingRecovery,Hass):
                 return True
             except Exception as exc:
                 # A fan error must not put an otherwise healthy boiler into native-auto recovery.
-                self.log('Circulation command failed: %s',exc,level='WARNING')
+                self.log('Circulation command %s failed: %s',service,type(exc).__name__,level='WARNING')
                 status['reason']='Вентилятор не прийняв команду; повторимо запит'
                 self.publish('sensor.heating_fan',status['reason'],**status)
                 return False
