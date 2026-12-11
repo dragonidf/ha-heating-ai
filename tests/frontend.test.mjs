@@ -4,6 +4,16 @@ globalThis.HTMLElement=class {};
 globalThis.customElements={get:()=>false,define:()=>{}};
 globalThis.window={};
 const {HeatingAIPanel,numeric,escapeHTML,isTrue,mergeSegments,chartLayout,normalizeHistory,activityIntervals,historyPaths,calendarMidnight}=await import('../frontend/heating-panel.js');
+test('solar preview labels a same-plan estimate and keeps stale results hidden',()=>{
+  const p=Object.create(HeatingAIPanel.prototype);
+  const forecast={solar_nominal_assumption:'provisional_weather_only_no_control_credit',
+    solar_preview:{peak_delta_c:.38}};
+  assert.match(p.solarForecastNote(forecast,false),/0,38 °C.*План котла не змінюється/);
+  assert.equal(p.solarForecastNote(forecast,true),'');
+  assert.equal(p.solarForecastNote({},false),'');
+  assert.match(p.solarLearningStatus({solar_learning:{eligible_windows:0}},{}),/0 придатних/);
+  assert.match(p.solarLearningStatus({solar_learning:{eligible_windows:3}},{}),/Вікон: 3.*не зараховано/);
+});
 test('forecast accuracy loads once per published revision and ignores expired responses',async()=>{
   const p=Object.create(HeatingAIPanel.prototype);
   let revision='1', calls=0, resolve;

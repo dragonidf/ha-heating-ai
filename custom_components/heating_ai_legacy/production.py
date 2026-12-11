@@ -584,6 +584,7 @@ class NativeController(HeatingClimate):
 
     def remember_plan_inputs(self, now, room, floor, outside, fire, weather, settings, forecast, previous):
         result = super().remember_plan_inputs(now,room,floor,outside,fire,weather,settings,forecast,previous)
+        issue=number(self.memory.get("weather_at"))
         if isinstance(forecast,dict) and learning.solar_nominal_settings(settings) is not None:
             try:
                 nominal=learning.project_solar_nominal(now,room,floor,outside,fire,weather,settings,forecast,self.model)
@@ -596,11 +597,19 @@ class NativeController(HeatingClimate):
             except (ValueError,TypeError,KeyError,ArithmeticError,MemoryError) as exc:
                 forecast["solar_nominal_assumption"]="unavailable_projection_failed"
                 self.log("Conditional solar outlook skipped: %s",type(exc).__name__,level="WARNING")
+        elif isinstance(forecast,dict):
+            try:
+                preview=learning.solar_preview(now,room,floor,outside,fire,weather,issue,settings,forecast,self.model)
+                if preview is not None:
+                    forecast["solar_nominal_assumption"]="provisional_weather_only_no_control_credit"
+                    forecast["solar_preview"]=preview
+            except (ValueError,TypeError,KeyError,ArithmeticError,MemoryError) as exc:
+                self.log("Provisional solar outlook skipped: %s",type(exc).__name__,level="WARNING")
         stamp = now.timestamp()
         if self._learning_current_ok and stamp-self._learning_last_issue>=10920:
             try:
                 snapshot = learning.freeze_forecast(now,room,floor,outside,fire,weather,
-                    number(self.memory.get("weather_at")),settings,forecast,self.model,None,self._learning_epoch)
+                    issue,settings,forecast,self.model,None,self._learning_epoch)
                 if snapshot:
                     self._learning_forecasts.append(snapshot)
                     self._learning_last_issue = stamp

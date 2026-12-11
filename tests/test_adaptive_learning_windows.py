@@ -654,6 +654,22 @@ class WindowsTest(unittest.TestCase):
             blocks.append(dict(ts=b,temperature=control[0],_fine=fine,heat_segments=heat))
         forecast=dict(curve=blocks,heat_segments=segments)
         original=deepcopy(forecast)
+        from heating_learning_windows import solar_preview
+        provisional=deepcopy(settings)
+        provisional["environment"]["solar"]={}
+        untouched=deepcopy(provisional)
+        bright=solar_preview(now,room,floor,5.,0.,weather,start-60,provisional,forecast,model)
+        partly=solar_preview(now,room,floor,5.,0.,[dict(r,condition="partlycloudy") for r in weather],
+                             start-60,provisional,forecast,model)
+        self.assertGreater(bright["peak_delta_c"],partly["peak_delta_c"])
+        self.assertGreater(partly["peak_delta_c"],0)
+        self.assertEqual(provisional,untouched)
+        self.assertEqual(forecast,original)
+        self.assertIsNone(solar_preview(now,room,floor,5.,0.,weather,start-10801,provisional,forecast,model))
+        self.assertIsNone(solar_preview(now,room,floor,5.,0.,[dict(r,cloud_coverage=100) for r in weather],
+                                        start-60,provisional,forecast,model))
+        self.assertIsNone(solar_preview(now,room,floor,5.,0.,weather,start-60,
+                                        {"environment":{"solar":{}}},forecast,model))
         self.assertIsNone(freeze_forecast(now,room,floor,5.,0.,weather,start-60,settings,
             forecast,model,None,"boot"))
         projection=project_solar_nominal(now,room,floor,5.,0.,weather,settings,forecast,model)
@@ -669,6 +685,20 @@ class WindowsTest(unittest.TestCase):
         self.assertEqual(snapshot["segments"],[[s["start"],s["end"],s["power_kw"]] for s in segments])
         bad=deepcopy(original);bad["curve"][0].pop("_fine")
         self.assertIsNone(project_solar_nominal(now,room,floor,5.,0.,weather,settings,bad,model))
+
+    def test_solar_reuses_physical_windows_across_thermal_updates_only(self):
+        from heating_learning_windows import solar_evidence
+        windows=[
+            dict(equipment=[21,19,"auto"],sun=.3,idle=600,start=0,end=600,day="2026-12-10"),
+            dict(equipment=[22,19,"auto"],sun=.4,idle=600,start=900,end=1500,day="2026-12-11"),
+            dict(equipment=[21,18,"auto"],sun=.4,idle=600,start=900,end=1500,day="2026-12-11"),
+            dict(equipment=[21,19,"fixed_6"],sun=.4,idle=600,start=900,end=1500,day="2026-12-11"),
+            dict(equipment=[22,19,"auto"],sun=.4,idle=0,start=1800,end=2400,day="2026-12-11"),
+        ]
+        report=solar_evidence(windows,[22,19,"auto"],DEFAULT_MODEL,0.)
+        self.assertEqual((report["eligible_windows"],report["eligible_days"]),(2,2))
+        self.assertEqual(report["identity"],[22,19,"auto"])
+        self.assertFalse(report["comfort_credit"])
 
     def test_solar_prospective_requires_new_issue_and_explicit_idle_evidence(self):
         from heating_learning_windows import solar_prospective_evidence,qualify_frozen

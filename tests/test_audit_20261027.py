@@ -116,6 +116,66 @@ class LongHorizonAuditTests(unittest.TestCase):
         measured=next(r for r in rows if r['kind']=='measured_inputs')
         self.assertTrue(measured['valid']);self.assertAlmostEqual(measured['error'],0.)
         self.assertEqual(app.memory['reserve_errors'],[])
+    def test_batched_kws_counter_keeps_phase_replay_but_not_reserve_credit(self):
+        for batch,accepted in ((1.88,True),(3.5,False)):
+            with self.subTest(batch=batch):
+                app=self.app()
+                app.power_source='kws_phases';app.power_quality='measured'
+                at=datetime(2026,12,11,1,52,32,tzinfo=ZoneInfo('Europe/Kyiv'))
+                start=at.timestamp()
+                ledger=dict(at=start,reset_count=0)
+                app.memory.update(last_command='heat',kws_energy=ledger)
+                energy=100.
+                app.val=lambda key:energy
+                room,floor=21.4,23.
+                forecast=dict(curve=[dict(ts=start+3600,temperature=21.4,
+                    heat_segments=[dict(start=start,end=start+3600,kwh=7.52)])])
+                app.validate_reserve_predictions(at,room,7520.,True,forecast,dict(floor=floor,outside=10.,fire=0.))
+                for seconds in range(30,3600+1,30):
+                    room,floor=step(room,floor,10.,7.52,0.,app.model,30/3600)
+                    if seconds%900==0:
+                        energy+=batch
+                        ledger['at']=start+seconds
+                    app.validate_reserve_predictions(at+timedelta(seconds=seconds),room,7520.,True,
+                        measurements=dict(floor=floor,outside=10.,fire=0.))
+                rows=app.memory['forecast_validation']
+                replay=[r for r in rows if r['kind']=='measured_inputs']
+                self.assertEqual(app.memory['reserve_errors'],[])
+                if accepted:
+                    self.assertEqual(len(replay),1)
+                    self.assertAlmostEqual(replay[0]['error'],0.)
+                    self.assertFalse(next(r for r in rows if r['kind']=='frozen_plan')['reserve_eligible'])
+                else:
+                    self.assertEqual(replay,[])
+                    self.assertEqual(app.memory['forecast_validation_rejections']['counter_jump'],1)
+
+    def test_kws_replay_reports_unknown_energy_when_endpoints_are_stale(self):
+        app=self.app();app.power_source='kws_phases';app.power_quality='measured'
+        at=datetime(2026,12,11,1,52,32,tzinfo=ZoneInfo('Europe/Kyiv'));start=at.timestamp()
+        app.memory.update(last_command='off',kws_energy=dict(at=start-120))
+        forecast=dict(curve=[dict(ts=start+3600,temperature=21.4,heat_segments=[])])
+        measurements=dict(floor=23.,outside=10.,fire=0.)
+        app.validate_reserve_predictions(at,21.4,0.,True,forecast,measurements)
+        for seconds in range(30,3600+1,30):
+            app.validate_reserve_predictions(at+timedelta(seconds=seconds),21.4,0.,True,measurements=measurements)
+        frozen=next(r for r in app.memory['forecast_validation'] if r['kind']=='frozen_plan')
+        self.assertIsNone(frozen['actual_kwh'])
+        self.assertIsNone(frozen['energy_error_kwh'])
+        self.assertTrue(any(r['kind']=='measured_inputs' for r in app.memory['forecast_validation']))
+
+    def test_kws_replay_drops_on_hardware_counter_reset_even_with_monotone_ledger(self):
+        app=self.app();app.power_source='kws_phases';app.power_quality='measured'
+        at=datetime(2026,12,11,1,52,32,tzinfo=ZoneInfo('Europe/Kyiv'));start=at.timestamp()
+        ledger=dict(at=start,reset_count=0)
+        app.memory.update(last_command='off',kws_energy=ledger)
+        forecast=dict(curve=[dict(ts=start+3600,temperature=21.4,heat_segments=[])])
+        measurements=dict(floor=23.,outside=10.,fire=0.)
+        app.validate_reserve_predictions(at,21.4,0.,True,forecast,measurements)
+        ledger.update(at=start+30,reset_count=1)
+        app.validate_reserve_predictions(at+timedelta(seconds=30),21.4,0.,True,measurements=measurements)
+        self.assertEqual(app.memory['reserve_predictions'],[])
+        self.assertEqual(app.memory['forecast_validation_rejections'],{'counter_reset':1})
+
     def test_modulation_zero_during_known_heat_request_does_not_drop_prediction(self):
         app=self.app();at=datetime(2026,10,27,0,tzinfo=ZoneInfo('Europe/Kiev'))
         app.memory['last_command']='heat'

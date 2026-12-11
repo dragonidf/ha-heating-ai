@@ -19,6 +19,7 @@ SCHEMA = 1
 MAX_BYTES = 512 * 1024
 RETENTION = 60 * 86400
 MAX_WEATHER_AGE = 3 * 3600
+SOLAR_COMMISSIONING_COEFFICIENT = .283
 REPORT_ALIGNMENT_SECONDS = 300
 IDENTITY = ("epoch", "source", "thermal_model_version", "equipment_version", "boiler_power_mode")
 BASE_FIT_FIELDS = ("floor_air", "room_loss")
@@ -965,13 +966,15 @@ def evaluate_windows(windows, model, equipment=None):
                 parameter_support=thermal_parameter_support(thermal,train,holdout,fields,blockers))
 
 
-def evaluate_solar(windows, model, commissioning=.283):
+def evaluate_solar(windows, model, commissioning=SOLAR_COMMISSIONING_COEFFICIENT):
     windows = [w for w in windows if w["sun"]>0.05 and w["idle"]>=w["end"]-w["start"]]
     train, holdout = _split(windows)
     days = len({w["day"] for w in train})
     support=_coverage(holdout)
     result = dict(days=days,windows=len(train),holdout_days=support["days"],
-                  holdout_windows=len(holdout),comfort_credit=False,model_certificate_validated=False)
+                  holdout_windows=len(holdout),eligible_windows=len(windows),
+                  eligible_days=len({w["day"] for w in windows}),
+                  comfort_credit=False,model_certificate_validated=False)
     if days<3 or len(train)<12 or support["days"]<2 or len(holdout)<6:
         return dict(result,status="insufficient_data")
     coefficient = min((.025*i for i in range(33)),key=lambda c:_score(train,model,c)["mae"])
@@ -985,6 +988,14 @@ def evaluate_solar(windows, model, commissioning=.283):
                 training_until=max(w["end"] for w in train),
                 holdout_start=min(w["start"] for w in holdout),
                 holdout_end=max(w["end"] for w in holdout))
+
+
+def solar_evidence(windows, identity, model, commissioning):
+    # Input windows remain internally consistent and physically qualified.
+    # Rescore same-equipment observations with the current thermal model
+    # rather than losing already collected sun every time floor_air changes.
+    same_equipment = (w for w in windows if w["equipment"][1:] == identity[1:])
+    return dict(evaluate_solar(same_equipment,model,commissioning),identity=identity)
 
 
 def solar_weather_evidence(stamp, tz, weather, issue, geometry, current_state=None):
@@ -1198,6 +1209,31 @@ def project_solar_nominal(now, room, floor, outside, fire, weather, settings, fo
             public.append(dict(ts=row["ts"],temperature=round(room,2),
                                no_sun_temperature=row["temperature"],weather_known=row.get("weather_known")))
     return dict(fine=fine,curve=public)
+
+
+def solar_preview(now, room, floor, outside, fire, weather, issue, settings, forecast, model):
+    """Uncalibrated advisory only. Never freeze as validated or use for commands."""
+    start=now.timestamp()
+    environment=settings.get("environment") or {}
+    geometry=environment.get("astronomy")
+    if (issue is None or not 0<=start-issue<=MAX_WEATHER_AGE or not geometry
+            or not any(start-3600<r["ts"]<start+86400 and
+                daylight(datetime.fromtimestamp(max(start,r["ts"])+900,now.tzinfo), geometry)
+                *weather_factor(r.get("condition"),r.get("cloud_coverage"))>.05 for r in weather)):
+        return None
+    solar=environment.get("solar") or {}
+    risk=number(solar.get("risk_coefficient"))
+    coefficient=risk if risk is not None and 0<risk<=.8 else SOLAR_COMMISSIONING_COEFFICIENT
+    provisional={**settings,"environment":{**environment,"solar":{**solar,"validated":True,
+        "control_no_sun":True,"coefficient":coefficient}}}
+    projection=project_solar_nominal(now,room,floor,outside,fire,weather,provisional,forecast,model)
+    if not projection or not projection["curve"]:
+        return None
+    curve=projection["curve"]
+    peak=max(curve,key=lambda row:row["temperature"]-row["no_sun_temperature"])
+    delta=round(peak["temperature"]-peak["no_sun_temperature"],2)
+    return dict(peak_delta_c=delta,peak_at=peak["ts"],
+                basis="held_out_risk_candidate" if risk==coefficient else "commissioning_estimate") if delta>0 else None
 
 
 def freeze_forecast(now, room, floor, outside, fire, weather, issue, settings, forecast, model,
@@ -1940,11 +1976,9 @@ def _run_learning(path, rows, forecasts, model, checkpoint, now, eligible, power
                               evidence_fingerprint=sha256(_encode(scored)).hexdigest())
         context=power_context or {}
         identity=[model.get("version"),context.get("equipment"),context.get("mode")]
-        solar_windows=[w for w in windows if w["equipment"]==identity]
         active_solar=context.get("solar_risk") or {}
         baseline=number(active_solar.get("coefficient")) or 0.
-        result["solar"]=evaluate_solar(solar_windows,model,commissioning=baseline)
-        result["solar"]["identity"]=identity
+        result["solar"]=solar_evidence(windows,identity,model,baseline)
         result["solar_prospective"]=solar_prospective_evidence(active_solar,archive,model,now.tzinfo)
         # Freeze a candidate while it accumulates independent future checks.
         result["solar"]["risk_eligible"]=bool(eligible and not result.get("proposed")
