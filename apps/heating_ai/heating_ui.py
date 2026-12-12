@@ -22,6 +22,7 @@ def forecast_for_panel(forecast):
     for row in sorted(display.get('heat_segments',[]),key=lambda s:s['start']):
         last=sessions[-1] if sessions else None
         if (last and abs(row['start']-last['end'])<=.001 and
+                (last.get('adaptive_auto') in (True,'true','on'))==(row.get('adaptive_auto') in (True,'true','on')) and
                 (last.get('conditional') in (True,'true','on'))==(row.get('conditional') in (True,'true','on'))):
             if number(last.get('kwh')) is not None and number(row.get('kwh')) is not None:
                 last['kwh']+=row['kwh']

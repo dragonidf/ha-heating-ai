@@ -878,6 +878,29 @@ def stress_scenarios(now,room,floor,outside,fire,model,weather,settings,nominal,
     return rows
 
 
+def equivalent_night_plan(current, candidate, stamp):
+    """Prefer a freshly replayed safe schedule only for negligible future shifts."""
+    left,right=(p.get('morning_reserve') or {} for p in (current,candidate))
+    if (not left.get('assessment_until') or left['assessment_until']!=right.get('assessment_until')
+            or current.get('day_insurance_window')!=candidate.get('day_insurance_window')
+            or current.get('approved_window_extensions')!=candidate.get('approved_window_extensions')):
+        return False
+    for x,y,field,limit in ((current,candidate,'energy',.05),(current,candidate,'minimum',.01),
+                            (current,candidate,'maximum',.01),(left,right,'deficit_degree_hours',.005),
+                            (left,right,'night_deficit_degree_hours',.005),(left,right,'day_max_shortfall',.005),
+                            (left,right,'overheat_degree_hours',0.)):
+        if number(x.get(field)) is None or number(y.get(field)) is None or abs(x[field]-y[field])>limit:
+            return False
+    def runs(plan):
+        rows=plan.get('_calculation_curve')
+        segments=([s for r in rows for s in r['heat_segments']] if rows else plan.get('heat_segments',[]))
+        return heat_runs(segments)
+    old,new=runs(current),runs(candidate)
+    return bool(old and len(old)==len(new) and all(
+        (a,b)==(c,d) or (min(a,c)>stamp+900 and max(abs(a-c),abs(b-d))<300)
+        for (a,b),(c,d) in zip(old,new)))
+
+
 def stable_plan(now, room, floor, outside, fire, model, weather, settings, power_kw=9., previous=None,
                 *, include_auto_opportunity=True):
     settings=night_priority_settings(settings)
@@ -958,7 +981,8 @@ def stable_plan(now, room, floor, outside, fire, model, weather, settings, power
                 if settings.get('split_comfort') and 'night_target' in settings and reserve.get('deficit_degree_hours',0)>.00001 and not checked:
                     alternative=search()
                     other=(alternative or {}).get('morning_reserve',{}).get('deficit_degree_hours',0)
-                    if alternative is not None and other<reserve['deficit_degree_hours']-.00001:
+                    if (alternative is not None and other<reserve['deficit_degree_hours']-.00001
+                            and not (prefer_night and equivalent_night_plan(result,alternative,now.timestamp()))):
                         improved=alternative
                     elif alternative is not None:
                         result.update({k:alternative.get(k) for k in (*SEARCH_FIELDS,'candidate_rejections')})

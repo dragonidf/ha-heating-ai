@@ -370,7 +370,54 @@ def _solar_only_window(first, last, steps, reasons, duration):
     return True
 
 
-def build_observation_windows(samples, tz):
+def replay_report(rows,model,previous):
+    # Native samples are append-only inside a boot epoch; replacement, trim,
+    # equipment changes and model revisions all invalidate the diagnostic.
+    key=[len(rows),rows[0].get("ts"),rows[-1].get("ts"),
+         *[rows[-1].get(k) for k in IDENTITY],model] if rows else None
+    if key and rows[-1].get("epoch") and key==previous.get("key") and "metrics" in previous:
+        return previous
+    return dict(key=key,metrics=measured_replay(rows,model))
+
+
+def measured_replay(rows, model):
+    """Retrospective room error on measured inputs. Never a promotion vote."""
+    if not rows or any(number(model.get(k)) is None for k in FIT_FIELDS):
+        return {}
+    times=[r.get("ts") for r in rows]
+    if any(number(t) is None for t in times) or any(a>=b for a,b in zip(times,times[1:])):
+        return {}
+    reports={t:r for r in rows if (t:=report_time(r)) is not None}
+    identity=tuple(rows[-1].get(k) for k in IDENTITY)
+    if len(reports)<2 or identity[2]!=model.get("version"):
+        return {}
+    metrics={}
+    ordered=sorted(reports)
+    for hours in (1,3,6,12,24):
+        errors=[]
+        anchor=None
+        for end in ordered:
+            if anchor is None:
+                anchor=end
+                continue
+            if end-anchor<hours*3600:continue
+            start,anchor=anchor,None
+            if end-start>hours*3600+300:
+                anchor=end
+                continue
+            meta={}
+            steps,reasons=_continuous(rows,times,start,end,identity,physics=True,fit_meta=meta)
+            if (reasons or meta or not steps or any(s[3] is None or s[3]>.02 for s in steps)
+                    or row_reasons(reports[start],strict=True,physics=True)
+                    or row_reasons(reports[end],strict=True,physics=True)):
+                continue
+            errors.extend(_errors([dict(steps=steps,floor=steps[0][4],room_start=reports[start]["room"],
+                                        room_end=reports[end]["room"])],model))
+        metrics[str(hours)]=_metrics(errors)
+    return metrics
+
+
+def build_observation_windows(samples, tz, *, storage_span=False):
     rows = [row for row in samples if number(row.get("ts")) is not None]
     times = [row["ts"] for row in rows]
     reports, counts, windows = {}, Counter(), []
@@ -387,7 +434,10 @@ def build_observation_windows(samples, tz):
             anchor = end, row
             continue
         start, first = anchor
-        if end-start < 300:
+        # Dense primary reports used to yield only five-minute windows. Storage
+        # identification needs 30 minutes of uninterrupted excitation. Keep all
+        # intermediate checks and never reuse endpoints or synthetic reports.
+        if end-start < (1800 if storage_span else 300):
             continue
         anchor = end, row
         if end-start > 7200:
@@ -988,6 +1038,24 @@ def evaluate_solar(windows, model, commissioning=SOLAR_COMMISSIONING_COEFFICIENT
                 training_until=max(w["end"] for w in train),
                 holdout_start=min(w["start"] for w in holdout),
                 holdout_end=max(w["end"] for w in holdout))
+
+
+def solar_dayparts(windows,model,tz):
+    """Sensitivity by local time, observed on idle intervals only. No control credit."""
+    groups={}
+    if any(number(model.get(k)) is None for k in FIT_FIELDS):
+        return groups
+    for w in windows:
+        if (w["sun"]<=.05 or w["idle"]<w["end"]-w["start"] or w.get("fit_only")
+                or w.get("return_conditioned") or w["end"]-w["start"]<900):
+            continue
+        at=datetime.fromtimestamp((w["start"]+w["end"])/2,tz)
+        period="morning" if at.hour<11 else "midday" if at.hour<14 else "afternoon"
+        bucket=groups.setdefault(period,[])
+        # Observed room warming left after measured heating, losses and floor
+        # inertia. The residual alone cannot establish causation.
+        bucket.append(-_errors([w],model)[0]*3600/(w["end"]-w["start"]))
+    return {k:dict(n=len(v),median_residual_c_h=round(median(v),4)) for k,v in groups.items()}
 
 
 def solar_evidence(windows, identity, model, commissioning):
@@ -1856,7 +1924,18 @@ def _run_learning(path, rows, forecasts, model, checkpoint, now, eligible, power
     windows=[w for w in saved["windows"] if w["end"]>=cutoff]
     latest=windows[-1]["end"] if windows else cutoff
     fresh=[dict(r,report_verified=False) if (report_time(r) or math.inf)<=latest else r for r in rows]
-    window_report=build_observation_windows(fresh,now.tzinfo)
+    window_report=build_observation_windows(fresh,now.tzinfo,storage_span=True)
+    # Fill uncovered gaps only. Preserve all existing short evidence and avoid
+    # double-counting overlapping reports across short and long windows.
+    long_windows=window_report["windows"]
+    starts=[w["start"] for w in long_windows]
+    gaps=[]
+    short=build_observation_windows(fresh,now.tzinfo) if window_report.get("unique_primary_reports",0)>1 else {}
+    for w in short.get("windows",()):
+        i=bisect_right(starts,w["end"])
+        if i==0 or long_windows[i-1]["end"]<w["start"]:
+            gaps.append(w)
+    window_report["windows"]=sorted(long_windows+gaps,key=lambda w:w["start"])
     windows=windows+window_report["windows"]
     history_seed=saved["report"].get("history_seed")
     if history_loader is not None and history_seed is None:
@@ -1896,6 +1975,7 @@ def _run_learning(path, rows, forecasts, model, checkpoint, now, eligible, power
     cooldown=stamp<checkpoint.get("frozen_until",0)
     power_eligible=(power_context or {}).get("eligible",eligible)
     incremental_eligible=eligible and not cooldown
+    replay=replay_report(rows,model,saved["report"].get("replay",{}))
     result=dict(status="frozen" if not eligible or cooldown else "insufficient_data",
                 reason="rollback_cooldown" if cooldown else
                        "current_conditions_unqualified" if not eligible else "qualified_inputs_required",
@@ -1906,6 +1986,7 @@ def _run_learning(path, rows, forecasts, model, checkpoint, now, eligible, power
                 rejection_counts=dict(sorted(window_report["rejection_counts"].items(),
                                              key=lambda item:(-item[1],item[0]))[:12]),
                 current_reasons=window_report["current_observation_quality"]["reasons"],
+                measured_replay=replay["metrics"],replay_version=model.get("version"),
                 solar_weather=window_report.get("solar_weather",{}),
                 analysis_status="pending", analysis_blockers=[])
     evidence_key = sha256(_encode(["whole_house_loss_v3",now.date().isoformat(),model,eligible,cooldown,power_context,
@@ -1979,6 +2060,8 @@ def _run_learning(path, rows, forecasts, model, checkpoint, now, eligible, power
         active_solar=context.get("solar_risk") or {}
         baseline=number(active_solar.get("coefficient")) or 0.
         result["solar"]=solar_evidence(windows,identity,model,baseline)
+        result["solar"]["dayparts"]=solar_dayparts(
+            (w for w in windows if w["equipment"][1:]==identity[1:]),model,now.tzinfo)
         result["solar_prospective"]=solar_prospective_evidence(active_solar,archive,model,now.tzinfo)
         # Freeze a candidate while it accumulates independent future checks.
         result["solar"]["risk_eligible"]=bool(eligible and not result.get("proposed")
@@ -2001,6 +2084,7 @@ def _run_learning(path, rows, forecasts, model, checkpoint, now, eligible, power
                           analysis_status="accepted",analysis_blockers=[])
     result["history_seed"]=history_seed
     payload=dict(windows=windows,forecasts=archive,comparisons=[],report={
+        "replay":replay,
         "history_seed":history_seed,"status":result["status"], "reason":result["reason"], "updated_at":stamp,
         "evidence_key":None if result.get("proposed") or result.get("proposed_power") or result.get("rollback") else evidence_key,
         "power_learning":result.get("power_learning"),"solar":result.get("solar"),

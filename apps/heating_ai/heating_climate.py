@@ -921,8 +921,38 @@ class HeatingClimate(HeatingRecovery,Hass):
             self.ai_summary_attributes=attributes
             # Read the current helper inside the same lock: a delayed callback must
             # not overwrite a newer report or cycle attributes with an old event.
-            self.publish("sensor.heating_ai_summary",self.raw("ai_report") or "Перший аналіз очікується",
-                         **attributes)
+            report=self.raw("ai_report")
+            cycles=(self.memory.get("cycle_energy") or {}).values()
+            completed=max((e for e in cycles if e.get("quality_report")),key=lambda e:e["end"],default=None)
+            if completed:
+                at=datetime.fromtimestamp(completed["end"],self.now().tzinfo)
+                source=self.raw("ai_report",attribute="all") or {}
+                if attributes.get("summary_source")=="local_cycle":
+                    attributes={k:v for k,v in attributes.items() if k not in ("cycle_end","summary_source")}
+                try:
+                    changed=datetime.fromisoformat(source["last_changed"]).timestamp()
+                except (TypeError,ValueError,KeyError):
+                    changed=0
+                # HA restores input_text with a fresh timestamp after restart.
+                # A dated report from an earlier day must not mask a newer cycle.
+                try:
+                    dated=datetime.strptime((report or "")[:5]+".2000","%d.%m.%Y")
+                    old_date=(dated.day,dated.month)!=(at.day,at.month) and (dated.day,dated.month)!=(self.now().day,self.now().month)
+                except ValueError:
+                    old_date=False
+                if not report or old_date or changed<completed["end"]:
+                    q=completed["quality_report"]
+                    energy=number(q.get("known_energy_kwh"))
+                    minutes=number(q.get("comfort_violation_minutes"))
+                    coverage=number(q.get("sensor_coverage"))
+                    parts=[at.strftime("%d.%m %H:%M · Нічний цикл")]
+                    if energy is not None:
+                        parts.append(f"{energy:.2f} кВт·год"+("" if q.get("energy_complete") else " (частково)"))
+                    if minutes is not None and coverage is not None and coverage>=.99:
+                        parts.append(f"Поза комфортом {minutes:.0f} хв")
+                    report=" · ".join(parts) if self.now().timestamp()-completed["end"]<=36*3600 else None
+                    attributes=dict(attributes,cycle_end=at.isoformat(),summary_source="local_cycle")
+            self.publish("sensor.heating_ai_summary",report or "Перший аналіз очікується",**attributes)
     def grid_state(self):
         alive=self.raw("connection")=="on" and self.heartbeat_fresh(self.cfg["inverter_heartbeat"],90)
         if not alive:
@@ -1816,6 +1846,8 @@ class HeatingClimate(HeatingRecovery,Hass):
         self.sample(room,probe,outside,None if measured_power is None else measured_power/1000,fire,source,primary,thermostat,quality and outside_fresh and not reserve_active,settings)
         self.energy_tick()
         self.run_diagnostic('cycle_energy',self.observe_cycle_energy,now,settings,measured_power,self.val('energy'),grid,automatic,
+            allocation_mode=('fallback' if self.memory.get('temporary_fallback') else 'automatic' if automatic
+                             else 'manual' if manual_live else 'other'),
             scheduled_off=outage_now,
             temperature=room,temperature_valid=source=='Вітальня' and room is not None and
             getattr(self,'temperature_quality',{}).get('primary_status','normal')=='normal')
@@ -2109,7 +2141,10 @@ class HeatingClimate(HeatingRecovery,Hass):
                 advisory_48h=long_outlook,**forecast_outlook_for_panel(forecast,now,settings))
             self.publish("sensor.heating_forecast",panel_forecast["minimum"],friendly_name="Клімат — мінімум прогнозу",
                          unit_of_measurement="°C",device_class="temperature",curve=panel_forecast["curve"],
-                         actual_curve=[{"ts":r["ts"],"temperature":r["room"] if r.get('room_valid',r.get('quality')) else None} for r in self.samples[-1:]],
+                         actual_curve=[{"ts":r["room_reported_at"],"temperature":r["room"]}
+                                       for r in self.samples[-13:] if r.get("room_valid") and
+                                       number(r.get("room_reported_at")) is not None and number(r.get("room")) is not None
+                                       and 0<=now.timestamp()-r["room_reported_at"]<=3600],
                          solar_nominal_curve=forecast.get('solar_nominal_curve',[]),
                          solar_nominal_assumption=forecast.get('solar_nominal_assumption'),
                          solar_preview=forecast.get('solar_preview'),
