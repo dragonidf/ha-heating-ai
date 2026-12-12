@@ -759,7 +759,7 @@ class NativeController(HeatingClimate):
         self._learning_status={k:v for k,v in result.items()
                                if k in ("status","reason","metrics","independent_windows","qualified_minutes",
                                         "verified_reports","rejection_counts","current_reasons","eligibility_counts",
-                                        "analysis_status","analysis_blockers","parameter_support","solar","solar_prospective","solar_weather","history_seed")}
+                                        "analysis_status","analysis_blockers","parameter_support","solar","solar_prospective","solar_weather","history_seed","measured_replay","replay_version")}
         if result.get("power_learning") is not None:
             self.memory.setdefault("online_learning",{})["power_learning"]=result["power_learning"]
         self._apply_learning_result(issued,result)
@@ -2353,6 +2353,8 @@ class NativeController(HeatingClimate):
                 analysis_status=report.get("analysis_status","pending"),
                 analysis_blockers=report.get("analysis_blockers",[]),
                 parameter_support=report.get("parameter_support",{}),
+                measured_replay=report.get("measured_replay",{}),
+                replay_version=report.get("replay_version"),
                 historical_import=report.get("history_seed"),
                 incremental_metrics=metrics.get("incremental",accepted_metrics.get("incremental",{})),
                 thermal_holdout=metrics.get("cooling",accepted_metrics.get("cooling",{})),

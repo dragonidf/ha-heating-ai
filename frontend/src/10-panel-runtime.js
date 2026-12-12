@@ -26,6 +26,8 @@ export class HeatingAIPanel extends HTMLElement {
   }
   get hass() { return this._hass; }
   connectedCallback() {
+    clearTimeout(this.accuracyRetry);this.accuracyRetry=null;
+    this.accuracyRequested=null;this.accuracyAttempts=0;
     clearInterval(this.timer);
     this.resizeObserver?.disconnect();
     this.observedWidths=new WeakMap();
@@ -48,6 +50,7 @@ export class HeatingAIPanel extends HTMLElement {
     this.timer=setInterval(()=>this.render(),60000); this.render();
   }
   disconnectedCallback() {
+    clearTimeout(this.accuracyRetry);this.accuracyRetry=null;this.accuracyRequested=null;
     clearInterval(this.timer);this.resizeObserver?.disconnect();
     clearTimeout(this.systemTimeout);clearTimeout(this.systemRetryTimeout);this.cancelComparison();
     this.comparisonSignature='';this.comparisonAttemptAt=0;
@@ -72,21 +75,36 @@ export class HeatingAIPanel extends HTMLElement {
   attrs(key) { return this.entity(key)?.attributes || {}; }
   qualityAttributes() {
     const attrs=this.attrs('controller_quality'), payload=this.accuracyPayload;
-    return payload&&payload.revision===attrs.accuracy_revision ? {...attrs,...payload} : attrs;
+    if(payload&&payload.revision===attrs.accuracy_revision)return {...attrs,...payload};
+    if(this.accuracyFailed===attrs.accuracy_revision&&this.accuracyFailed)
+      return {...attrs,accuracy_periods:payload?.accuracy_periods??attrs.accuracy_periods,accuracy_stale:true};
+    return attrs;
   }
   async loadForecastAccuracy() {
     const revision=this.attrs('controller_quality').accuracy_revision;
     if(!this.isConnected||this.tab!=='model'||!revision||!this.hass?.callWS||this.accuracyRequested===revision)return;
+    if(this.accuracyRetry&&this.accuracyFailed===revision)return;
+    if(this.accuracyFailed!==revision)this.accuracyAttempts=0;
+    clearTimeout(this.accuracyRetry);this.accuracyRetry=null;
     const hass=this.hass;
     this.accuracyRequested=revision;
     try {
       const payload=await hass.callWS({type:'heating_ai_legacy/forecast_accuracy'});
-      if(this.attrs('controller_quality').accuracy_revision===payload?.revision) {
+      if(!this.isConnected||this.accuracyRequested!==revision)return;
+      if(payload?.revision!==revision)throw Error('Revision mismatch');
+      if(this.attrs('controller_quality').accuracy_revision===revision) {
+        this.accuracyFailed=null;this.accuracyAttempts=0;
         this.accuracyRequested=payload.revision;
         this.accuracyPayload=payload;
         this.render();
       }
-    } catch { /* The next published revision can be requested after reconnect. */ }
+    } catch {
+      if(!this.isConnected||this.accuracyRequested!==revision)return;
+      this.accuracyRequested=null;this.accuracyFailed=revision;
+      const delay=[2000,8000,30000,60000][Math.min(this.accuracyAttempts++,3)];
+      this.accuracyRetry=setTimeout(()=>{this.accuracyRetry=null;this.loadForecastAccuracy();},delay);
+      this.render();
+    }
   }
   systemFields() {
     const a=this.attrs('system_settings');
@@ -342,7 +360,7 @@ export class HeatingAIPanel extends HTMLElement {
     if(el.dataset.accuracyDays){const n=Number(el.dataset.accuracyDays);if([7,14,30].includes(n)){this.accuracyDays=n;this.render();}return;}
     if(el.dataset.comparisonZoom){this.zoomComparison(el.dataset.comparisonZoom);return;}
     if(el.dataset.comparisonDays){this.comparisonZoom=null;this.setComparisonDays(Number(el.dataset.comparisonDays));return;}
-    if(el.hasAttribute('data-forecast-horizon')){this.forecastExtended=el.dataset.forecastHorizon==='extended';this.render();return;}
+    if(el.hasAttribute('data-forecast-horizon')){this.timelineCursor=null;this.forecastHours=Number(el.dataset.forecastHorizon)||24;this.forecastExtended=el.dataset.forecastHorizon==='extended';this.render();return;}
     if(el.hasAttribute('data-comparison-refresh')){await this.loadComparison(true);return;}
     if(el.hasAttribute('data-comparison-apply')){this.applyComparisonDates();return;}
     if(el.dataset.historyRange){this.historyRange=Number(el.dataset.historyRange);this.historyCursor=null;this.render();return;}

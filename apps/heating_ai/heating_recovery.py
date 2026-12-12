@@ -103,6 +103,47 @@ def cycle_energy_allowance(entry):
     return dict(start=entry['start'],end=entry['end'],remaining_kwh=max(0.,initial['kwh']-spent),
         known_spent_kwh=spent,calculated_spent_kwh=entry.get('calculated_kwh',0.),fact_complete=bool(entry.get('complete')),initial_kwh=initial['kwh'])
 
+def error_band(observations,now,hours,equipment,cohort):
+    """Empirical absolute error on comparable, direct, fully covered forecasts."""
+    if not cohort or equipment is None or len(observations)<30:
+        return None
+    unique={p["actual_at"]:abs(p["error"]) for p in observations
+            if p.get("actual_temperature_basis")=="sensor_report" and p.get("equipment_version")==equipment
+            and p.get("observation_cohort")==cohort and p.get("weather_known") is True
+            and p.get("schedule_known") is True and abs(p["actual_horizon_hours"]-hours)<=.5
+            and 0<=now.timestamp()-p["actual_at"]<=30*86400}
+    if len(unique)<30 or len({datetime.fromtimestamp(t,now.tzinfo).date() for t in unique})<7:
+        return None
+    return round(sorted(unique.values())[math.ceil(.9*len(unique))-1],3)
+
+
+def accumulate_phase_weights(entry, previous, current, seconds):
+    """Keep constant-size evidence for this meter interval, never a second meter."""
+    weights=entry.setdefault('_phase_weights',{})
+    if (not 0<seconds<=45 or not previous.get('phase_valid') or not current['phase_valid']):
+        weights['gap']=True
+        return
+    kind=current['allocation_mode'] if previous.get('allocation_mode')==current['allocation_mode'] else 'transition'
+    weights[kind]=weights.get(kind,0.)+seconds*(previous['power']+current['power'])/7200000
+    weights['seconds']=weights.get('seconds',0.)+seconds
+
+
+def allocate_batch(entry,weights,kwh,duration):
+    modes=('automatic','manual','fallback','other','transition')
+    total=sum(weights.get(k,0.) for k in modes)
+    if (weights.get('gap') or abs(weights.get('seconds',0.)-duration)>.01
+            or total<=0 or abs(total-kwh)>max(.02,kwh*.2)):
+        entry['transition_kwh']+=kwh
+        return
+    for mode in modes:
+        amount=kwh*weights.get(mode,0.)/total
+        key=mode+'_kwh'
+        entry[key]=entry.get(key,0.)+amount
+        if mode in ('manual','fallback'):
+            entry['other_kwh']+=amount
+    entry['phase_allocated_kwh']=entry.get('phase_allocated_kwh',0.)+kwh*(1-weights.get('transition',0.)/total)
+
+
 def cycle_quality_summary(entry,stamp):
     initial=entry.get('initial_plan') or entry.get('baseline') or {}
     known=number(entry.get('observed_kwh'));expected=number(initial.get('kwh'))
@@ -128,7 +169,16 @@ def cycle_quality_summary(entry,stamp):
             schedule_blocked_minutes=round(entry['schedule_blocked_seconds']/60,2) if 'schedule_blocked_seconds' in entry else None,
             duration_difference_minutes=physical_minutes-planned if planned is not None and physical_minutes is not None else None,
             first_confirmed_timing_error_seconds=confirmed-first if first is not None and confirmed is not None and entry.get('first_heat_edge_known') else None)
-    return dict(start=entry['start'],end=entry['end'],completed=stamp>=entry['end'],initial_plan_kwh=expected,
+    before=entry.get('last_prestart') or {}
+    def deviation(field):
+        value=number(before.get(field))
+        if stamp>=entry['end'] and entry.get('complete') and known is not None and value is not None:
+            return round(known-value,5)
+    return dict(prestart_kwh=before.get('kwh'),auto_kwh=before.get('auto_kwh'),
+        prestart_error_kwh=deviation('kwh'),auto_error_kwh=deviation('auto_kwh'),
+        phase_allocated_kwh=entry.get('phase_allocated_kwh'),manual_kwh=entry.get('manual_kwh'),
+        fallback_kwh=entry.get('fallback_kwh'),
+        start=entry['start'],end=entry['end'],completed=stamp>=entry['end'],initial_plan_kwh=expected,
         known_energy_kwh=known,calculated_energy_kwh=entry.get('calculated_kwh',0.),energy_complete=bool(entry.get('complete')),independent_energy_kwh=None,
         energy_basis=energy_basis,counter_delta_kwh=entry.get('meter_kwh'),
         energy_error_kwh=round(reported_error,5) if reported_error is not None else None,
@@ -448,13 +498,19 @@ class HeatingRecovery:
         heartbeat_state=('fresh' if heartbeat_age is not None and heartbeat_age<=45 and control in ('healthy','fallback') else
                          'stale' if heartbeat_age is not None else 'starting')
         writer_state=('fallback' if fallback else 'owned' if self.memory.get('owned',False) else 'standby')
+        # Preserve unresolved interlocks in memory; distinguish an old, inactive path.
+        historical={}
+        command=active.get('fallback_command') or {}
+        if (control=='healthy' and heartbeat_state=='fresh' and number(command.get('last_at')) is not None
+                and self.now().timestamp()-command['last_at']>=86400):
+            historical['fallback_command']=active.pop('fallback_command')
         state=('Помилка контролера' if control=='error' else 'Тимчасовий auto' if fallback else
                'Помилка збереження' if storage else 'Діагностика обмежена' if active or recent else 'Журнал доступний')
         self.publish('sensor.heating_diagnostics',state,storage_health='degraded' if storage else 'warning' if archive.get('pressure') else 'healthy',archive_health=archive,
             storage_error=storage,journal_used_bytes=getattr(getattr(self,'decision_journal',None),'used_bytes',None),
             journal_max_bytes=getattr(getattr(self,'decision_journal',None),'max_bytes',None),
             storage_degraded=bool(storage),validation_health='degraded' if active or recent else 'healthy',control_health=control,
-            diagnostic_errors=active,validation_rejections=self.memory.get('forecast_validation_rejections',{}),
+            historical_diagnostic_errors=historical,diagnostic_errors=active,validation_rejections=self.memory.get('forecast_validation_rejections',{}),
             planning_health=getattr(self,'_planning_status','starting'),
             planning_revision=getattr(self,'_plan_revision',0),
             planning_error=getattr(self,'_planning_error',None),
@@ -521,7 +577,9 @@ class HeatingRecovery:
             group=next((g for g in groups if g['kind']=='frozen_plan' and g['horizon']==str(hours) and g['physical_mode']==mode),{})
             observations=[p for p in temperature_errors if p['horizon']==hours]
             leads=[p['actual_horizon_hours'] for p in observations]
-            horizons.append(dict(hours=hours,count=len(observations),legacy_count=group.get('count',0),
+            horizons.append(dict(hours=hours,count=len(observations),
+                error_p90=error_band(observations,now,hours,self.memory.get('equipment_version'),self.cfg.get('observation_cohort')),
+                legacy_count=group.get('count',0),
                 days=len({datetime.fromtimestamp(p['actual_at'],now.tzinfo).date() for p in observations}),
                 temperature_mae=round(sum(abs(p['error']) for p in observations)/len(observations),3) if observations else None,
                 pending=sum(p.get('horizon')==hours for p in self.memory.get('temperature_checks',[]) if isinstance(p,dict)),
@@ -921,14 +979,17 @@ class HeatingRecovery:
                     model_version=self.model.get('version'))
         self.memory['peak_observation']=dict(at=stamp,request=requested)
 
-    def observe_cycle_energy(self,now,settings,power,energy,grid,automatic,temperature=None,temperature_valid=False,*,scheduled_off=None):
+    def observe_cycle_energy(self,now,settings,power,energy,grid,automatic,temperature=None,temperature_valid=False,*,scheduled_off=None,allocation_mode=None):
         cycle=heating_cycle(now,settings)
         if not cycle:return
         stamp=now.timestamp();ledger=self.memory.setdefault('cycle_energy',{})
         previous=self.memory.get('cycle_energy_observation')
         kws=getattr(self,'cfg',{}).get('power_accounting_method')=='kws'
         counter_previous=self.memory.get('kws_cycle_counter') if kws else previous
+        phase_valid=(kws and grid=='on' and getattr(self,'power_source',None)=='kws_phases'
+                     and getattr(self,'power_quality',None)=='measured' and number(power) is not None and 0<=power<=10500)
         current=dict(at=stamp,energy=energy,cycle=cycle,automatic=automatic,grid=grid,power=power,
+            phase_valid=phase_valid,allocation_mode=allocation_mode or ('automatic' if automatic else 'other'),
             calculated=power is not None and grid in ('on','off') and getattr(self,'power_source','') in ('fallback_inlet_stage','fallback_group_balance'),
             temperature=temperature,temperature_valid=temperature_valid,scheduled_off=scheduled_off,
             known=power is not None and grid in ('on','off') and
@@ -989,7 +1050,10 @@ class HeatingRecovery:
                     confirmed_heating_minutes=round(entry.get('measured_heat_seconds',0)/60,2),
                     timing_resolution_seconds=45,unknown_seconds=entry['unknown_seconds'])
             if kws:
+                if counter_previous and b>a:
+                    accumulate_phase_weights(entry,previous,current,b-a)
                 if not counter_previous or energy is None or energy==counter_previous.get('energy'):continue
+                weights=entry.pop('_phase_weights',{})
                 previous=counter_previous
                 seconds=stamp-previous['at'];a=max(previous['at'],c['cycle_start']);b=min(stamp,c['cycle_end'])
                 if b<=a:continue
@@ -1010,8 +1074,11 @@ class HeatingRecovery:
                 entry.pop('counter_start',None);entry.pop('meter_kwh',None);entry['counter_reset']=True
             if counter_ok and (kws or previous['known'] and current['known']):
                 kwh=(after-before)*(b-a)/seconds;entry['observed_kwh']+=kwh
-                kind=('transition' if kws and seconds>45 else 'automatic' if previous['automatic'] and automatic else 'other' if not previous['automatic'] and not automatic else 'transition')
-                entry[kind+'_kwh']+=kwh
+                if kws and seconds>45:
+                    allocate_batch(entry,weights,kwh,seconds)
+                else:
+                    kind=('automatic' if previous['automatic'] and automatic else 'other' if not previous['automatic'] and not automatic else 'transition')
+                    entry[kind+'_kwh']+=kwh
             elif counter_ok and previous.get('calculated') and current.get('calculated'):
                 kwh=(after-before)*(b-a)/seconds
                 entry['calculated_kwh']=entry.get('calculated_kwh',0.)+kwh
@@ -1047,6 +1114,11 @@ class HeatingRecovery:
         legacy_base=entry.get('baseline')
         if stamp<entry['start']:
             entry['last_prestart']=dict(at=stamp,kwh=remaining)
+            nominal=(forecast.get('intended_night_plan') or {}).get('outlook_segments')
+            if nominal:
+                entry['last_prestart']['auto_kwh']=round(sum(
+                    s['kwh']*max(0.,min(s['end'],entry['end'])-max(s['start'],entry['start']))/(s['end']-s['start'])
+                    for s in nominal if s['end']>s['start']),4)
             if entry['start']-stamp<=3*3600:entry.setdefault('baseline',dict(at=stamp,kwh=remaining))
         if stamp<entry['end'] and entry['start']-stamp<=12*3600:
             base=legacy_base
@@ -1106,7 +1178,8 @@ class HeatingRecovery:
         requested=entry.get('requested_seconds',0.)
         deviation=dict(extra_kwh=round(total-initial['kwh'],4) if initial and total is not None else None,
             outage_minutes=round(entry.get('outage_seconds',0.)/60,2),
-            request_average_kw=round((entry['automatic_kwh']+entry.get('calculated_automatic_kwh',0.))*3600/requested,3) if requested else None,
+            request_average_kw=round((entry['automatic_kwh']+entry.get('calculated_automatic_kwh',0.))*3600/requested,3)
+                if requested and entry.get('transition_kwh',0.)==0 and entry.get('complete') else None,
             minimum_temperature=detail.get('minimum_before_next_heat'),
             violation_at=detail.get('first_comfort_violation_at'),
             violation_temperature=detail.get('first_violation_temperature'),
@@ -1119,6 +1192,7 @@ class HeatingRecovery:
             fact_complete=entry['complete'],projection_complete=entry['complete'],
             initial_plan_is_prestart=bool(initial and initial['at']<=entry['start']),
             overrun_kwh=round(max(0.,spent-initial['kwh']),4) if initial else None,
+            auto_cycle_kwh=(entry.get('last_prestart') or {}).get('auto_kwh') if stamp<entry['start'] else None,
             projected_total_kwh=round(total,4) if total is not None else None,
             observation_complete=entry['complete'],unknown_minutes=round(entry['unknown_seconds']/60,2),
             baseline=baseline,last_prestart=entry.get('last_prestart'),

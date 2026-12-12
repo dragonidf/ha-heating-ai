@@ -887,3 +887,8 @@ main .overview .hero button,main .overview .heat-sources button,main .overview .
 
 /* All nested disclosures remain finger-friendly at every text scale. */
 .model-page .history-group summary{min-height:44px;box-sizing:border-box}
+
+.forecast-scenarios{margin-top:8px;border-top:1px solid var(--divider-color);padding:4px 0}
+.forecast-scenarios>summary{cursor:pointer;font-weight:600;line-height:1.4;padding:12px 0}
+.chart-card>.card-heading,.forecast-heading-tools,.forecast-heading-tools .history-ranges{flex-wrap:wrap}
+.forecast-heading-tools .history-ranges button{padding-inline:8px;min-height:44px}

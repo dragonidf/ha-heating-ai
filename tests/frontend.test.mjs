@@ -950,3 +950,37 @@ test('stale sessions and coast projections do not look executable',()=>{
   assert.match(panel.heatingPlan(),/Пошук не знайшов допустимого плану/);
   assert.equal(panel.nextHeatText(),'план недоступний');
 });
+
+test('a failed accuracy request retries the same revision without losing the chart',async()=>{
+  const p=Object.create(HeatingAIPanel.prototype);
+  p.isConnected=true;p.tab='model';p.render=()=>{};
+  p.attrs=()=>({accuracy_revision:'2'});
+  p.accuracyPayload={revision:'1',accuracy_periods:{groups:[1]}};
+  p._hass={callWS:async()=>{throw Error('offline')}};
+  await p.loadForecastAccuracy();
+  assert.equal(p.qualityAttributes().accuracy_stale,true);
+  assert.deepEqual(p.qualityAttributes().accuracy_periods.groups,[1]);
+  p._hass.callWS=async()=>({revision:'2',accuracy_periods:{groups:[2]}});
+  clearTimeout(p.accuracyRetry);p.accuracyRetry=null;
+  await p.loadForecastAccuracy();
+  assert.deepEqual(p.qualityAttributes().accuracy_periods.groups,[2]);
+});
+test('forecast zoom does not relabel cycle budgets or modify the original curve',()=>{
+  const p=Object.create(HeatingAIPanel.prototype),ts=Date.now()/1000;
+  const f={created_at:new Date(ts*1000).toISOString(),curve:[1,5,11,20].map(n=>({ts:ts+3600*n,temperature:21})),
+    horizon_hours:24,cycle_energy:{projected_total_kwh:13,auto_cycle_kwh:20}};
+  p.attrs=()=>f;p.forecastHours=6;
+  assert.equal(p.forecastData().curve.length,2);
+  p.forecastHours=12;assert.equal(p.forecastData().curve.length,3);
+  assert.equal(f.curve.length,4);
+  assert.match(p.scenarioSummary(f),/13,00.*20,00/s);
+});
+test('48 hour advisory uses a matching plan and never draws repeat heat as commands',()=>{
+  const p=Object.create(HeatingAIPanel.prototype);
+  p.attrs=()=>({plan_id:'one',horizon_hours:24,heat_segments:[{}]});p.forecastHours=48;
+  const outlook={plan_id:'one',advisory_48h:{status:'conditional',horizon_hours:48,curve:[{ts:1,temperature:21}]}};
+  p._hass={states:{'sensor.heating_forecast_outlook':{attributes:outlook}}};
+  assert.equal(p.forecastData().horizon_hours,48);
+  assert.deepEqual(p.forecastData().heat_segments,[]);
+  outlook.plan_id='other';assert.equal(p.forecastData().horizon_hours,24);
+});

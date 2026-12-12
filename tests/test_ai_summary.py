@@ -143,3 +143,20 @@ class AISummaryTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+class LocalReviewTests(unittest.TestCase):
+    def test_restored_old_helper_cannot_hide_completed_cycle(self):
+        from datetime import timezone
+        from threading import RLock
+        app=HeatingClimate()
+        at=datetime(2026,12,12,8,tzinfo=timezone.utc)
+        app.now=lambda:at
+        app.memory={'cycle_energy':{'test':{'end':at.timestamp()-3600,
+            'quality_report':dict(known_energy_kwh=13.,energy_complete=True,comfort_violation_minutes=0.,sensor_coverage=1.)}}}
+        app.raw=lambda key,attribute=None: {'last_changed':at.isoformat()} if attribute else '16.11 старий звіт'
+        app.ai_summary_lock=RLock()
+        app.ai_summary_attributes=dict(model={},usable_samples=2,last_24h={},last_result=None)
+        app.publish=Mock()
+        app.publish_ai_summary()
+        self.assertIn('12.12 07:00',app.publish.call_args.args[1])
+        self.assertIn('13.00',app.publish.call_args.args[1])
