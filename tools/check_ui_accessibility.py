@@ -40,12 +40,16 @@ def main(engine='chromium'):
             page.evaluate("document.documentElement.style.fontSize='16px'")
             page.set_viewport_size({'width':320,'height':900})
             page.locator('nav [data-tab="model"]').click()
+            page.locator(".report-learning summary").click()
+            page.locator('nav [data-tab="settings"]').click()
+            page.locator("[data-tech]").click()
             for summary in page.locator('.history-group>summary').all():
                 summary.click()
                 for item in page.locator('.history-group[open] summary:visible').all():
                     assert item.bounding_box()['height']>=44,('expanded history',item.inner_text(),item.bounding_box())
                 summary.click()
             page.set_viewport_size({'width':390,'height':844})
+            page.locator('nav [data-tab="model"]').click()
             # Two real component instances share the same HA page entity.
             page.evaluate('''()=>{
                 window.second=document.createElement('heating-ai-panel');second.setConfig({});second.tab='model';

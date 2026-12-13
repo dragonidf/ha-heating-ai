@@ -88,6 +88,9 @@ def forecast_accuracy_periods(rows, now, *, pool_models=False):
         result.append(dict(horizon=horizon,model_version=model,equipment_version=equipment,
             physical_mode=mode,basis=basis,weather_known=weather,schedule_known=schedule_known,observation_cohort=source,
             periods=metrics,**({'advisory_scenario':scenario} if scenario is not None else {})))
+        if pool_models and scenario is None:
+            result[-1]['daily'] = [[day.isoformat(), round(bucket[1]/bucket[0], 4), bucket[0]]
+                                   for day, bucket in sorted(daily.items())]
     return dict(groups=result,period_days=list(periods),as_of=stamp,
         period_basis='local_calendar_including_partial_today',
         count_basis='unique_report_across_versions' if pool_models else 'unique_report_per_cohort',lead_tolerance_minutes=30,

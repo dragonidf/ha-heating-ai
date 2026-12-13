@@ -224,15 +224,13 @@ test('home opens with a forecast-only timeline and three simple tabs',()=>{
   p.timelineCursor=now+700;const planned=p.forecastChart();assert.match(planned,/План: підтверджений/);assert.match(planned,/Мережа: невідомо/);
   const source=HeatingAIPanel.prototype.render.toString();assert.match(source,/\['overview','Огляд'\].*\['model','Історія'\].*\['settings','Налаштування'\]/s);
 });
-test('history puts model and accuracy ahead of the comparison and collapsed diagnostics',()=>{
+test('history leads with the comparison and separates technical diagnostics',()=>{
   const p=Object.create(HeatingAIPanel.prototype);p.config={};p.attrs=()=>({});p.state=()=> 'unavailable';p.entity=()=>null;
   p.temperatureComparison=()=>'<central-comparison />';p.energyComparison=()=>'';p.heatingPlan=()=>'';
   p.powerDetails=()=>'';p.field=()=>'';p.controllerHealth=()=>({details:''});
   const markup=p.model();
-  assert.ok(markup.indexOf('model-status-new')<markup.indexOf('model-accuracy'));
-  assert.ok(markup.indexOf('model-accuracy')<markup.indexOf('<central-comparison />'));
-  assert.ok(markup.indexOf('<central-comparison />')<markup.indexOf('model-tools'));
-  assert.match(markup,/Еталон: ще немає парних вимірів/);
+  assert.match(markup,/<central-comparison .*model-accuracy.*report-learning/s);
+  assert.doesNotMatch(markup,/model-tools|history-raw|model-status-new/);
   assert.doesNotMatch(markup,/NaN|Invalid Date/);
 });
 test('completed cycle details keep partial fact and unexplained excess explicit',()=>{
@@ -251,7 +249,7 @@ test('comparison zoom preserves the requested archive range and shows evidence m
   p.zoomComparison('in');assert.equal(p.comparisonWindow().end-p.comparisonWindow().start,7*86400);
   assert.equal(p.comparisonView().end-p.comparisonView().start,3.5*86400);
   p.zoomComparison('reset');const markup=p.temperatureComparison();
-  assert.match(markup,/data-comparison-marker="actual_heat"/);assert.match(markup,/data-comparison-marker="model_change"/);
+  assert.match(markup,/data-comparison-marker="actual_heat"/);assert.doesNotMatch(markup,/data-comparison-marker="model_change"/);
   assert.match(markup,/data-comparison-comfort/);
 });
 test('undo stages prior settings and requires saving, and rejects a newer client revision',async()=>{
@@ -424,9 +422,9 @@ test('model diagnostics render with legacy attributes and new rollout results',(
   panel.config={};
   panel.attrs=key=>key==='model'?{forecast_validation:{groups:[{kind:'measured_inputs',horizon:'required',minimum_hours:39,maximum_hours:39,count:10,mae:.2}],rejected:{measurement_gap:2}}}:{};
   panel.entity=()=>undefined;panel.state=()=>'';panel.field=()=>'';
-  assert.match(panel.model(),/Потрібний/);
-  assert.match(panel.model(),/Прогалина/);
-  panel.attrs=()=>({});assert.match(panel.model(),/Ще немає завершених перевірок/);
+  assert.match(panel.modelTechnical(),/Потрібний/);
+  assert.match(panel.modelTechnical(),/Прогалина/);
+  panel.attrs=()=>({});assert.match(panel.modelTechnical(),/Ще немає завершених перевірок/);
 });
 test('history decoder accepts compact HA states and keeps unknown gaps',()=>{
   const rows=normalizeHistory([{s:'22',lu:10},{s:'unavailable',lu:20},{state:'23',last_updated:'1970-01-01T00:00:30Z'}]);
@@ -539,7 +537,7 @@ test('temperature comparison explicitly shows absent advance forecasts and nulla
   const row={cycle_id:'night',started_at:100,start_known:true,forecast:null,actual:[{ts:100,temperature:21},{ts:400,temperature:null},{ts:700,temperature:21.2}]};
   p.comparisonStart=100;p.comparisonEnd=1000;p.comparisonData={start:100,end:1000,cycles:[row],actual:row.actual};
   p.attrs=()=>({});p.shadowRoot={querySelector:()=>null};p.clientWidth=390;
-  const text=p.temperatureComparison();assert.match(text,/не відновлено заднім числом/);
+  const text=p.temperatureComparison();assert.match(text,/Збереженого прогнозу немає/);
   assert.doesNotMatch(text,/data-comparison-line="forecast"/);assert.match(text,/data-comparison-line="actual"/);
 });
 test('comparison dates use HA timezone across the autumn DST transition',()=>{
@@ -902,10 +900,10 @@ test('accuracy chart retains pooled previous models when the active version has 
       rolling_groups:[make(6,null,.32,10),make(1,null,.19,1),{...make(12,null,8.,99),equipment_version:18}]}}};
   p.attrs=k=>data[k]||{};p.state=()=>'';p.time=()=>'';p.compactMetric=()=>'';p.temperatureComparison=()=>'';p.modelTechnical=()=>'';p.historyBars=()=>'';
   let markup=p.model();
-  assert.match(markup,/усі зіставні версії моделі/);
+  assert.match(markup,/За 7 днів/);
   assert.match(markup,/0,32/);
-  assert.match(markup,/v11 · активна/);
-  assert.match(markup,/v9/);
+  assert.doesNotMatch(markup,/v11 · активна/);
+  assert.doesNotMatch(markup,/v9/);
   assert.doesNotMatch(markup,/8,00/);
   p.accuracyDays=14;
   markup=p.model();
@@ -983,4 +981,26 @@ test('48 hour advisory uses a matching plan and never draws repeat heat as comma
   assert.equal(p.forecastData().horizon_hours,48);
   assert.deepEqual(p.forecastData().heat_segments,[]);
   outlook.plan_id='other';assert.equal(p.forecastData().horizon_hours,24);
+});
+
+test('night uses completed cycle and never borrows energy for other dates',()=>{
+ const p=Object.create(HeatingAIPanel.prototype);
+ const c={start:100,end:1100,energy_complete:true,known_energy_kwh:12.34,comfort_violation_minutes:65,sensor_coverage:.98};
+ p.attrs=k=>k==='controller_quality'?{last_completed_cycle:c}:{};
+ p.time=()=>'';p.render=()=>{};p.setComparisonDays(0);
+ assert.deepEqual(p.comparisonWindow(),{start:100,end:1100});
+ assert.match(p.temperatureComparison(),/12,34/);
+ p.setComparisonDays(1);assert.doesNotMatch(p.temperatureComparison(),/12,34/);
+});
+
+test('daily accuracy leaves unverified days blank and supports separate horizons',()=>{
+ const p=Object.create(HeatingAIPanel.prototype);
+ const groups=[{horizon:6,daily:[['2026-12-10',.21,1],['2026-12-12',.1,3]]},
+   {horizon:1,daily:[['2026-12-11',.04,2],['2026-12-12',.05,4]]}];
+ const plot=()=>p.accuracyTrend(groups,Date.parse('2026-12-13T08:00:00Z')/1000);
+ assert.doesNotMatch(plot(),/<line /);
+ assert.match(plot(),/0,21 °C/);
+ p.trendHours=1;
+ assert.match(plot(),/<line /);
+ assert.doesNotMatch(plot(),/0,21 °C/);
 });

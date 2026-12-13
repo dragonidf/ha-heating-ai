@@ -283,6 +283,8 @@ def check_compact_overview(page):
         planned_minutes:30,confirmed_completed_minutes:0,confirmed_kwh:0,manual_completed_minutes:12,
         reserve_sufficient:null,predicted_sufficient:true}}}})""")
     page.locator('nav [data-tab="model"]').click()
+    page.locator('nav [data-tab="settings"]').click()
+    page.locator('[data-tech]').click()
     if not page.locator('.history-execution[open]').count():page.locator('.history-execution>summary').click()
     page.locator('.execution-details>summary').click()
     metrics=page.locator('[data-reserve-execution]')
@@ -316,17 +318,26 @@ def check_compact_tabs(page):
     assert page.evaluate('calls.at(-1).data.value')==65
     page.evaluate('calls=[];panel.hass=mockHass')
     page.locator('nav [data-tab="model"]').click()
-    assert page.locator('.model-page .model-status-new .compact-metric').count()==4
-    assert page.locator(".model-accuracy svg").is_visible()
+    assert page.locator('.report-summary strong').count()==3
+    assert page.locator('.model-tools,.history-raw').count()==0
+    assert page.locator('.report-learning').get_attribute('open') is None
+    page.wait_for_selector('[data-show-forecast]')
+    page.locator('[data-show-forecast]').click()
+    assert page.locator('[data-comparison-line="forecast"]').count()==0
+    page.locator('[data-show-forecast]').click()
+    assert page.locator('[data-comparison-line="forecast"]').count()>0
+    assert page.locator(".model-accuracy .report-points").is_visible()
     original_size = page.viewport_size
     for scheme in ("light", "dark"):
         page.emulate_media(color_scheme=scheme)
         for width in (320, 1440):
             page.set_viewport_size({"width": width, "height": 900})
-            assert page.locator(".model-accuracy svg").is_visible()
+            assert page.locator(".model-accuracy .report-points").is_visible()
             assert page.evaluate("document.documentElement.scrollWidth<=innerWidth")
     page.emulate_media(color_scheme="light")
     page.set_viewport_size(original_size)
+    page.locator('nav [data-tab="settings"]').click()
+    page.locator('[data-tech]').click()
     assert page.locator('.history-group[open]').count()==0
     assert page.locator('.history-group').count()==6
     page.locator('.history-power>summary').click()
@@ -395,6 +406,8 @@ def check_compact_tabs(page):
         baseline:{kwh:17,at:Date.now()/1000},change_sources:['weather']},stress_scenarios:[
         {name:'cold_low_solar',deficit_degree_hours:0.4,hypothetical:true}]}}})""")
     page.locator('nav [data-tab="model"]').click()
+    page.locator('nav [data-tab="settings"]').click()
+    page.locator('[data-tech]').click()
     if not page.locator('.history-execution[open]').count():page.locator('.history-execution>summary').click()
     page.locator('.execution-details>summary').click()
     assert '16,50' in page.locator('[data-cycle-budget]').inner_text()
@@ -630,6 +643,9 @@ def main(engine='chromium'):
                 page.locator(f'nav [data-tab="{tab}"]').click()
                 if tab=='overview' and not page.locator('.overview-details[open]').count():page.locator('.overview-details>summary').click()
                 reachable.update(page.locator('[data-control],[data-press]').evaluate_all('els=>els.map(el=>el.dataset.control || el.dataset.press)'))
+                if tab=='settings':
+                    page.locator('[data-tech]').click()
+                    reachable.update(page.locator('[data-control],[data-press]').evaluate_all('els=>els.map(el=>el.dataset.control || el.dataset.press)'))
             assert expected_controls<=reachable, ('Missing original controls',expected_controls-reachable)
             page.locator('nav [data-tab="overview"]').click()
             if not page.locator('.overview-details[open]').count():page.locator('.overview-details>summary').click()
@@ -768,6 +784,8 @@ def main(engine='chromium'):
             page.locator('.heat-sources').screenshot(path=str(ARTIFACTS/f'heating-sources-light-{engine}.png'))
             page.locator('nav [data-tab="model"]').click()
             page.evaluate("setHeatingScenario({'sensor.heating_ai_summary':{state:'Звіт зі старого джерела'}})")
+            page.locator('nav [data-tab="settings"]').click()
+            page.locator('[data-tech]').click()
             diagnostics=page.locator('.model-page .diagnostics-card')
             diagnostics.wait_for(state='attached')
             assert diagnostics.locator('h2').text_content()=='Стан системи'
@@ -888,6 +906,24 @@ def main(engine='chromium'):
             assert phone.evaluate('comparisonRequests.at(-1).end-comparisonRequests.at(-1).start')==7*86400
             phone.locator('.comparison-plot').tap()
             assert 'Фактична' in phone.locator('.comparison-readout').inner_text()
+            phone.evaluate('''() => {
+                const end=Math.floor(Date.now()/1000)-3600;
+                const groups=[1,6].map(horizon=>({horizon,equipment_version:8,physical_mode:'auto',
+                    basis:'sensor_report',periods:{7:{count:3,mae:.12}},
+                    daily:[[new Date(end*1000).toISOString().slice(0,10),.12,3]]}));
+                setHeatingScenario({'sensor.heating_power_model':{attributes:{equipment_version:8,profile:{physical_mode:'auto'}}},
+                  'sensor.heating_controller_quality':{attributes:{observation_cohort:null,accuracy_revision:null,
+                    last_completed_cycle:{start:end-28800,end,energy_complete:true,known_energy_kwh:11.25,prestart_kwh:18},
+                    accuracy_periods:{as_of:end,rolling_groups:groups}}}});
+                mockHass.states=panel.hass.states;
+            }''')
+            phone.locator('[data-comparison-days="0"]').tap()
+            phone.wait_for_function('panel.comparisonPending===null')
+            assert '11,25' in phone.locator('.report-energy').inner_text()
+            phone.locator('.report-trend summary').tap()
+            phone.locator('[data-trend="1"]').tap()
+            assert phone.locator('.report-trend circle').count()==1
+            assert phone.evaluate('document.documentElement.scrollWidth <= innerWidth')
             mobile.close()
             browser.close()
             print(f'{engine}: browser checks passed: extended forecast toggle, physical modes/independent watts, equipment settings without device commands, compact grouping/order/heights, boiler and five fireplace states, conditional forecast warnings, unavailable energy, unique IDs, ten widths, touch/rotation, stable charts and current diagnostics.')
