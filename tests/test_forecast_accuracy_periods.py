@@ -96,6 +96,7 @@ class ForecastAccuracyPeriodsTests(unittest.TestCase):
               self.row(1,6.,model_version=11,schedule_known=False)]
         result=forecast_accuracy_periods(rows,self.now,pool_models=True)
         self.assertEqual(result['count_basis'],'unique_report_across_versions')
+        self.assertEqual(next(g for g in result['groups'] if g['equipment_version']==1 and g['schedule_known'])['daily'], [['2026-11-24', .4, 1], ['2026-11-25', .2, 1]])
         self.assertEqual(len(result['groups']),3)
         group=next(g for g in result['groups'] if g['equipment_version']==1 and g['schedule_known'])
         p=group['periods']['7']

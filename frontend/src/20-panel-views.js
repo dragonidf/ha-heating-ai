@@ -29,7 +29,7 @@
     const data=this.historyData,start=data.end-this.historyRange*3600,end=data.end,g=this.historyGeometry(),right=g.width-g.right;
     const shown=historySeries.filter(([key])=>this.historyVisible.has(key));
     const values=shown.flatMap(([key])=>windowHistory(data.rows[key],start,end).map(r=>numeric(r.state)).filter(v=>v!==null));
-    const low=values.length?Math.floor(Math.min(...values)-.5):20,high=values.length?Math.ceil(Math.max(...values)+.5):24;
+    const low=values.length?Math.floor(Math.min(...values)*5-0.5)/5:20,high=values.length?Math.ceil(Math.max(...values)*5+0.5)/5:24;
     const x=ts=>g.left+(Math.max(start,Math.min(end,ts))-start)/(end-start)*Math.max(1,right-g.left);
     const y=value=>g.bottom-(value-low)/(high-low)*(g.bottom-g.top);
     const boiler=activityIntervals(data.rows.boiler_active,data.rows.boiler_stage,start,end);
@@ -489,56 +489,105 @@
     const zone=this.hass?.config?.time_zone||'Europe/Kyiv';
     const day=stamp=>new Intl.DateTimeFormat('sv-SE',{timeZone:zone}).format(new Date(stamp*1000));
     const draft=this.comparisonDateDraft||{};
-    const controls=`<div class="comparison-tools"><div class="history-ranges" role="group" aria-label="Період порівняння">${[[1,'24 год'],[7,'7 днів'],[30,'30 днів']].map(([days,label])=>`<button data-comparison-days="${days}" aria-pressed="${this.comparisonDays===days}">${label}</button>`).join('')}</div><button class="history-refresh" data-comparison-refresh aria-label="Оновити порівняння" ${this.comparisonPending?'disabled':''}>↻</button></div><details class="comparison-dates"><summary>Обрати дати</summary><div><label>Від<input type="date" data-comparison-date="from" aria-label="Початкова дата" value="${h(draft.from||day(start))}" max="${day(Date.now()/1000)}"></label><label>До<input type="date" data-comparison-date="to" aria-label="Кінцева дата" value="${h(draft.to||day(end))}" max="${day(Date.now()/1000)}"></label><button data-comparison-apply>Показати</button></div></details><p class="comparison-period muted">${h(this.time(start,true))} — ${h(this.time(end,true))}</p>`;
+    const controls=`<div class="comparison-tools"><div class="history-ranges" role="group" aria-label="Період порівняння">${[...(this.lastNight()?[[0,'Ніч']]:[]),[1,'Доба'],[7,'7 днів'],[30,'30 днів']].map(([days,label])=>`<button data-comparison-days="${days}" aria-pressed="${this.comparisonDays===days}">${label}</button>`).join('')}</div><button class="history-refresh" data-comparison-refresh aria-label="Оновити порівняння" ${this.comparisonPending?'disabled':''}>↻</button></div><details class="comparison-dates"><summary>${h(this.time(span.start,true))} – ${h(this.time(span.end,true))} ▾</summary><div><label>Від<input type="date" data-comparison-date="from" aria-label="Початкова дата" value="${h(draft.from||day(span.start))}" max="${day(Date.now()/1000)}"></label><label>До<input type="date" data-comparison-date="to" aria-label="Кінцева дата" value="${h(draft.to||day(span.end))}" max="${day(Date.now()/1000)}"></label><button data-comparison-apply>Показати</button></div></details>`;
     const cycles=Array.isArray(data?.cycles)?data.cycles:[],actual=Array.isArray(data?.actual)?data.actual:[];
     const forecasts=cycles.map((c,i)=>({cycle:c,finish:Math.min(end,cycles.slice(i+1).find(next=>isTrue(next.start_known))?.started_at??end),points:c.forecast?.curve||[]}));
     const visible=p=>numeric(p.ts)!==null&&Number(p.ts)>=start&&Number(p.ts)<=end;
-    const values=[...actual,...forecasts.flatMap(f=>f.points.filter(p=>Number(p.ts)>=Number(f.cycle.started_at)&&Number(p.ts)<=f.finish))].filter(visible).map(p=>numeric(p.temperature)).filter(v=>v!==null);
+    const values=[...actual,...actual.map(p=>({ts:p.ts,temperature:p.lower})),...(this.hideForecast?[]:forecasts).flatMap(f=>f.points.filter(p=>Number(p.ts)>=Number(f.cycle.started_at)&&Number(p.ts)<=f.finish))].filter(visible).map(p=>numeric(p.temperature)).filter(v=>v!==null);
     const width=Math.max(220,Math.round(this.shadowRoot?.querySelector('.comparison-plot')?.clientWidth||Math.min(this.clientWidth-64||600,900)));
-    const height=220,left=42,right=12,top=15,bottom=180;
-    const low=values.length?Math.floor(Math.min(...values)-.5):20,high=values.length?Math.ceil(Math.max(...values)+.5):24;
+    const height=210,left=42,right=12,top=12,bottom=134;
+    const low=values.length?Math.floor(Math.min(...values)*5-0.5)/5:20,high=values.length?Math.ceil(Math.max(...values)*5+0.5)/5:24;
     const x=ts=>left+(Number(ts)-start)/(end-start)*(width-left-right),y=v=>bottom-(Number(v)-low)/(high-low)*(bottom-top);
     // Stop at real endpoints; keep gaps and separate independently frozen issues.
     const paths=(points,gap)=>{
       const out=[];let path='',last=null;
       for(const p of points){const ts=numeric(p.ts),v=numeric(p.temperature);
-        if(ts===null||v===null||last!==null&&ts-last>gap){if(path)out.push(path);path='';}
+        if(ts===null||v===null||last!==null&&ts-last>gap){if(path)out.push(path.includes("L")?path:path+"h0.1");path='';}
         if(ts!==null&&v!==null)path+=`${path?'L':'M'}${x(ts).toFixed(2)},${y(v).toFixed(2)} `;
         last=ts;
       }
-      if(path)out.push(path);return out;
+      if(path)out.push(path.includes("L")?path:path+"h0.1");return out;
     };
     const grid=Array.from({length:5},(_,i)=>{const value=low+(high-low)*i/4;return `<line x1="${left}" x2="${width-right}" y1="${y(value)}" y2="${y(value)}" class="comparison-grid"/><text x="${left-8}" y="${y(value)+4}" text-anchor="end">${fmt(value,1)}</text>`;}).join('');
     const count=width<520?3:6;
     const ticks=Array.from({length:count+1},(_,i)=>{const ts=start+(end-start)*i/count;
       const label=new Intl.DateTimeFormat('uk-UA',{timeZone:zone,...(end-start>86400?{day:'2-digit',month:'2-digit'}:{hour:'2-digit',minute:'2-digit'})}).format(new Date(ts*1000));
-      return `<text x="${x(ts)}" y="248" text-anchor="${i===0?'start':i===count?'end':'middle'}">${h(label)}</text>`;}).join('');
+      return `<text x="${x(ts)}" y="204" text-anchor="${i===0?'start':i===count?'end':'middle'}">${h(label)}</text>`;}).join('');
     const forecastPaths=forecasts.flatMap(f=>paths(f.points.filter(p=>Number(p.ts)>=Number(f.cycle.started_at)&&Number(p.ts)<=f.finish),3600)).map(d=>`<path data-comparison-line="forecast" d="${d}" fill="none" stroke="var(--history-return)" stroke-width="2" stroke-dasharray="5 4"/>`).join('');
-    const actualPaths=paths(actual,1200).map(d=>`<path data-comparison-line="actual" d="${d}" fill="none" stroke="var(--history-room)" stroke-width="2.5"/>`).join('');
-    const comfort=paths(actual.map(p=>({...p,temperature:p.lower})),1200).concat(paths(actual.map(p=>({...p,temperature:p.upper})),1200))
-      .map(d=>`<path data-comparison-comfort d="${d}" fill="none" stroke="var(--muted)" opacity=".6" stroke-dasharray="2 5"/>`).join('');
-    const events=[...(data?.markers||[]),...forecasts.flatMap(f=>f.points.flatMap(p=>(p.heat_segments||[]).map(s=>({...s,kind:'planned_heat'}))))];
-    const labels={actual_heat:'Фактичний нагрів',planned_heat:'Запланований нагрів',fireplace_heat:'Працював камін',grid_off:'Мережі немає',unknown:'Немає достовірних даних',model_change:'Зміна моделі'};
-    const markers=events.filter(m=>Number(m.end)>=start&&Number(m.start)<=end).map(m=>{
-      const a=x(Math.max(start,Number(m.start))),b=x(Math.min(end,Number(m.end))),kind=m.kind;
-      const title=`${labels[kind]||kind} · ${this.time(Number(m.start),true)}${kind==='model_change'?' · v'+m.model_version:''}`;
-      if(kind==='model_change')return `<path data-comparison-marker="${h(kind)}" d="M${a} ${top}V${bottom}" stroke="var(--muted)" stroke-dasharray="3 5"><title>${h(title)}</title></path>`;
-      const lane=kind==='planned_heat'?bottom-12:kind==='actual_heat'?bottom-6:kind==='fireplace_heat'?bottom-18:top;
-      const color=kind==='actual_heat'?'var(--source-red)':kind==='planned_heat'?'var(--history-return)':kind==='fireplace_heat'?'var(--fireplace, #d97706)':'var(--muted)';
-      return `<rect data-comparison-marker="${h(kind)}" x="${a}" y="${lane}" width="${Math.max(2,b-a)}" height="${kind==='grid_off'||kind==='unknown'?bottom-top:4}" fill="${color}" opacity="${kind==='grid_off'||kind==='unknown'?'.10':'.85'}"><title>${h(title)}</title></rect>`;
-    }).join('');
+    const actualPaths=paths(actual,1200).map(d=>`<path data-comparison-line="actual" d="${d}" stroke-linecap="round" fill="none" stroke="var(--history-room)" stroke-width="2.5"/>`).join('');
+    const comfort=paths(actual.map(p=>({...p,temperature:p.lower})),1200)
+      .map(d=>`<path data-comparison-comfort d="${d}" fill="none" stroke="var(--report-mint)" stroke-width="1.6" stroke-dasharray="4 3"/>`).join('');
+    const lane=(kind,label,top,color)=>{
+      const segments=(data?.markers||[]).filter(m=>m.kind===kind&&m.end>start&&m.start<end);
+      const bars=segments.map(m=>{
+        const a=x(Math.max(start,m.start)),b=x(Math.min(end,m.end));
+        return `<rect data-comparison-marker="${kind}" x="${a}" y="${top}" width="${Math.max(.6,b-a)}" height="9" fill="${color}"><title>${h(this.time(m.start))} – ${h(this.time(m.end))}</title></rect>`;
+      }).join('');
+      return `<text x="0" y="${top+9}">${label}</text><rect x="${left}" y="${top}" rx="3" width="${width-left-right}" height="9" fill="currentColor" opacity=".09"/>${bars}`;
+    };
+    const lanes=lane('grid_off','Без ел.',146,'var(--report-red)')+lane('actual_heat','Котел',164,'var(--report-gold)');
     const cursor=numeric(this.comparisonCursor),cross=cursor!==null?`<line x1="${x(cursor)}" x2="${x(cursor)}" y1="${top}" y2="${bottom}" stroke="currentColor" stroke-dasharray="3 4"/>`:'';
-    const svg=`<div class="comparison-plot" tabindex="0" role="img" aria-label="Очікувана і фактична температура за вибрані дати. Стрілки змінюють час."><svg viewBox="0 0 ${width} ${height}" width="100%" height="${height}"><defs><clipPath id="comparison-clip"><rect x="${left}" y="${top}" width="${width-left-right}" height="${bottom-top}"/></clipPath></defs>${grid}${ticks}<g clip-path="url(#comparison-clip)">${markers}${comfort}${forecastPaths}${actualPaths}${cross}</g></svg></div><div class="comparison-zoom" role="group" aria-label="Масштаб графіка"><button data-comparison-zoom="in" aria-label="Збільшити масштаб">+</button><button data-comparison-zoom="out" aria-label="Зменшити масштаб">−</button><button data-comparison-zoom="reset">Увесь період</button></div>`;
+    const svg=`<div class="comparison-plot" tabindex="0" role="img" aria-label="Очікувана і фактична температура за вибрані дати. Стрілки змінюють час."><svg viewBox="0 0 ${width} ${height}" width="100%" height="${height}"><defs><clipPath id="comparison-clip"><rect x="${left}" y="${top}" width="${width-left-right}" height="${bottom-top}"/></clipPath></defs>${grid}${ticks}<g clip-path="url(#comparison-clip)">${comfort}${this.hideForecast?'':forecastPaths}${actualPaths}${cross}</g>${lanes}</svg></div><div class="comparison-zoom" role="group" aria-label="Масштаб графіка"><button data-comparison-zoom="in" aria-label="Збільшити масштаб">+</button><button data-comparison-zoom="out" aria-label="Зменшити масштаб">−</button><button data-comparison-zoom="reset">Увесь період</button></div>`;
     const nearest=points=>points.filter(p=>numeric(p.temperature)!==null).reduce((a,p)=>!a||Math.abs(Number(p.ts)-cursor)<Math.abs(Number(a.ts)-cursor)?p:a,null);
-    const measured=cursor===null?null:nearest(actual),expected=cursor===null?null:nearest(forecasts.flatMap(f=>cursor>=Number(f.cycle.started_at)&&cursor<=f.finish?f.points:[]));
+    const measured=cursor===null?null:nearest(actual),expected=cursor===null||this.hideForecast?null:nearest(forecasts.flatMap(f=>cursor>=Number(f.cycle.started_at)&&cursor<=f.finish?f.points:[]));
     const readout=cursor===null?'':`${this.time(cursor,true)} · Очікувана ${fmt(expected&&Math.abs(Number(expected.ts)-cursor)<=1800?expected.temperature:null)} °C · Фактична ${fmt(measured&&Math.abs(Number(measured.ts)-cursor)<=600?measured.temperature:null)} °C`;
-    const missing=cycles.filter(c=>!c.forecast).length;
-    const coverage=forecasts.reduce((sum,f)=>sum+f.points.slice(1).reduce((n,p,i)=>{
-      const previous=f.points[i];return n+(Number(p.ts)-Number(previous.ts)<=3600?Math.max(0,Math.min(Number(p.ts),f.finish)-Math.max(Number(previous.ts),start,Number(f.cycle.started_at))):0);
-    },0),0);
-    const status=this.comparisonError||data?.error||(this.comparisonPending?'Читаємо збережені дані… Якщо відповідь не надійде за 25 секунд, з’явиться кнопка повтору.':!actual.length?'Фактичних вимірів за цей період немає.':!forecastPaths?'Завчасних прогнозів за цей період не збережено. Показано фактичну температуру.':'');
-    const sources=`<details class="comparison-sources"><summary>Джерела прогнозу · ${cycles.filter(c=>c.forecast).length} з ${cycles.length} циклів</summary><p class="muted note">Пунктир — незмінний прогноз, виданий щонайменше за 12 годин до контрольного початку вікна або підтвердженого нагріву. Фактичну давність наведено нижче. Нові перерахунки його не замінюють. Пропуски не відновлено заднім числом.</p>${cycles.map(c=>`<p class="comparison-source"><strong>${h(this.time(Number(c.started_at),true))}</strong><span>${c.forecast?`Прогноз від ${h(this.time(Number(c.forecast.at),true))} · за ${fmt((Number(c.started_at)-Number(c.forecast.at))/3600,2)} год${c.forecast.source==='archive'?' · оригінал з архіву':''}`:'Завчасний прогноз не збережено'}</span></p>`).join('')}${data?.warnings?.length?'<p class="warn note">Частина архіву недоступна. Відсутні ділянки залишено порожніми.</p>':''}</details>`;
-    return this.section('Прогноз і фактична температура',controls+svg+`<div class="comparison-legend"><span>┄ Завчасний прогноз · від 12 год</span><span>━ Фактична температура</span><span>··· Межі комфорту</span><span>Смужки: план / котел / камін · тло: мережа / прогалини</span></div><p class="comparison-readout muted" aria-live="polite">${h(readout)}</p>${status?`<p class="comparison-status ${this.comparisonError||data?.error?'warn':''}" role="status">${h(status)}</p>`:''}${data&&coverage<(end-start)-300?`<p class="comparison-coverage muted">Збережений прогноз: ${fmt(coverage/3600,1)} з ${fmt((end-start)/3600,0)} год. Решта — без завчасних даних.</p>`:''}${missing?`<p class="muted note">Без завчасного прогнозу: ${missing} циклів.</p>`:''}`+sources,'comparison-card');
+    const status=this.comparisonError||data?.error||(this.comparisonPending?'Завантаження…':data?.warnings?.length?'Частина історії недоступна.':!actualPaths?'Фактичних вимірів за цей період немає.':!forecastPaths?'Показано фактичну температуру. Збереженого прогнозу немає.':'');
+    const legend=`<div class="report-key"><span>━ Факт</span><span>┄ Нижня межа</span>${forecastPaths?`<button data-show-forecast aria-pressed="${!this.hideForecast}">┄ Прогноз</button>`:''}</div>`;
+    const report=this.reportSummary(span,data);
+    return `<h1 class="report-title">Історія</h1><div class="report-select">${controls}</div>${report.summary}
+      <section class="card comparison-card"><h2>Температура в будинку · °C</h2>${legend}${svg}
+      <div class="report-times">${report.times}</div>
+      <div class="comparison-readout muted" aria-live="polite">${h(readout)}</div>
+      ${status?`<p class="comparison-status" role="status">${h(status)}</p>`:''}</section>${report.energy}`;
+  }
+  reportSummary({start,end},data) {
+    const night=this.lastNight();
+    const exact=night&&Number(night.start)===start&&Number(night.end)===end?night:null;
+    const actual=(data?.actual||[]).filter(p=>p.ts>=start&&p.ts<=end);
+    const temps=actual.map(p=>numeric(p.temperature)).filter(v=>v!==null);
+    const duration=value=>{
+      if(numeric(value)===null)return '—';
+      const min=Math.round(value);
+      return min<60?min+' хв':Math.floor(min/60)+' год '+String(min%60).padStart(2,'0')+' хв';
+    };
+    // Only integrate adjacent reports. Keep gaps out of both the numerator and coverage.
+    let known=0,below=0;
+    for(let i=1;i<actual.length;i++){
+      const a=actual[i-1],b=actual[i],seconds=b.ts-a.ts;
+      if(seconds<=0||seconds>420||[a.temperature,b.temperature,a.lower].some(v=>numeric(v)===null))continue;
+      known+=seconds;
+      const left=a.lower-a.temperature,right=a.lower-b.temperature;
+      if(left>0&&right>0)below+=seconds;
+      else if(left>0||right>0)below+=seconds*Math.max(left,right)/Math.abs(left-right);
+    }
+    const cold=numeric(exact?.comfort_violation_minutes)??(known?below/60:null);
+    const coverage=numeric(exact?.sensor_coverage)??(known?known/(end-start):null);
+    const cycles=exact?[exact]:(data?.energy_cycles||[]).filter(c=>c.start>=start&&c.end<=end&&c.end<=Date.now()/1000).map(c=>{
+      const q=c.quality_report||{};
+      const parts=[numeric(c.observed_kwh),numeric(c.calculated_kwh)];
+      const sum=parts.every(v=>v===null)?null:(parts[0]??0)+(parts[1]??0);
+      return {...q,energy_complete:c.complete,known_energy_kwh:numeric(q.known_energy_kwh)??(isTrue(c.complete)?numeric(c.meter_kwh):null)??(sum===0&&!isTrue(c.complete)?null:sum),
+        prestart_kwh:q.prestart_kwh??c.last_prestart?.kwh,auto_kwh:q.auto_kwh??c.last_prestart?.auto_kwh};
+    });
+    const total=key=>cycles.length&&cycles.every(c=>numeric(c[key])!==null)?cycles.reduce((n,c)=>n+Number(c[key]),0):null;
+    const fact=total('known_energy_kwh'),partial=cycles.some(c=>!isTrue(c.energy_complete));
+    const metric=(title,value)=>`<div><small>${title}</small><strong>${value}</strong></div>`;
+    const summary=`<section class="card report-summary">
+      ${metric('Мінімум',temps.length?fmt(Math.min(...temps),2)+' °C':'—')}
+      ${metric('Нижче межі',duration(cold))}
+      ${metric(exact?'Спожито':'За цикли',fact===null?'—':fmt(fact,2)+'<small>кВт·год'+(partial?' · частково':'')+'</small>')}
+      ${coverage===null?'':`<small>Дані за ${fmt(coverage*100,1)} % часу</small>`}</section>`;
+    const bars=[[partial?'Частковий облік':'Факт',fact],['План на старт',total('prestart_kwh')],['Оцінка AUTO',total('auto_kwh')]].filter(([,v])=>v!==null);
+    const max=Math.max(.01,...bars.map(([,v])=>v));
+    const energy=bars.length?`<section class="card report-energy"><h2>${exact?'Енергія за ніч':'Завершені цикли · '+cycles.length} <small>кВт·год</small></h2>
+      ${bars.map(([name,v])=>`<div><span>${name}</span><i><b style="width:${100*v/max}%"></b></i><strong>${fmt(v,2)}</strong></div>`).join('')}</section>`:'';
+    const minutes=kind=>{
+      const ranges=(data?.markers||[]).filter(m=>m.kind===kind);
+      return ranges.length?ranges.reduce((n,m)=>n+(m.end-m.start)/60,0):null;
+    };
+    const times=`<span>Без мережі <b>${duration(minutes('grid_off'))}</b></span>
+      <span>Нагрів <b>${duration(exact?.execution?.confirmed_heating_minutes??minutes('actual_heat'))}</b></span>`;
+    return {summary,energy,times};
   }
   monthlyEnergy() {
     const key=this.attrs('system_settings').values?.power_accounting_method==='inlet'?'energy_accounted_monthly':'energy_monthly';
@@ -564,6 +613,7 @@
     return `<div class="overview"><section class="hero card" data-tone="${h(status.tone)}"><div class="hero-temperature"><span class="eyebrow">У будинку</span><button class="temperature entity-value" data-info="${h(this.id('temperature'))}" aria-label="Температура в будинку ${fmt(this.state('temperature'))} °C: детальніше">${fmt(this.state('temperature'))}<span>°C</span></button><div class="hero-comfort"><button data-info="${h(this.id('target'))}">Ціль <strong>${fmt(c.target_temperature)}°</strong></button><button data-info="${h(this.id('forecast'))}">Мін. прогноз <strong>${this.controllerHealth().stale?'—':fmt(this.state('forecast'))}°</strong></button></div></div><div class="hero-status"><button class="status-kicker" data-info="${h(this.id('mode'))}"><i aria-hidden="true"></i>${h(this.state('mode')==='Спостереження'?'Спостереження':this.state('mode')==='Штатний auto'?'Штатний AUTO':'Автокерування')}</button><h1><button aria-label="${h(status.label+'. '+status.reason)}" data-info="${h(this.id('controller'))}">${h(status.label)}</button></h1><button class="hero-outside" data-info="${h(this.id('outside'))}"><span>Надворі</span><strong>${fmt(this.state('outside'))} °C</strong></button></div>${['blocked','error','paused'].includes(status.tone)?`<p class="muted note" role="status">${h(status.reason)}</p>`:''}<div class="hero-energy">${this.compactMetric('Факт · минулі 24 год',fmt(this.state('energy_24h'),1),'кВт·год','energy_24h')}${this.compactMetric('План · наступні 24 год',fmt(this.controllerHealth().stale?null:f.planned_kwh,1),'кВт·год','forecast')}</div></section><details class="next-action card" data-tone="${h(action.tone)}"><summary><div><span class="eyebrow">${h(action.title)}${action.tone==='warning'?'<em class="conditional-plan"> · Умовний план</em>':''}</span><strong>${h(action.value)}</strong></div><span class="more-label">Більше <span aria-hidden="true">⌄</span></span></summary><div class="next-action-details"><p class="muted">${h(action.detail)}</p>${this.heatingPlan()}${this.manualEnergyControls()}</div></details>${this.forecastOverview()}<div class="heat-sources">${this.boilerOverview()}${this.fireplaceOverview()}</div><section class="card history-card compact-history">${this.historyChart()}${this.monthlyEnergy()}</section><details class="card overview-details"><summary>Енергія й погода · докладніше</summary>${this.energyComparison()}<div class="columns">${this.section('Енергія по годинах','<div class="native" data-native="energy"></div>')}${this.section('Погода','<div class="native" data-native="weather"></div>'+this.field('weather_refresh','Оновити погоду'))}</div></details></div>`;
   }
   settings() {
+    if(this.technicalOpen)return `<div class="model-page compact-page"><h1>Технічна діагностика</h1><button class="text-button" data-tech>‹ Налаштування</button>${this.modelTechnical()}${this.evidenceBreakdown(this.attrs('model'))}</div>`;
     this.syncSystemSettings();
     const fields=items=>items.map(([key,label])=>this.field(key,label)).join('');
     const tuning=(key,fallback)=>this.systemFields().find(f=>f.key===key)?.value??fallback;
@@ -574,7 +624,7 @@
     ${this.section('Години нагріву',`${this.field('strategy','Планування нагріву')}<div class="control-grid">${fields([['start','Дозволено з'],['end','Дозволено до']])}</div>${this.row('Одноразовий запит',this.state('restore_status'))}`)}
     ${this.section('Циркуляція',`<div class="circulation-config"><div class="control-grid circulation-mode">${fields([['fan_control','Автоматичні команди'],['fan_mode','Режим циркуляції']])}</div><div class="control-grid thirds circulation-levels">${fields([['fan_night_limit','1 · Ніч'],['fan_speed','2 · День стандарт'],['fan_intense_speed','3 · День інтенсив']])}</div></div><details class="inline-help"><summary>Коли змінюється рівень</summary><p>${h(tuning('fan_night_start','23:00'))}–${h(tuning('fan_night_end','07:00'))} — рівень 1. Удень при інтенсивному горінні — 3, за інших умов — 2. Нічна швидкість не перевищує стандартну, інтенсивна — не нижча за неї.</p><p>Запуск при різниці від ${fmt(tuning('fire_start_delta',5))} °C; нижче ${fmt(tuning('fire_stop_delta',3))} °C протягом ${fmt(tuning('fire_cooldown_seconds',300)/60)} хв — зупинка. При різниці нижче ${fmt(tuning('fire_fast_stop_delta',4))} °C і тренді ${fmt(tuning('fire_fast_stop_slope',-2))} °C/год або нижче — зупинка без затримки.</p></details>`, 'circulation-settings','fireplace-settings')}
     </div><details class="card additional-settings"><summary>Додаткові налаштування котла</summary><div class="settings-grid">    ${this.section('Котел',`<div class="control-grid">${this.equipmentFields(['boiler_power_mode'])}${this.field('native_setpoint','Уставка штатного резерву')}${fields([['monthly_budget','Місячний орієнтир'],['session_limit','Ліміт сеансу, хв']])}</div><p class="muted note">Вкажіть режим на самому котлі. Цей вибір не перемикає обладнання.</p>${this.equipmentSave()}`)}
-    </div></details>${this.systemSettings()}</div>`;
+    </div></details>${this.systemSettings()}<button class="text-button" data-tech>Технічна діагностика ›</button></div>`;
   }
   systemSettings() {
     const a=this.attrs('system_settings'),query=(this.settingsQuery||'').trim().toLocaleLowerCase('uk-UA');
@@ -891,12 +941,7 @@
     </details>`;
   }
   model() {
-    const a=this.attrs('model'),q=this.qualityAttributes(),p=this.attrs('power_model'),f=this.attrs('forecast');
-    const m=p.measured_calibration||{},c=q.last_completed_cycle||{};
-    const thermal=a.learning_eligibility||{},holdout=a.thermal_holdout||{};
-    const label={collecting:'Збирає дані',insufficient_data:'Недостатньо даних',evaluating:'Перевіряє кандидата',accepted:'Коефіцієнти оновлено',rejected:'Кандидат відхилено',frozen:'Призупинено',rolled_back:'Відкат'};
-    const gates={no_windows:'Немає незалежних теплових вікон',qualified_inputs_required:'Очікуємо фізичних вимірювань',independent_holdout:'Недостатньо контрольних днів',holdout_forecasts_required:'Очікуємо перевірку на 1 і 3 години',cooling_holdout_passed:'Перевірка тепловтрат пройдена',held_out_no_improvement:'На контрольних даних поліпшення немає',current_conditions_unqualified:'Умови не дозволяють застосувати модель'};
-    const metric=(k,v,u='')=>this.compactMetric(k,v,u,'model');
+    const a=this.attrs('model'),q=this.qualityAttributes(),p=this.attrs('power_model');
     const period=[7,14,30].includes(this.accuracyDays)?this.accuracyDays:7;
     const active=a.active_version??a.parameters?.version;
     const sameScope=g=>!g.advisory_scenario&&g.equipment_version===p.equipment_version&&g.physical_mode===(p.profile?.physical_mode??this.state('power_model'))&&g.basis==='sensor_report'&&(g.observation_cohort??null)===(q.observation_cohort??null);
@@ -910,70 +955,52 @@
     keys.sort((a,b)=>size(b)-size(a));
     const chosen=cohorts.filter(g=>`${g.weather_known}/${g.schedule_known}`===keys[0]);
     const rows=[1,3,6,12,24,36,48].map(hours=>({hours,...chosen.find(g=>g.horizon===hours)?.periods?.[period]}));
-    const versions=versionGroups.filter(g=>`${g.weather_known}/${g.schedule_known}`===keys[0]&&numeric(g.periods?.[period]?.count)>0);
-    const versionIds=[...new Set(versions.map(g=>g.model_version))].filter(v=>numeric(v)!==null).sort((a,b)=>b-a);
-    const versionRows=versionIds.map(v=>`<tr><td>v${h(v)}${v===active?' · активна':''}</td>${rows.map(r=>{const p=versions.find(g=>g.model_version===v&&g.horizon===r.hours)?.periods?.[period];return `<td>${numeric(p?.count)>0?h(fmt(p.mae,2))+'° · '+h(fmt(p.count,0)):'—'}</td>`;}).join('')}</tr>`).join('');
-    const versionDetails=versionRows?`<details class="learning-evidence"><summary>Точність за версіями моделі</summary><div class="table-scroll validation-table"><table><thead><tr><th>Модель</th>${rows.map(r=>`<th>${r.hours} год</th>`).join('')}</tr></thead><tbody>${versionRows}</tbody></table></div><p class="muted note">MAE · кількість звітів. Різні періоди спостережень не є незалежним A/B тестом навчання.</p></details>`:'';
-    const periodControls=`<div class="history-ranges" role="group" aria-label="Період точності прогнозу">${[7,14,30].map(n=>`<button data-accuracy-days="${n}" aria-pressed="${period===n}">${n} діб</button>`).join('')}</div>`;
-    const max=Math.max(.6,...rows.flatMap(r=>[numeric(r.mae)??0,numeric(r.baseline_mae)??0,numeric(r.paired_mae)??0]));
-    const x=i=>34+i*45,y=v=>118-96*v/max;
-    const valid=r=>numeric(r.mae)!==null&&numeric(r.count)>0;
-    const eligible=(r,key)=>numeric(r[key])!==null&&(key==='mae'?valid(r):numeric(r.baseline_count)>0);
-    const line=key=>rows.map((r,i)=>eligible(r,key)?`${i&&eligible(rows[i-1],key)?'L':'M'}${x(i)},${y(Number(r[key]))}`:'').join(' ');
-    const threshold=.5; // visual reference only, not a control limit
-    const benchmark=rows.some(r=>numeric(r.baseline_count)>0&&numeric(r.paired_mae)!==null);
-    const pairedLine=key=>rows.map((r,i)=>numeric(r.baseline_count)>0&&numeric(r.paired_mae)!==null&&numeric(r[key])!==null
-      ?`${i&&numeric(rows[i-1].baseline_count)>0&&numeric(rows[i-1].paired_mae)!==null&&numeric(rows[i-1][key])!==null?'L':'M'}${x(i)},${y(Number(r[key]))}`:'').join(' ');
-    const comparison=r=>numeric(r.baseline_count)>0&&numeric(r.baseline_mae)>0&&numeric(r.paired_mae)!==null
-      ? `${fmt(100*(r.baseline_mae-r.paired_mae)/r.baseline_mae,0)}% · ${fmt(r.baseline_count,0)} пар` : '';
-    const chart=`<section class="card model-accuracy"><h2>Точність прогнозу</h2>${q.accuracy_stale?'<p role="status">Оновлення не вдалося. Попередні дані можуть бути застарілими.</p>':''}${periodControls}<p class="muted note">${period} діб · ${rolling?'усі зіставні версії моделі':'активна версія моделі'} · поточне обладнання · фактичні звіти. Менше — краще.</p><svg viewBox="0 0 320 146" role="img" aria-label="Середня абсолютна похибка за горизонтом у градусах"><rect x="34" y="${y(threshold)}" width="270" height="${118-y(threshold)}" fill="var(--success-color,#43a047)" opacity=".12"/>${[0,max/2,max].map(v=>`<line x1="34" y1="${y(v)}" x2="304" y2="${y(v)}" stroke="currentColor" opacity=".13"/><text x="29" y="${y(v)+3}" text-anchor="end" fill="currentColor" font-size="9">${h(fmt(v,1))}</text>`).join('')}<path d="${line('mae')}" fill="none" stroke="var(--primary-color,#009688)" stroke-width="2.5"/>${benchmark?`<path d="${pairedLine('paired_mae')}" fill="none" stroke="var(--primary-color,#009688)" stroke-dasharray="3 2"/><path d="${pairedLine('baseline_mae')}" fill="none" stroke="var(--secondary-text-color,#777)" stroke-dasharray="4 3"/>${rows.map((r,i)=>eligible(r,'baseline_mae')?`<circle cx="${x(i)}" cy="${y(Number(r.baseline_mae))}" r="2.5" fill="var(--secondary-text-color,#777)"/>`:'').join('')}`:''}${rows.map((r,i)=>`${valid(r)?`<circle cx="${x(i)}" cy="${y(Number(r.mae))}" r="3.5" fill="var(--primary-color,#009688)"><title>${h(fmt(r.mae,2))} °C · ${h(fmt(r.count,0))} звітів / ${h(fmt(r.days,0))} днів</title></circle>`:''}<text x="${x(i)}" y="133" text-anchor="middle" fill="currentColor" font-size="9">${r.hours}г</text>`).join('')}</svg><div class="accuracy-legend"><span>● MAE моделі</span><span>Орієнтир ≤ 0,5 °C</span>${benchmark?'<span>– – Модель / еталон на парних даних</span>':'<span>Еталон: ще немає парних вимірів</span>'}</div><div class="accuracy-points">${rows.map(r=>`<div><small>${r.hours} год</small><strong>${valid(r)?h(fmt(r.mae,2))+'°':'—'}</strong><small>${valid(r)?h(fmt(r.count,0))+' зв. · '+h(fmt(r.days,0))+' дн.':'Немає даних'}</small>${comparison(r)?`<small title="Зменшення похибки проти незмінної температури">${h(comparison(r))}</small>`:''}</div>`).join('')}</div><p class="muted note">${chosen.length?`Погода: ${isTrue(chosen[0].weather_known)?'відома':'не підтверджена'} · графік: ${isTrue(chosen[0].schedule_known)?'відомий':'умовний'}. `:'Немає зіставної вибірки. '}Зелена зона — орієнтир інтерфейсу, не доказ точності та не захист котла.</p>${versionDetails}</section>`;
+    const valid=r=>numeric(r.count)>0&&numeric(r.mae)!==null;
+    const points=rows.filter(r=>r.hours<=12||valid(r)).map(r=>`<div>
+      <small>${r.hours} год</small><strong>${valid(r)?fmt(r.mae,2)+'°':'—'}</strong>
+      <small>${valid(r)?fmt(r.count,0)+' вим.':'Немає даних'}</small></div>`).join('');
     const last=a.last_successful_learning||a.last_adaptive_promotion;
-    const analyzed=a.last_completed_analysis;
-    const rejects=Object.entries(a.rejection_counts||{}).sort((a,b)=>b[1]-a[1]).slice(0,3);
-    const reasons={unavailable_physical_input:'Фізичні вимірювання',manual_extra_request:'Ручний нагрів',fireplace:'Камін',
-      unknown_execution:'Невизначене виконання',missing_measured_interval:'Пропуск KWS',fit_only_solar_context:'Сонячний вплив',
-      room_unqualified:'Немає придатної кімнатної температури',return_unqualified:'Немає свіжої температури обратки',
-      outside_unavailable:'Немає зовнішньої температури',outside_stale:'Застаріла зовнішня температура',
-      equipment_not_ready:'Обладнання не готове',unqualified_outage:'Відключення електромережі',
-      unqualified_kws:'Немає виміряної потужності KWS',unknown_or_unqualified_voltage:'Напруга не підтверджена',
-      room_conflict:'Неузгоджені температурні датчики',tick_gap_or_restart:'Пропуск циклу або перезапуск',
-      control_mode_changed:'Зміна режиму керування',unplanned_heat:'Незапланований нагрів',
-      temporary_fallback:'Тимчасове резервне керування',capture_error:'Помилка збору вимірювань'};
-    const current=Array.isArray(a.current_reasons)?a.current_reasons:[];
-    const autoReasons={independent_kws_electrical_holdout:'Бракує незалежних електричних вимірювань',
-      kws_heated_holdout_1h:'Бракує незалежних перевірок нагріву на 1 год',
-      kws_heated_holdout_3h:'Бракує незалежних перевірок нагріву на 3 год',
-      invalid_kws_calibration:'Електричні дані не пройшли перевірку',
-      invalid_kws_forecast_profile:'Профіль не пройшов перевірку'};
-    const autoReason=m.forecast_calibration?.reason;
-    const autoStatus=isTrue(p.profile?.validated)?'Профіль застосовано':
-      autoReasons[autoReason]||(isTrue(m.electrical_validated)?'Очікує незалежної теплової перевірки':'Збір електричних вимірювань');
-    const history=this.attrs('diagnostics')?.historical_diagnostic_errors?.fallback_command;
-    const currentIssue=current.filter(k=>!['unknown_ventilation','ventilation_changed','circulation'].includes(k));
-    const cycleBars=q.last_completed_cycle?this.historyBars([{label:'Початковий план',value:c.initial_plan_kwh},
-      ...[['Перед початком',c.prestart_kwh],['Умовний AUTO',c.auto_kwh]].filter(([,v])=>numeric(v)!==null).map(([label,value])=>({label,value})),
-      {label:isTrue(c.energy_complete)?'Фактичне споживання':'Облік · частково',value:c.known_energy_kwh,tone:'secondary'}],'кВт·год',null,1):'';
-    const execution=c.execution||{};
-    const executionBars=this.historyBars([
-      {label:'Умовно доступно',value:execution.forecast_available_minutes},
-      {label:'Основний план',value:execution.planned_minutes},
-      {label:'Умовний резерв AUTO',value:execution.forecast_conditional_reserve_minutes},
-      {label:'Автоматичний запит',value:execution.requested_minutes,tone:'secondary'},
-      {label:c.energy_basis==='kws_counter_delta'?'Нагрів за KWS':'Підтверджений нагрів',value:execution.confirmed_heating_minutes,tone:'secondary'}
-    ],'хв',null,0);
-    const blocking=execution.grid_unconfirmed_minutes!=null||execution.schedule_blocked_minutes!=null
-      ?`<details class="history-raw"><summary>Блокування нагріву</summary><p class="muted note">Мережа відсутня або не підтверджена · ${fmt(execution.grid_unconfirmed_minutes,0)} хв. Обмеження за графіком при наявній мережі · ${fmt(execution.schedule_blocked_minutes,0)} хв.</p></details>`:'';
-    return `<div class="model-page compact-page"><div class="page-title"><h1>Історія</h1></div>
-      <section class="card model-status-new"><div class="model-status-head"><strong>Модель v${h(a.active_version??a.parameters?.version??'—')}</strong><span>${h(label[a.learning_status]||'Стан невідомий')}</span></div>
-      <p>${h(gates[a.learning_gate]||label[a.learning_status]||'Очікуємо звіт')}</p><div class="fact-grid">${metric('Теплові вікна',fmt(a.independent_windows,0))}${metric('Придатні дані',fmt(a.qualified_minutes,0),'хв')}${metric('Кімнатні звіти',fmt(a.verified_reports,0))}${metric('Вікна без мережі',fmt(numeric(thermal.outage_physics_windows)===null&&numeric(thermal.return_conditioned_off_grid_windows)===null?null:(numeric(thermal.outage_physics_windows)??0)+(numeric(thermal.return_conditioned_off_grid_windows)??0),0))}</div>
-      <div class="history-status-line"><span>Оновлення моделі <strong>${last?h(this.time(last,true)):'—'}</strong></span><span>Наступний аналіз <strong>${a.next_learning?h(this.time(a.next_learning,true)):'—'}</strong></span></div>
-      ${currentIssue.length?`<p class="muted note">Зараз: ${currentIssue.slice(0,2).map(k=>h(reasons[k]||'Неповні вимірювання')).join(' · ')}</p>`:''}</section>
-      ${history?`<p class="muted note">Попереднє блокування резервної команди · ${h(this.time(history.last_at,true))}. Повторна перевірка очікується.</p>`:''}
-      ${this.evidenceBreakdown(a)}${chart}${this.temperatureComparison()}<section class="card history-cycle-summary"><h2>Останній цикл опалення</h2>
-      ${q.last_completed_cycle?`<p class="muted note">${h(this.time(Number(c.start),true))} – ${h(this.time(Number(c.end),true))}</p>${cycleBars}${numeric(c.auto_error_kwh)===null?'':this.row('Факт мінус AUTO',fmt(c.auto_error_kwh,2)+' кВт·год')}
-      ${numeric(c.phase_allocated_kwh)===null?'':this.row('Розподілено за фазами · оцінка',fmt(c.phase_allocated_kwh,2)+' кВт·год')}
-      ${executionBars}${blocking}<div class="fact-grid">${metric('Поза комфортом',fmt(c.comfort_violation_minutes,0),'хв')}${metric('Покриття даних',numeric(c.sensor_coverage)===null?'—':fmt(c.sensor_coverage*100,0),'%')}</div>`:'<p class="muted note">Немає завершеного циклу з обліком.</p>'}</section>${this.modelTechnical()}</div>`;
+    const state={collecting:'Збір даних',insufficient_data:'Замало даних',accepted:'Модель оновлено',frozen:'Призупинено',rolled_back:'Повернуто попередню модель',evaluating:'Перевірка',rejected:'Збережено попередню модель'};
+    return `<div class="model-page compact-page report">${this.temperatureComparison()}
+      <section class="card model-accuracy"><h2>Похибка прогнозу <small>${rolling?'За '+period+' днів':'Поточна модель'}</small></h2>
+        ${q.accuracy_stale?'<p role="status">Попередні дані. Оновлення не вдалося.</p>':''}
+        <div class="report-points">${points}</div>
+        <div class="history-ranges">${[7,14,30].map(n=>`<button data-accuracy-days="${n}" aria-pressed="${period===n}">${n} днів</button>`).join('')}</div>
+        ${this.accuracyTrend(chosen,q.accuracy_periods?.as_of)}
+      </section>
+      <details class="card report-learning"><summary>Навчання <small>${last?'Оновлено '+h(this.time(last,true)):'Немає оновлень'}</small></summary>
+        ${this.row('Стан',state[a.learning_status]||'—')}
+        ${this.row('Останній аналіз',a.last_completed_analysis?this.time(a.last_completed_analysis,true):'—')}
+        ${this.row('Наступний аналіз',a.next_learning?this.time(a.next_learning,true):'—')}
+      </details></div>`;
   }
+  accuracyTrend(groups,asOf) {
+    const available=groups.filter(g=>g.daily?.length).sort((a,b)=>a.horizon-b.horizon);
+    if(!available.length||!numeric(asOf))return '';
+    const series=available.find(g=>g.horizon===this.trendHours)||available.find(g=>g.horizon===6)||available[0];
+    const date=new Intl.DateTimeFormat('sv-SE',{timeZone:this.hass?.config?.time_zone||'Europe/Kyiv'});
+    const today=Date.parse(date.format(new Date(asOf*1000)));
+    const max=Math.max(.1,...series.daily.map(d=>d[1]));
+    let previous=null;
+    const dots=series.daily.map(([day,value,n])=>{
+      const index=29+(Date.parse(day)-today)/86400000;
+      if(index<0||index>29||!Number.isInteger(index)||numeric(value)===null||!n)return '';
+      const x=30+index*9.6,y=73-60*value/max;
+      const line=previous?.index===index-1?`<line x1="${previous.x}" x2="${x}" y1="${previous.y}" y2="${y}"/>`:'';
+      previous={index,x,y};
+      return line+`<circle cx="${x}" cy="${y}" r="2.5"><title>${h(day)} · ${fmt(value,2)} °C · ${fmt(n,0)} вим.</title></circle>`;
+    }).join('');
+    return `<details class="report-trend"><summary>Динаміка за 30 днів · ${fmt(series.horizon,0)} год</summary>
+      <div class="history-ranges">${available.map(g=>`<button data-trend="${Number(g.horizon)}" aria-pressed="${series===g}">${fmt(g.horizon,0)} год</button>`).join('')}</div>
+      <svg viewBox="0 0 320 95" role="img" aria-label="Середня похибка за день у градусах">
+        <path d="M30 13H310M30 73H310" stroke="currentColor" opacity=".2"/>
+        <g fill="currentColor" font-size="10"><text x="0" y="16">${fmt(max,2)}</text><text x="12" y="76">0</text>
+        <text x="30" y="91">${new Date(today-29*86400000).toISOString().slice(5,10).split('-').reverse().join('.')}</text>
+        <text x="310" y="91" text-anchor="end">Сьогодні</text></g>
+        <g fill="var(--history-room)" stroke="var(--history-room)" stroke-width="1.5">${dots}</g></svg>
+    </details>`;
+  }
+
   evidenceBreakdown(a) {
     const replay=Object.entries(a.measured_replay||{}).filter(([,v])=>v.n>0).map(([hours,v])=>
       this.row(hours+' год · '+fmt(v.n,0)+' перев.',fmt(v.mae,2)+' °C')).join('');

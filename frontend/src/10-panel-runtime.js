@@ -2,7 +2,7 @@ export class HeatingAIPanel extends HTMLElement {
   constructor() {
     super(); this.attachShadow({mode:'open'}); this.tab='overview'; this.config={}; this.nativeCards=new Map(); this.nativeConfigs=new Map(); this.pending=new Set();
     this.historyRange=24;this.historyVisible=new Set(['room','return']);this.historyEpoch=0;this.timelineCursor=null;this.settingsQuery='';
-    this.comparisonDays=7;this.comparisonCache=new Map();this.systemDraft={};this.systemHelp=null;this.systemPending=null;this.manualEnergyKwh=6;this.manualEnergyPending=false;this.manualEnergyMessage='';
+    this.comparisonDays=0;this.comparisonCache=new Map();this.systemDraft={};this.systemHelp=null;this.systemPending=null;this.manualEnergyKwh=6;this.manualEnergyPending=false;this.manualEnergyMessage='';
     this.shadowRoot.addEventListener('click',e=>this.clicked(e));
     this.shadowRoot.addEventListener('change',e=>this.changed(e));
     this.shadowRoot.addEventListener('input',e=>this.inputted(e));
@@ -136,7 +136,16 @@ export class HeatingAIPanel extends HTMLElement {
       if(epoch===this.historyEpoch){this.historyPending=null;if(this.isConnected)this.render();}
     }
   }
+  lastNight() {
+    const c=this.attrs('controller_quality').last_completed_cycle;
+    return numeric(c?.start)!==null && Number(c.end)>Number(c.start) && c.end<=Date.now()/1000 ? c : null;
+  }
   comparisonWindow() {
+    if(this.comparisonDays===0){
+      const night=this.lastNight();
+      if(night)return {start:Number(night.start),end:Number(night.end)};
+      this.comparisonDays=7;this.comparisonStart=this.comparisonEnd=null;
+    }
     this.comparisonEnd??=Math.floor(Date.now()/300000)*300;
     this.comparisonStart??=this.comparisonEnd-(this.comparisonDays||7)*86400;
     return {start:this.comparisonStart,end:this.comparisonEnd};
@@ -251,7 +260,7 @@ export class HeatingAIPanel extends HTMLElement {
     catch{if(this.comparisonPending===request){this.cancelComparison();this.comparisonError='Не вдалося завантажити історію. Повторіть.';this.render();}}
   }
   setComparisonDays(days) {
-    if(![1,7,30].includes(days))return;
+    if(![0,1,7,30].includes(days))return;
     this.comparisonDays=days;this.comparisonEnd=Math.floor(Date.now()/300000)*300;
     this.comparisonStart=this.comparisonEnd-days*86400;this.comparisonDateDraft={};
     this.cancelComparison();this.comparisonCursor=null;
@@ -268,7 +277,7 @@ export class HeatingAIPanel extends HTMLElement {
     if(start===null||!Number.isFinite(end)||end<=start||end-start>31*86400){
       this.comparisonError='Оберіть минулий період тривалістю до 31 діб.';this.render();return;
     }
-    this.comparisonDays=null;this.comparisonStart=start;this.comparisonEnd=end;
+    this.comparisonZoom=null;this.comparisonDays=null;this.comparisonStart=start;this.comparisonEnd=end;
     this.cancelComparison();this.comparisonSignature='';this.comparisonCursor=null;this.render();
   }
   closeSystemHelp() {
@@ -347,7 +356,10 @@ export class HeatingAIPanel extends HTMLElement {
     } catch { this.helpersPromise=null;for(const slot of slots)if(slot.isConnected)slot.textContent='Не вдалося завантажити графік Home Assistant. Оновіть сторінку.'; }
   }
   async clicked(e) {
-    const el=e.target.closest('[data-tab],[data-info],[data-press],[data-menu],[data-history-range],[data-history-series],[data-history-refresh],[data-forecast-horizon],[data-comparison-days],[data-accuracy-days],[data-comparison-zoom],[data-comparison-refresh],[data-comparison-apply],[data-system-help],[data-system-close],[data-system-save],[data-system-reset],[data-system-undo],[data-manual-energy],[data-open-manual],[data-kws-toggle],[data-fan-mode]'); if(!el)return;
+    const el=e.target.closest('[data-tech],[data-trend],[data-show-forecast],[data-tab],[data-info],[data-press],[data-menu],[data-history-range],[data-history-series],[data-history-refresh],[data-forecast-horizon],[data-comparison-days],[data-accuracy-days],[data-comparison-zoom],[data-comparison-refresh],[data-comparison-apply],[data-system-help],[data-system-close],[data-system-save],[data-system-reset],[data-system-undo],[data-manual-energy],[data-open-manual],[data-kws-toggle],[data-fan-mode]'); if(!el)return;
+    if(el.hasAttribute('data-tech')){this.technicalOpen=!this.technicalOpen;this.render();return;}
+    if(el.hasAttribute('data-show-forecast')){this.hideForecast=!this.hideForecast;this.render();return;}
+    if(el.dataset.trend){this.trendHours=Number(el.dataset.trend);this.render();return;}
     if(el.hasAttribute('data-kws-toggle')){await this.changeKwsRestore(el.dataset.kwsToggle);return;}
     if(el.hasAttribute('data-fan-mode')){const option=el.dataset.fanMode,entity=this.entity('fan_mode');if(entity?.attributes?.options?.includes(option)&&entity.state!==option)await this.call('fan_mode','select_option',{option});return;}
     if(el.hasAttribute('data-open-manual')){const target=this.shadowRoot.querySelector('.next-action');if(target){target.open=true;target.querySelector('.manual-energy')?.scrollIntoView({block:'center',behavior:'auto'});}return;}
@@ -366,7 +378,7 @@ export class HeatingAIPanel extends HTMLElement {
     if(el.dataset.historyRange){this.historyRange=Number(el.dataset.historyRange);this.historyCursor=null;this.render();return;}
     if(el.dataset.historySeries){const key=el.dataset.historySeries;if(this.historyVisible.has(key)){if(this.historyVisible.size>1)this.historyVisible.delete(key);}else this.historyVisible.add(key);this.render();return;}
     if(el.hasAttribute('data-history-refresh')){this.loadHistory(true);return;}
-    if(el.dataset.tab){this.tab=el.dataset.tab;this.error='';this.render();if(el.dataset.settingsTarget)this.shadowRoot.getElementById(el.dataset.settingsTarget)?.scrollIntoView({block:'start'});return;}
+    if(el.dataset.tab){this.technicalOpen=false;this.tab=el.dataset.tab;this.error='';this.render();if(el.dataset.settingsTarget)this.shadowRoot.getElementById(el.dataset.settingsTarget)?.scrollIntoView({block:'start'});return;}
     if(el.hasAttribute('data-menu')){this.dispatchEvent(new CustomEvent('hass-toggle-menu',{bubbles:true,composed:true}));return;}
     if(el.dataset.info){this.dispatchEvent(new CustomEvent('hass-more-info',{detail:{entityId:el.dataset.info},bubbles:true,composed:true}));return;}
     if(el.dataset.press){if(el.dataset.press==='rollback'&&!confirm('Повернути попередню модель? Поточна модель збережеться для наступного відкату.'))return;await this.call(el.dataset.press,'press',{});}
