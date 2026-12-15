@@ -1011,7 +1011,10 @@
       const max=totals.length?Math.max(...totals):null;
       return max!==null&&(max>0||complete)?[days+' днів: '+fmt(max*100,1)+' %'+(complete?'':' (історія неповна)')]:[];
     });
-    const gate={rollback_cooldown:'Пауза після повернення попередньої моделі.',
+    const holdUntil=numeric(model.model_drift_history_hold_until);
+    const gate=holdUntil>now
+      ? 'Історія після відкату неповна. Дані збираються, але зміни теплових параметрів призупинено до '+this.time(holdUntil,true)+'.'
+      : {rollback_cooldown:'Пауза після повернення попередньої моделі.',
       post_promotion_monitoring:'Триває перевірка після оновлення.',
       rolling_drift_limit:'Модель поки без змін: досягнуто межі зміни параметрів.',
       promotion_limits_or_prior_evidence:'Нове оновлення поки не відповідає умовам застосування.'}[data?.analysis?.gate];

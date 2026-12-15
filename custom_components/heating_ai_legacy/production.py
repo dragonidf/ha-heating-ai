@@ -961,7 +961,7 @@ class NativeController(HeatingClimate):
         """Commit the model and its rollback evidence at one filesystem boundary."""
         history=self._learning_history(checkpoint,status,reason,model)
         checkpoint={**checkpoint,"changes_history":history,
-                    "drift_ledger":learning.drift_ledger(checkpoint,history[-1]["at"],history[-1])}
+                    "drift_ledger":learning.drift_checkpoint(checkpoint,model,history[-1]["at"],history[-1])}
         if status=="accepted":
             row=history[-1]
             incremental=(checkpoint.get("monitoring") or {}).get("incremental")
@@ -1394,7 +1394,7 @@ class NativeController(HeatingClimate):
         self.memory.pop("pending_model",None)
         self._native_solar_fit=False
         checkpoint=self.memory.get("online_learning") or {}
-        self.memory["online_learning"]={**checkpoint,"drift_ledger":learning.drift_ledger(checkpoint,time.time())}
+        self.memory["online_learning"]={**checkpoint,"drift_ledger":learning.drift_checkpoint(checkpoint,self.model,time.time(),reconcile_legacy=True)}
         if checkpoint.get("rollback_reason"):
             self._learning_status=dict(status="rolled_back",reason=checkpoint["rollback_reason"])
         # Preserve all learned data and counters; old in-flight commands cannot
@@ -2492,6 +2492,7 @@ class NativeController(HeatingClimate):
                 learning_history=[r for r in checkpoint.get("changes_history",())
                                   if now.timestamp()-30*86400<=r["at"]<=now.timestamp()],
                 model_drift_complete_from=ledger["complete_from"],
+                model_drift_history_hold_until=learning.drift_history_hold_until(checkpoint,now.timestamp()),
                 model_drift={str(days):learning.drift_totals(ledger["events"],now,days)
                              for days,_ in learning.DRIFT_LIMITS},
                 rejection_counts=report.get("rejection_counts",{}),

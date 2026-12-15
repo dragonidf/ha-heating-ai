@@ -1071,6 +1071,10 @@ test('learning details use only scoped solar reasons, real progress and bounded 
   assert.match(report,/Пауза після повернення попередньої моделі/);
   data.learning_summary.analysis.gate='rolling_drift_limit';
   assert.match(p.learningReport(),/досягнуто межі зміни параметрів/);
+  data.model_drift_history_hold_until=Date.now()/1000+3600;
+  assert.match(p.learningReport(),/Історія після відкату неповна/);
+  data.model_drift_history_hold_until=Date.now()/1000-10;
+  assert.doesNotMatch(p.learningReport(),/Історія після відкату неповна/);
   assert.match(report,/Якість прогнозу погіршилася/);
   solar.eligible_windows=null;
   assert.doesNotMatch(p.learningReport(),/Придатних відрізків для оцінки сонця: 0/);

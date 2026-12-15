@@ -522,6 +522,7 @@ class ProductionTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(app.memory["energy_cursor"],3.)
             from test_unified_learning import pairs
             issued=app.now().timestamp()
+            app.memory["online_learning"]["drift_ledger"]["uncertain_through"]=issued
             app._learning_forecasts.append({"model":dict(app.model),"start":issued,
                                             "points":{"1":[issued+3600]}})
             app.climate_tz=timezone.utc
@@ -535,6 +536,8 @@ class ProductionTests(unittest.IsolatedAsyncioTestCase):
             ledger=json.loads(app.statefile.read_text())["online_learning"]["drift_ledger"]
             self.assertEqual([r["changes"]["floor_air"] for r in ledger["events"]],
                              [[.035,.0351],[.0351,.035]])
+            self.assertEqual(ledger["uncertain_through"],issued)
+            self.assertEqual(ledger["native_head"]["identity"],[7,6,issued])
 
             self.assertEqual(app.memory["manual_energy"],{"status":"completed"})
             self.assertEqual(app.command_ledger.calls,[])

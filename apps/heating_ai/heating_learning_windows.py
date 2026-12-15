@@ -1835,12 +1835,29 @@ def drift_totals(history, now, days):
     return totals
 
 
-def drift_ledger(state, stamp, event=None):
+def drift_ledger(state, stamp, event=None, *, reconcile_legacy=False):
     """Actual coefficient moves only; migration never backfills missing evidence."""
     saved = state.get("drift_ledger")
     rows = saved["events"] if saved is not None else state.get("changes_history", ())
     complete_from = saved["complete_from"] if saved is not None else stamp
     cutoff = stamp - 30*86400
+    if saved is not None and reconcile_legacy:
+        # Older native versions preserved this member but logged their own moves
+        # only in changes_history. Merge at startup, not on each publication.
+        def movement_key(row):
+            return row["at"], tuple(sorted((k, tuple(v)) for k, v in row["changes"].items()))
+        moves = {movement_key(r): r for r in rows if cutoff <= r["at"] <= stamp and r.get("changes")}
+        for row in state.get("changes_history", ()):
+            if cutoff <= row["at"] <= stamp and row.get("changes"):
+                key = movement_key(row)
+                if key not in moves:
+                    moves[key] = row
+                    # We know these retained moves, not whether the older
+                    # capped history preserved every move during the downgrade.
+                    complete_from = stamp
+        rows = sorted(moves.values(), key=lambda row: row["at"])
+        if event is not None and event.get("changes") and movement_key(event) in moves:
+            event = None
     return dict(complete_from=complete_from, events=[
         {"at": r["at"], "changes": r["changes"]}
         for r in [*rows, *([event] if event else [])]
@@ -1848,7 +1865,49 @@ def drift_ledger(state, stamp, event=None):
     ])
 
 
+def drift_checkpoint(state, model, stamp, event=None, *, reconcile_legacy=False):
+    """Persist a native watermark so a code rollback cannot hide lost drift."""
+    saved = state.get("drift_ledger") or {}
+    ledger = drift_ledger(state, stamp, event, reconcile_legacy=reconcile_legacy)
+    history = state.get("changes_history") or ()
+    version = model.get("version")
+    head = {"at": stamp, "identity": [state.get("generation", version), version,
+                                      state.get("evidence_after", 0.)],
+            "tail": sha256(_encode(event or history[-1])).hexdigest() if event or history else None}
+    previous = saved.get("native_head")
+    unknown = saved.get("uncertain_through")
+    if reconcile_legacy and previous and previous["identity"] != head["identity"]:
+        times = [number(row.get("at")) for row in history]
+        ordered = bool(times and all(at is not None and at <= stamp for at in times)
+                       and all(a <= b for a,b in zip(times,times[1:])))
+        anchored = ordered and (times[0] < previous["at"] or
+            (previous.get("tail") is not None and any(sha256(_encode(r)).hexdigest()==previous["tail"] for r in history))
+            or (previous.get("tail") is None and len(history)<96 and stamp-previous["at"]<=30*86400))
+        if anchored:
+            ledger["complete_from"] = saved["complete_from"]
+        else:
+            # Any evicted prefix precedes the first retained event. With no
+            # ordered history, use this observation as the conservative bound.
+            unknown = max(times[0] if ordered else stamp, unknown or 0.)
+            ledger["complete_from"] = max(ledger["complete_from"],unknown)
+    if unknown is not None and stamp <= unknown+max(days for days,_ in DRIFT_LIMITS)*86400:
+        ledger["uncertain_through"] = unknown
+    ledger["native_head"] = head
+    return ledger
+
+
+def drift_history_hold_until(state, stamp):
+    ledger = state.get("drift_ledger") or {}
+    gap = number(ledger.get("uncertain_through"))
+    if gap is None:
+        return None
+    deadline = gap+max(days for days,_ in DRIFT_LIMITS)*86400
+    return deadline if stamp<=deadline else None
+
+
 def model_drift_allowed(active, proposed, state, now):
+    if any(k in FIT_FIELDS and active.get(k)!=v for k,v in proposed.items()) and drift_history_hold_until(state, now.timestamp()) is not None:
+        return False
     events = drift_ledger(state, now.timestamp())["events"]
     for days, limit in DRIFT_LIMITS:
         totals = drift_totals(events, now, days)
@@ -2031,7 +2090,8 @@ def _run_learning(path, rows, forecasts, model, checkpoint, now, eligible, power
                 solar_weather=window_report.get("solar_weather",{}),
                 solar_rejections=dict(solar_rejections.most_common(12)),
                 analysis_status="pending", analysis_blockers=[])
-    evidence_key = sha256(_encode(["whole_house_loss_v4",now.date().isoformat(),model,eligible,cooldown,power_context,monitoring,
+    drift_hold=drift_history_hold_until(checkpoint,stamp)
+    evidence_key = sha256(_encode(["whole_house_loss_v4",now.date().isoformat(),model,eligible,cooldown,power_context,monitoring,drift_hold,
                                   history_seed,[(w['start'],w['end']) for w in windows],
                                   [(f['snapshot']['start'],f['checks']) for f in archive]])).hexdigest()
     previous_report = saved["report"]
@@ -2047,6 +2107,7 @@ def _run_learning(path, rows, forecasts, model, checkpoint, now, eligible, power
                     solar_prospective=previous_report.get("solar_prospective"),
                     independent_validation=previous_report.get("independent_validation"))
     pending_incremental=False
+    thermal_held_for_history=False
     if monitoring and monitoring["version"]==model.get("version"):
         assessments={(r["start"],r["horizon"]):r for r in monitoring.get("checks",())}
         assessed=[r for item in archive
@@ -2115,6 +2176,12 @@ def _run_learning(path, rows, forecasts, model, checkpoint, now, eligible, power
         result["solar"]["dayparts"]=solar_dayparts(
             (w for w in windows if w["equipment"][1:]==identity[1:]),model,now.tzinfo)
         result["solar_prospective"]=solar_prospective_evidence(active_solar,archive,model,now.tzinfo)
+        if drift_hold is not None and result.get("proposed"):
+            # A missing coefficient budget must not starve the independent
+            # solar and KWS proposal paths. Keep the thermal analysis and shadow metrics.
+            thermal_held_for_history=True
+            for key in ("proposed","evidence","evidence_fingerprint"):
+                result.pop(key,None)
         # Freeze a candidate while it accumulates independent future checks.
         result["solar"]["risk_eligible"]=bool(eligible and not result.get("proposed")
             and result["solar"]["status"]=="holdout_passed"
@@ -2137,7 +2204,10 @@ def _run_learning(path, rows, forecasts, model, checkpoint, now, eligible, power
     if (pending_incremental or drift_blocked) and not result.get("rollback"):
         for key in ("proposed","proposed_power","evidence","evidence_fingerprint"):
             result.pop(key,None)
-        result.update(status="collecting",reason="post_promotion_monitoring" if pending_incremental else "rolling_drift_limit")
+        result.update(status="collecting",reason="post_promotion_monitoring" if pending_incremental else
+                      "drift_history_incomplete" if drift_hold is not None else "rolling_drift_limit")
+    elif thermal_held_for_history and not result.get("proposed_power"):
+        result.update(status="collecting",reason="drift_history_incomplete")
     result["history_seed"]=history_seed
     payload=dict(windows=windows,forecasts=archive,comparisons=[],report={
         "replay":replay,
