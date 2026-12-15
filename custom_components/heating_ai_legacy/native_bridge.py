@@ -266,9 +266,9 @@ class Hass:
             guard = getattr(self, "async_command_allowed", None)
             if guard is not None and not guard(domain, action, data):
                 # A voltage change between planning and dispatch must also stop heat.
-                voltage = getattr(self, "voltage_status", None)
-                if (domain == "climate" and voltage is not None
-                        and voltage.get("voltage_qualified") is False):
+                abort = getattr(self, "async_voltage_abort_allowed", None)
+                if (domain == "climate" and not (action == "set_hvac_mode"
+                        and data.get("hvac_mode") == "off") and abort and abort()):
                     await self.hass.services.async_call("climate", "set_hvac_mode", {
                         "entity_id": self.args["thermostat"], "hvac_mode": "off",
                     }, blocking=True, context=self._context)

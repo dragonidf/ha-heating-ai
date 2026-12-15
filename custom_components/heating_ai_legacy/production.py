@@ -1880,7 +1880,7 @@ class NativeController(HeatingClimate):
         if physical == "on" and (len(phases) != 3 or not all(v is not None and 150 <= v <= 350 for v in phases)):
             grid = "unknown"
         changed = getattr(presence, "last_changed", None)
-        epoch = changed.timestamp() if grid == "on" and changed is not None else None
+        epoch = changed.timestamp() if physical == "on" and changed is not None else None
         return now, physical, grid, phases, source, epoch
 
     def grid_state(self):
@@ -1900,7 +1900,7 @@ class NativeController(HeatingClimate):
         )
         self.voltage_status.update(physical_commands_enabled=self._writer,
                                    physical_authority=self._writer, voltage_source=voltage_source,
-                                   physical_grid=grid, physical_grid_epoch=epoch)
+                                   physical_grid=grid, physical_grid_epoch=epoch, contact_on=confirmed)
         return self.voltage_status
 
     @callback
@@ -1935,7 +1935,7 @@ class NativeController(HeatingClimate):
             delay = max(delay, hardware_delay)
         self.equipment_status = self.kws_readiness.evaluate(now, physical,
             voltage_report["voltage_qualified"], rows,
-            reset_delay=delay, grid_epoch=grid_epoch,
+            reset_delay=delay, grid_epoch=grid_epoch, contact_on=voltage_report.get("contact_on", False),
             minimum_v=self.args.get("min_voltage_v", 190),
             maximum_v=self.args.get("max_voltage_v", 260))
         self.equipment_status["kws_relay_entity"] = self.cfg.get("kws_relay", "switch.energy_meter_kotel")
@@ -2014,6 +2014,56 @@ class NativeController(HeatingClimate):
             self.save()
 
     @callback
+    def _async_safety_stop_token(self, *, accepted_owner=False):
+        manual = self.async_manual_snapshot()
+        thermostat = self.hass.states.get(self.args["thermostat"])
+        hold = getattr(self, "_pending_command_evidence", {})
+        owns_heat = accepted_owner or self.memory.get("owned") or any(
+            e.get("action") == "HEAT" for e in tuple(hold.values()))
+        if (not owns_heat or manual["armed"] != "on"
+                or manual["mode"] not in ("Автоматичне керування", "Штатний auto")
+                or thermostat is None or thermostat.state not in ("heat", "auto")):
+            return None
+        target = number(thermostat.attributes.get("temperature"))
+        expected = number(self.memory.get("expected_setpoint"))
+        if (thermostat.state != self.memory.get("expected_mode")
+                or target is None or expected is None or abs(target-expected) > .1):
+            return None
+        return (manual["signature"], thermostat.state,
+                getattr(thermostat.context, "id", None), thermostat.last_updated.timestamp())
+
+    @staticmethod
+    def _hard_voltage_stop(report):
+        return report.get("status") in ("LOW_VOLTAGE", "HIGH_VOLTAGE") or (
+            report.get("physical_grid") in ("on", "unknown")
+            and report.get("contact_on")
+            and report.get("voltage_source") == "input_unsafe_or_incomplete")
+
+    @callback
+    def async_voltage_abort_allowed(self):
+        # Emergency path taken only if voltage changes while a command is
+        # being prepared. Missing data must not overwrite a new manual choice.
+        report = self.async_voltage_status()
+        if not self.cfg.get("allow_actuation") or report["voltage_qualified"]:
+            return False
+        if self._hard_voltage_stop(report):
+            return True
+        return (self._async_safety_stop_token() is not None
+                and getattr(self, "_dispatch_manual_signature", None)
+                == self.async_manual_snapshot()["signature"])
+
+    def _call_safety_stop(self, kind, hard):
+        token = self._on_loop(self._async_safety_stop_token)
+        if not self.cfg.get("allow_actuation") or (not hard and token is None):
+            return False
+        self._safety_dispatch = (kind, token)
+        try:
+            return self.call_service("climate/set_hvac_mode",
+                                     entity_id=self.cfg["thermostat"], hvac_mode="off")
+        finally:
+            self._safety_dispatch = None
+
+    @callback
     def async_command_allowed(self, domain, service, data):
         if domain == "switch":
             return (service == "turn_on"
@@ -2034,6 +2084,19 @@ class NativeController(HeatingClimate):
         if domain != "climate":
             return True
         if service == "set_hvac_mode" and data.get("hvac_mode") == "off":
+            safety = getattr(self, "_safety_dispatch", None)
+            if safety is not None:
+                kind, token = safety
+                if not self.cfg.get("allow_actuation"):
+                    return False
+                if kind == "voltage":
+                    report = self.async_voltage_status()
+                    blocked, hard = not report["voltage_qualified"], self._hard_voltage_stop(report)
+                else:
+                    report = self.async_kws_status()
+                    blocked, hard = not report["ready"], report.get("hard_stop")
+                return blocked and (hard or (
+                    token is not None and token == self._async_safety_stop_token(accepted_owner=True)))
             if getattr(self, "_recovery_inflight", False):
                 manual = self.async_manual_snapshot()
                 return (manual["signature"] == self._dispatch_manual_signature
@@ -2116,7 +2179,8 @@ class NativeController(HeatingClimate):
             return False
         active = (self.cfg.get("allow_actuation") and self.raw("armed") == "on"
                   and self.raw("mode") in ("Автоматичне керування", "Штатний auto"))
-        if not active:
+        hard = self._hard_voltage_stop(report) and self.cfg.get("allow_actuation")
+        if not active and not (hard and self.cfg.get("power_accounting_method") == "kws"):
             return False
         plan = self.memory.get("plan_execution")
         if isinstance(plan, dict):
@@ -2125,21 +2189,24 @@ class NativeController(HeatingClimate):
         if (self.raw("thermostat") not in (None, "unavailable", "unknown", "off")
                 and now-getattr(self, "_voltage_stop_at", 0) >= 5):
             self._voltage_stop_at = now
-            self.command_pending_until = time.time()+20
-            self.memory.update(expected_mode="off", expected_setpoint=self.val("thermostat", attribute="temperature"))
             command = dict(action="voltage_stop", requested_at=now, requested_mode="off", status="requested")
             self.memory["command_diagnostic"] = command
             try:
-                self.call_service("climate/set_hvac_mode", entity_id=self.cfg["thermostat"], hvac_mode="off")
+                sent = self._call_safety_stop("voltage", hard)
             except Exception:
                 command["status"] = "service_error"
                 raise
-            command.update(status="service_returned", service_returned_at=time.time())
-            self.memory.update(last_command="off", command_at=time.time(), owned=True)
-            generation = self.memory.get("command_generation", 0)+1
-            self.memory["command_generation"] = generation
-            self.run_in(self.verify_voltage_stop, 12, generation=generation)
-            changed = True
+            if sent is not False:
+                self.command_pending_until = time.time()+20
+                self.memory.update(expected_mode="off", expected_setpoint=self.val("thermostat", attribute="temperature"))
+                command.update(status="service_returned", service_returned_at=time.time())
+                self.memory.update(last_command="off", command_at=time.time())
+                generation = self.memory.get("command_generation", 0)+1
+                self.memory["command_generation"] = generation
+                self.run_in(self.verify_voltage_stop, 12, generation=generation)
+                changed = True
+            else:
+                command["status"] = "not_dispatched"
         first_hold = not self.memory.get("voltage_hold")
         self.memory["voltage_hold"] = report["reason"]
         if publish or changed or first_hold:
@@ -2208,6 +2275,16 @@ class NativeController(HeatingClimate):
 
     def apply_action(self, action, once):
         if self.apply_voltage_stop():
+            # A soft voltage hold must not hide a positive KWS trip. A hard
+            # voltage stop already dispatched through its own safety path.
+            if (self.cfg.get("power_accounting_method") == "kws"
+                    and not self._hard_voltage_stop(self.voltage_status or {})):
+                equipment = self._on_loop(self.async_kws_status)
+                if equipment.get("hard_stop") and self.raw("thermostat") in ("heat", "auto"):
+                    try:
+                        self._call_safety_stop("kws", True)
+                    except Exception as exc:
+                        self.record_failure("equipment_stop", exc)
             return
         equipment = self._on_loop(self.async_kws_status)
         fenced = (self.command_ledger_status or {}).get("fenced", True)
@@ -2234,9 +2311,11 @@ class NativeController(HeatingClimate):
                 # most once before readiness is restored; mark only on success.
                 self.notify_once("KWS не готовий до нагріву: "+reason)
                 self._kws_notified = "manual_confirmation_required" if confirmation else True
-            if not fenced and not equipment["ready"] and self.raw("thermostat") not in (None, "unknown", "unavailable", "off"):
+            hard = equipment.get("hard_stop", False)
+            if (not equipment["ready"] and (not fenced or hard)
+                    and self.raw("thermostat") not in (None, "unknown", "unavailable", "off")):
                 try:
-                    self.call_service("climate/set_hvac_mode", entity_id=self.cfg["thermostat"], hvac_mode="off")
+                    self._call_safety_stop("kws", hard)
                 except Exception as exc:
                     self.record_failure("equipment_stop", exc)
             self._track_comfort_lock(reason)

@@ -765,6 +765,7 @@ class ProductionTests(unittest.IsolatedAsyncioTestCase):
         with package(self.root / "package") as (component, _):
             hass, app = self.controller(component)
             app.memory.update(last_command="heat", command_at=995, owned=True,
+                              expected_mode="heat", expected_setpoint=24,
                               adaptive_night_active=True)
             app.decision_context = dict(demand=True, adaptive_night_opportunity=False)
             self.assertFalse(app._can_hold_kws_link_gap("heat", False))
@@ -783,6 +784,7 @@ class ProductionTests(unittest.IsolatedAsyncioTestCase):
                 with self.subTest(fault=fault):
                     hass,app=self.controller(component)
                     app.memory.update(last_command='off',command_at=970,owned=True,
+                                      expected_mode='heat',expected_setpoint=24,
                                       manual_energy=dict(status='active',target_kwh=1))
                     app.manual_energy_demand=True
                     if fault=='voltage':
@@ -830,6 +832,81 @@ class ProductionTests(unittest.IsolatedAsyncioTestCase):
                         await asyncio.to_thread(app.apply_voltage_stop)
                 self.assertEqual(saved.call_count,1)
                 self.assertEqual(hass.services.async_call.await_count,1)
+
+    async def test_kws_pending_does_not_stop_unowned_manual_thermostat(self):
+        with package(self.root / "package") as (component, _):
+            hass, app = self.controller(component)
+            hass.rows["input_boolean.armed"].state = "off"
+            hass.rows["input_select.mode"].state = "Спостереження"
+            app.memory["owned"] = False
+            app.async_kws_status = lambda: dict(ready=False, reason="kws_reset_pending")
+            app._track_comfort_lock = Mock()
+            with patch.object(app, "apply_voltage_stop", return_value=False):
+                await asyncio.to_thread(app.apply_action, "observe", False)
+            hass.services.async_call.assert_not_called()
+
+    async def test_kws_pending_leaves_thermostat_already_changed_by_owner(self):
+        with package(self.root / "package") as (component, _):
+            hass, app = self.controller(component)
+            # The thermostat changed before its external-change callback ran.
+            app.memory.update(owned=True, last_command="heat", expected_mode="heat", expected_setpoint=23)
+            report = dict(ready=False, reason="kws_reset_pending")
+            with patch.object(app, "apply_voltage_stop", return_value=False), \
+                    patch.object(app, "async_kws_status", return_value=report), \
+                    patch.object(app, "_track_comfort_lock"):
+                await asyncio.to_thread(app.apply_action, "off", False)
+            hass.services.async_call.assert_not_called()
+
+    async def test_kws_hard_stop_overrides_manual_but_not_actuation_disabled(self):
+        with package(self.root / "package") as (component, _):
+            hass, app = self.controller(component)
+            hass.rows["input_boolean.armed"].state = "off"
+            app.cfg["allow_actuation"] = False
+            report = dict(ready=False, reason="kws_protection", hard_stop=True)
+            with patch.object(app, "apply_voltage_stop", return_value=False), \
+                    patch.object(app, "async_kws_status", return_value=report), \
+                    patch.object(app, "_track_comfort_lock"):
+                await asyncio.to_thread(app.apply_action, "observe", False)
+                hass.services.async_call.assert_not_called()
+                app.cfg["allow_actuation"] = True
+                await asyncio.to_thread(app.apply_action, "observe", False)
+                self.assertEqual(hass.services.async_call.call_args.args[:3], (
+                    "climate", "set_hvac_mode", {"entity_id": "climate.boiler", "hvac_mode": "off"}))
+                self.assertFalse(app.memory.get("owned", False))
+
+    async def test_fresh_kws_trip_with_partial_voltage_vector_still_stops_manual_heat(self):
+        with package(self.root / "package") as (component, _):
+            hass, app = self.controller(component)
+            app.cfg["power_accounting_method"] = "kws"
+            hass.rows["input_boolean.armed"].state = "off"
+            hass.rows["input_select.mode"].state = "Спостереження"
+            hass.rows["sensor.l2"].state = "unavailable"
+            fault = "binary_sensor.energy_meter_kotel_problema"
+            hass.rows[fault] = State(fault, "on", {"fault_code": 2})
+            with patch.object(component.time, "time", return_value=1000), \
+                    patch.object(app, "_track_comfort_lock"):
+                self.assertEqual(app.async_voltage_status()["physical_grid"], "unknown")
+                report = app.async_kws_status()
+                self.assertFalse(report["ready"])
+                self.assertTrue(report["hard_stop"])
+                await asyncio.to_thread(app.apply_action, "observe", False)
+            self.assertEqual(hass.services.async_call.call_args.args[:3], (
+                "climate", "set_hvac_mode", {"entity_id": "climate.boiler", "hvac_mode": "off"}))
+
+    async def test_kws_readiness_stop_does_not_override_manual_transition_during_prepare(self):
+        with package(self.root / "package") as (component, _):
+            hass, app = self.controller(component)
+            app.memory.update(owned=True, last_command="heat", expected_mode="heat", expected_setpoint=24)
+            mark = app.mark_equipment_command_sent
+            def mark_then_manual(evidence):
+                mark(evidence)
+                hass.rows["input_boolean.armed"].state = "off"
+            report = dict(ready=False, reason="kws_link_unknown")
+            with patch.object(app, "async_kws_status", return_value=report), \
+                    patch.object(app, "mark_equipment_command_sent", side_effect=mark_then_manual):
+                with self.assertRaisesRegex(PermissionError, "safety interlock"):
+                    await asyncio.to_thread(app._call_safety_stop, "kws", False)
+            hass.services.async_call.assert_not_called()
 
     async def test_stabilized_voltage_delegates_unchanged_v1_and_keeps_manual_pause(self):
         with package(self.root / "package") as (component, _):
