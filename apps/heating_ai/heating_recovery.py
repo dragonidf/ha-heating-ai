@@ -1710,7 +1710,7 @@ class HeatingRecovery:
         attrs=attrs.get("attributes") or {}
         if action=="fallback":
             mode="auto"
-            target=self.fallback_target(current,attrs)
+            target=None
         else:
             mode="heat"
             step=number(attrs.get("target_temp_step")) or .5
@@ -1723,7 +1723,19 @@ class HeatingRecovery:
                     return
                 mode="auto"
                 action="fallback"
-                target=self.fallback_target(current,attrs)
+                target=None
+        lower_owned_heat=False
+        if action=='fallback':
+            select=getattr(self,'select_fallback_target',None)
+            choice=select(current,attrs,committed=committed) if select else ("auto",self.fallback_target(current,attrs))
+            if choice is None:
+                return
+            mode,target=choice
+            if mode=="heat":
+                # Native selected the normal OFF action in the current HEAT
+                # mode. Lower its target without re-arming HEAT in a second service.
+                action="off"
+                lower_owned_heat=True
         if action=='fallback' and not release:
             stamp=time.time()
             if not self.memory.get('temporary_fallback'):
@@ -1782,7 +1794,7 @@ class HeatingRecovery:
                         if self.call_service('climate/set_temperature',entity_id=self.cfg['thermostat'],temperature=target) is False:
                             command.update(status='awaiting_echo')
                             return
-                    if self.call_service('climate/set_hvac_mode',entity_id=self.cfg['thermostat'],hvac_mode=mode) is False:
+                    if not lower_owned_heat and self.call_service('climate/set_hvac_mode',entity_id=self.cfg['thermostat'],hvac_mode=mode) is False:
                         command.update(status='awaiting_echo')
                         return
                 generation=self.memory.get("command_generation",0)+1

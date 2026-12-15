@@ -11,7 +11,7 @@ from tempfile import NamedTemporaryFile
 from datetime import datetime, timedelta
 from functools import partial
 import fcntl
-from math import isfinite
+from math import floor, isfinite
 from hashlib import sha256
 from pathlib import Path
 import time
@@ -31,7 +31,7 @@ from homeassistant.helpers.dispatcher import async_dispatcher_connect
 from .native_controller.heating_climate import HeatingClimate
 from .native_controller.heating_environment import reliability, solar_context
 from .native_controller import heating_learning_windows as learning
-from .native_controller.heating_model import comfort_at, number, retain_kws_profile
+from .native_controller.heating_model import comfort_at, held_action, number, prefer_night_daytime, retain_kws_profile
 from .native_controller.heating_ui import system_fields
 from .native_controller.heating_recovery import wire_values
 from .native_voltage import VoltageGuard, select_phase_voltages
@@ -1448,6 +1448,12 @@ class NativeController(HeatingClimate):
             if event.context.id == self._context.id:
                 return
             data = event.data
+            domain, service = data.get("domain"), data.get("service") or ""
+            if ((domain == "climate" and (service.startswith("set_") or service in ("turn_on", "turn_off", "toggle")))
+                    or (domain == "homeassistant" and service in ("turn_on", "turn_off", "toggle"))):
+                target_data = {**(data.get("service_data") or {}), **(data.get("target") or {})}
+                if self._event_targets_thermostat(target_data):
+                    self._revoke_day_heat_ownership()
             if data.get("domain") not in ("switch", "homeassistant") or data.get("service") not in ("turn_on", "turn_off", "toggle"):
                 return
             service_data = data.get("service_data") or {}
@@ -1460,6 +1466,73 @@ class NativeController(HeatingClimate):
                 # Ambiguous group/area commands cannot authorize an automatic reclose.
                 self.kws_restore.cancel("ambiguous_manual_command")
         self._handles[uuid4().hex] = self.hass.bus.async_listen("call_service", manual_intent)
+
+    @callback
+    def _event_targets_thermostat(self, target):
+        entity = self.args["thermostat"]
+        indirect = any(k in target for k in ("device_id", "area_id", "floor_id", "label_id", "exclude"))
+        direct = target.get("entity_id")
+        if not indirect and direct == entity:
+            return True
+        # EVENT_CALL_SERVICE carries the original data, not Core's validated
+        # ServiceCall data. Apply the same target normalization before matching.
+        try:
+            from homeassistant.helpers import config_validation as cv
+        except ImportError:
+            return bool(indirect or "entity_id" in target)
+        normalized = dict(target)
+        try:
+            if "entity_id" in normalized:
+                normalized["entity_id"] = cv.comp_entity_ids(direct)
+            if "exclude" in normalized:
+                normalized["exclude"] = cv.TARGET_EXCLUDE_SCHEMA(normalized["exclude"])
+        except cv.probatio.Invalid:
+            # The real Core rejects invalid targets before firing the event.
+            return False
+        except Exception:
+            return bool(indirect or "entity_id" in target)
+        direct = normalized.get("entity_id")
+        ids = [direct] if isinstance(direct, str) else direct or ()
+        if "all" in ids and not normalized.get("exclude"):
+            return True
+        if not (indirect or any(value.startswith("group.") for value in ids)):
+            return entity in ids
+        try:
+            from homeassistant.helpers.target import TargetSelection, async_extract_referenced_entity_ids
+            selection = TargetSelection(normalized)
+            if "all" in ids:
+                from homeassistant.helpers.target import async_extract_excluded_entity_ids
+                return entity not in async_extract_excluded_entity_ids(self.hass, selection, True)
+            selected = async_extract_referenced_entity_ids(self.hass, selection, True)
+            return entity in (selected.referenced | selected.indirectly_referenced)
+        except Exception:
+            # An unresolved indirect selector cannot establish that this
+            # command excluded the thermostat. Revocation never writes to it.
+            return True
+
+    @callback
+    def _revoke_day_heat_ownership(self, *, manual_intent=True):
+        self._day_heat_intent_epoch = getattr(self, "_day_heat_intent_epoch", 0) + 1
+        if manual_intent:
+            self._day_heat_manual_hold = self.async_manual_snapshot()["signature"]
+
+    @callback
+    def _async_day_thermostat_changed(self, event):
+        if event.data.get("entity_id") != self.args["thermostat"]:
+            return
+        old, new = event.data.get("old_state"), event.data.get("new_state")
+        if new is None or new.state in ("unknown", "unavailable"):
+            self._revoke_day_heat_ownership(manual_intent=False)
+            return
+        context = new.context
+        if context.id == self._context.id:
+            return
+        if getattr(context, "user_id", None) and (old is None or old.context.id != context.id):
+            self._revoke_day_heat_ownership()
+        elif (old is not None and old.state not in ("unknown", "unavailable")
+                and (old.state, number(old.attributes.get("temperature")))
+                    != (new.state, number(new.attributes.get("temperature")))):
+            self._revoke_day_heat_ownership()
 
     @callback
     def async_manual_snapshot(self):
@@ -1635,6 +1708,14 @@ class NativeController(HeatingClimate):
             self._pending_command_evidence.clear()
         evidence = dict(command_id=command_id, action=action, domain=domain, prepared_at=time.time(),
                         service=service, data=dict(data))
+        if (service == "set_hvac_mode" and data.get("hvac_mode") == "auto"
+                and getattr(self, "_fallback_stage", False)):
+            evidence["fallback_manual_epoch"] = self.memory.get("native_manual_epoch")
+        if (service == "set_hvac_mode" and data.get("hvac_mode") == "heat"
+                and action == "HEAT" and getattr(self, "_dispatch_action", None) == "heat"):
+            evidence["heat_manual_epoch"] = self.memory.get("native_manual_epoch")
+        if "heat_manual_epoch" in evidence or "fallback_manual_epoch" in evidence:
+            evidence["day_ownership"] = self._on_loop(self._day_ownership_key)
         self._pending_command_evidence[command_id] = evidence
         self.memory["native_command_evidence"] = dict(
             command_id=command_id, action=action, stage="PREPARED",
@@ -1736,7 +1817,14 @@ class NativeController(HeatingClimate):
                     matched = int(state.attributes.get("percentage")) == int(data["percentage"])
                 except (ValueError, TypeError):
                     matched = False
-        return {"matched": matched, "observed_at": time.time()}
+        observed = {"matched": matched, "observed_at": time.time()}
+        if (matched and evidence is not None
+                and ("fallback_manual_epoch" in evidence or "heat_manual_epoch" in evidence)
+                and getattr(state.context, "id", None) == self._context.id
+                and state.last_updated.timestamp() >= evidence.get("sent_at", float("inf"))
+                and evidence.get("day_ownership") == self._day_ownership_key()):
+            observed["owned_setpoint"] = number(state.attributes.get("temperature"))
+        return observed
 
     def discard_pending_equipment_command(self, evidence):
         # Durable SENT stays unresolved for restart reconciliation; it must not
@@ -1772,6 +1860,13 @@ class NativeController(HeatingClimate):
             self.command_ledger_status["revision"] = revision
             self.memory["native_command_evidence"].update(
                 stage="HA_ECHO", ha_echo_at=observed["observed_at"])
+            if evidence["service"] == "set_hvac_mode":
+                target = observed.get("owned_setpoint")
+                key = evidence.get("day_ownership")
+                self._owned_fallback_receipt = ((key, target)
+                    if key is not None and target is not None and "fallback_manual_epoch" in evidence else None)
+                self._owned_heat_receipt = ((key, target)
+                    if key is not None and target is not None and "heat_manual_epoch" in evidence else None)
             if (evidence["action"] == "STOP" and evidence["domain"] == "climate"
                     and evidence["service"] == "set_hvac_mode"
                     and evidence["data"].get("hvac_mode") == "off"):
@@ -2120,6 +2215,13 @@ class NativeController(HeatingClimate):
                     blocked, hard = not report["ready"], report.get("hard_stop")
                 return blocked and (hard or (
                     token is not None and token == self._async_safety_stop_token(accepted_owner=True)))
+            day_stop = getattr(self, "_day_fallback_stop", None)
+            if day_stop is not None:
+                manual, _, signature, owned = self._async_fallback_snapshot()
+                return (owned and signature[0] == "auto" and signature[:2] == day_stop[:2]
+                        and self.cfg.get("allow_actuation")
+                        and manual["armed"] == "on" and self._automatic_day_fallback(manual)
+                        and manual["signature"] == getattr(self, "_dispatch_manual_signature", None))
             if getattr(self, "_recovery_inflight", False):
                 manual = self.async_manual_snapshot()
                 return (manual["signature"] == self._dispatch_manual_signature
@@ -2131,6 +2233,48 @@ class NativeController(HeatingClimate):
         # cached tick snapshot. A manual choice between setpoint and mode must
         # invalidate the old positive demand without overwriting that choice.
         thermostat = self.hass.states.get(self.args["thermostat"])
+        ordinary_stop = getattr(self, "_day_fallback_normal_stop", None)
+        if ordinary_stop is not None:
+            manual = self.async_manual_snapshot()
+            signature = self._thermostat_dispatch_signature(thermostat)
+            current = number(thermostat.attributes.get("current_temperature")) if thermostat is not None else None
+            return (service == "set_temperature" and signature is not None
+                    and signature[:2] == ordinary_stop[0][:2]
+                    and self._owns_day_heat_for_stop(manual, thermostat, signature)
+                    and self.memory.get("command_at") == ordinary_stop[2]
+                    and held_action("heat", ordinary_stop[2], time.time(), "off") == "off"
+                    and current is not None and number(data.get("temperature")) == ordinary_stop[1] < current
+                    and self.cfg.get("allow_actuation") and self._automatic_day_fallback(manual)
+                    and manual["armed"] == "on"
+                    and manual["signature"] == getattr(self, "_dispatch_manual_signature", None)
+                    and self.memory.get("native_manual_epoch") == self._dispatch_manual_epoch)
+        if getattr(self, "_fallback_stage", False):
+            manual = self.async_manual_snapshot()
+            proof = getattr(self, "_day_fallback_proof", None)
+            if self._automatic_day_fallback(manual) or proof is not None:
+                if (not proof or not self._automatic_day_fallback(manual)
+                        or manual["signature"] == getattr(self, "_day_heat_manual_hold", None)
+                        or self._day_ownership_key() != proof[2]
+                        or not self.cfg.get("allow_actuation") or manual["armed"] != "on"
+                        or manual["signature"] != getattr(self, "_dispatch_manual_signature", None)
+                        or thermostat is None or self._async_day_fallback_target(thermostat) != proof[1]):
+                    return False
+                signature = self._thermostat_dispatch_signature(thermostat)
+                if service == "set_temperature":
+                    if signature != proof[0] or number(data.get("temperature")) != proof[1]:
+                        return False
+                else:
+                    # Leave normal slow echoes to the gateway's pending stage
+                    # check. This does not permit sending AUTO on the old target.
+                    pending_target = signature == proof[0] and any(
+                        e.get("service") == "set_temperature" and
+                        e.get("data", {}).get("temperature") == proof[1]
+                        for e in tuple(self._pending_command_evidence.values()))
+                    confirmed_target = (signature[1] == proof[1] and
+                        (signature == proof[0] or signature[2] == self._context.id))
+                    if (data.get("hvac_mode") != "auto" or signature[0] != proof[0][0]
+                            or not (pending_target or confirmed_target)):
+                        return False
         try:
             current = float(thermostat.attributes["current_temperature"])
             target = float(data.get("temperature", thermostat.attributes.get("temperature")))
@@ -2357,6 +2501,9 @@ class NativeController(HeatingClimate):
             self._dispatch_action = None
             self._dispatch_manual_signature = None
             self._dispatch_manual_epoch = None
+            self._fallback_stage = False
+            self._day_fallback_proof = None
+            self._day_fallback_normal_stop = None
 
     def _track_comfort_lock(self, reason):
         room = self.source_temperature()[0]
@@ -2370,6 +2517,136 @@ class NativeController(HeatingClimate):
         if now-lock["since"] >= 900 and not lock["notified"]:
             lock["notified"] = True
             self.notify_once("У кімнаті холодніше допустимого; безпечне резервне опалення недоступне: "+reason)
+
+    def _automatic_day_fallback(self, manual):
+        entity = self.cfg.get("strategy")
+        strategy = self.hass.states.get(entity) if entity else None
+        return bool(manual["mode"] == "Автоматичне керування" and strategy
+                    and prefer_night_daytime(self.now(), strategy.state))
+
+    def _async_day_fallback_target(self, thermostat):
+        """Use only independently fresh room evidence and the calibrated bias."""
+        if self.cfg.get("fallback_bias_enabled") is not True:
+            return None
+        stamp = time.time()
+        quality = getattr(self, "temperature_quality", {})
+        room_id, lower_id = self.cfg.get("room"), self.cfg.get("lower")
+        room = self.hass.states.get(room_id) if room_id else None
+        lower = self.hass.states.get(lower_id) if lower_id else None
+        bias = number(self.memory.get("thermostat_bias"))
+        bias_at = number(self.memory.get("thermostat_bias_at"))
+        if (thermostat is None or thermostat.state not in ("off", "heat", "auto")
+                or room is None or lower is None or quality.get("primary_status") != "normal"
+                or self.memory.get("thermostat_bias_cohort") != self.cfg.get("observation_cohort")
+                or bias is None or abs(bias) > 2 or bias_at is None or not 0 <= stamp-bias_at <= 86400
+                or not -5 <= stamp-room.last_reported.timestamp() <= quality.get("warning_seconds", 300)
+                or not -5 <= stamp-thermostat.last_reported.timestamp() <= 300):
+            return None
+        current = number(thermostat.attributes.get("current_temperature"))
+        measured, lower = number(room.state), number(lower.state)
+        if (None in (current, measured, lower) or not 5 < measured < lower < 40
+                or not 5 < current < 40 or abs(current-measured-bias) > .3):
+            return None
+        attrs = thermostat.attributes
+        minimum, maximum, step = (number(attrs.get(k)) for k in ("min_temp", "max_temp", "target_temp_step"))
+        if None in (minimum, maximum, step) or step <= 0 or minimum > maximum:
+            return None
+        ceiling = min(maximum, lower+bias)
+        target = round(minimum + floor((ceiling-minimum)/step+1e-9)*step, 8)
+        return target if minimum <= target <= ceiling+1e-8 and target > current else None
+
+    @staticmethod
+    def _thermostat_dispatch_signature(thermostat):
+        if thermostat is None:
+            return None
+        return (thermostat.state, number(thermostat.attributes.get("temperature")),
+                getattr(thermostat.context, "id", None), thermostat.last_updated.timestamp())
+
+    @callback
+    def _day_ownership_key(self):
+        entity = self.cfg.get("strategy")
+        strategy = self.hass.states.get(entity) if entity else None
+        status = self.command_ledger_status or {}
+        return (status.get("boot_id"), status.get("owner_epoch"), self.memory.get("native_manual_epoch"),
+                getattr(self, "_day_heat_intent_epoch", 0), self._thermostat_dispatch_signature(strategy))
+
+    def _owns_day_heat_for_stop(self, manual, thermostat, signature):
+        if (signature is None or signature[0] not in ("auto", "heat") or signature[1] is None
+                or not self.memory.get("owned") or (self.command_ledger_status or {}).get("fenced", True)
+                or manual["signature"] == getattr(self, "_day_heat_manual_hold", None)
+                or getattr(thermostat.context, "user_id", None)
+                or not -5 <= time.time()-thermostat.last_reported.timestamp() <= 300):
+            return False
+        receipt = getattr(self, "_owned_heat_receipt" if signature[0] == "heat" else "_owned_fallback_receipt", None)
+        return receipt == (self._day_ownership_key(), signature[1])
+
+    @callback
+    def _async_fallback_snapshot(self):
+        manual = self.async_manual_snapshot()
+        thermostat = self.hass.states.get(self.args["thermostat"])
+        signature = self._thermostat_dispatch_signature(thermostat)
+        owned = (self._owns_day_heat_for_stop(manual, thermostat, signature)
+                 and signature[:2] == (self.memory.get("expected_mode"), self.memory.get("expected_setpoint")))
+        return manual, thermostat, signature, owned
+
+    def select_fallback_target(self, current, attrs, *, committed):
+        # Mark the effective action, even when the legacy core converted an
+        # old OFF/HEAT decision into fallback before reaching this boundary.
+        self._fallback_stage = True
+        manual, thermostat, signature, owned = self._on_loop(self._async_fallback_snapshot)
+        if not self._on_loop(lambda: self._automatic_day_fallback(manual)):
+            return ("auto", self.fallback_target(current, attrs))
+        if manual["signature"] == getattr(self, "_day_heat_manual_hold", None):
+            return None
+        self.source_temperature()  # Validate primary source and calibration before any reserve heat.
+        outage = self.outage_execution_schedule()
+        safe_time = (self.grid_state() == "on" and not (outage.get("valid")
+            and blocked(time.time(), time.time()+15, outage.get("outages", []))))
+        target = self._on_loop(self._async_day_fallback_target, thermostat) if safe_time else None
+        if target is not None and owned and signature[0] == "auto" and signature[1] <= target:
+            # The acknowledged run already meets the cap; issue no new heat command.
+            return None
+        if (manual["armed"] == "on" and target is not None and signature
+                and (signature[0] == "off" or (owned and signature[0] == "auto"
+                                                  and signature[2] == self._context.id))):
+            self._day_fallback_proof = (signature, target, self._on_loop(self._day_ownership_key))
+            self._dispatch_action = "fallback"
+            return ("auto", target)
+        if not owned or manual["armed"] != "on" or self._pending_command_evidence:
+            return None
+        if signature[0] == "heat":
+            stamp = time.time()
+            started = number(self.memory.get("command_at"))
+            if (committed or self.memory.get("last_command") != "heat"
+                    or started is None or not 0 <= stamp-started
+                    or held_action("heat", started, stamp, "off") != "off"
+                    or current is None or signature[1] <= current):
+                return None
+            step = number(attrs.get("target_temp_step")) or .5
+            minimum = number(attrs.get("min_temp"))
+            maximum = number(attrs.get("max_temp"))
+            if step <= 0 or not 5 <= current <= 40:
+                return None
+            waiting = round((current-2)/step)*step
+            if (waiting >= current or (minimum is not None and waiting < minimum)
+                    or (maximum is not None and waiting > maximum)):
+                return None
+            self._day_fallback_normal_stop = (signature, waiting, started)
+            self._dispatch_action = "off"
+            return ("heat", waiting)
+        # Withdraw only our still-matching earlier command through the same
+        # thermostat gateway and durable STOP/echo as the voltage safeguard.
+        self._day_fallback_stop = signature
+        try:
+            if self.call_service("climate/set_hvac_mode", entity_id=self.cfg["thermostat"], hvac_mode="off") is not False:
+                self.command_pending_until = time.time()+20
+                self.memory.update(expected_mode="off", expected_setpoint=signature[1],
+                                   last_command="off", command_at=time.time(),
+                                   command_generation=self.memory.get("command_generation", 0)+1)
+                self.save()
+        finally:
+            self._day_fallback_stop = None
+        return None
 
     def fallback_target(self, current, attrs):
         target = super().fallback_target(current, attrs)
@@ -2684,7 +2961,10 @@ async def async_setup_production(hass, entry):
         runtime.unsubscribers.append(lambda: frontend.async_remove_panel(hass, "heating-ai-v1", warn_if_unknown=False))
         @callback
         def conflict(event):
-            if (event.data.get("entity_id") == "sensor.heating_heartbeat"
+            entity = event.data.get("entity_id")
+            if entity == controller.args["thermostat"]:
+                controller._async_day_thermostat_changed(event)
+            if (entity == "sensor.heating_heartbeat"
                     and event.data.get("new_state") is not None
                     and event.data["new_state"].context.id != controller._context.id):
                 controller._writer = False
