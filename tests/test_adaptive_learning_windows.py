@@ -265,6 +265,25 @@ class WindowsTest(unittest.TestCase):
             altered=[{**row,**change} for row in rows]
             self.assertFalse(build_observation_windows(altered,timezone.utc)["windows"],change)
 
+    def test_solar_rejections_deduplicate_same_long_and_short_attempt(self):
+        from tempfile import TemporaryDirectory
+        from pathlib import Path
+        from heating_learning_windows import run_learning
+        now=datetime.fromtimestamp(BASE+3600,timezone.utc)
+        rows=samples(60)
+        for row in rows:
+            row.update(solar_factor=.5,fire_active=True)
+        model=dict(DEFAULT_MODEL,version=6,validated=True)
+        with TemporaryDirectory() as d:
+            result=run_learning(Path(d)/"evidence.json",rows,[],model,{},now,True,
+                                dict(mode="auto",equipment=1,eligible=True))
+        short=build_observation_windows(rows,timezone.utc)["solar_attempts"]
+        self.assertEqual(len(short),1)
+        self.assertTrue(next(iter(short.values())))
+        self.assertTrue(result["solar_rejections"])
+        self.assertTrue(all(n==1 for n in result["solar_rejections"].values()))
+        self.assertEqual(result["solar"]["eligible_windows"],0)
+
     def test_fast_daytime_rise_requires_corroboration_and_plausible_rate(self):
         rows=samples(60)
         for row in rows:

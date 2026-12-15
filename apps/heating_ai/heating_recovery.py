@@ -2594,6 +2594,8 @@ class DecisionJournal:
                         ts=number(row.get('ts'))
                         if ts is not None and start-1200<=ts<=end:
                             observations[ts]=row
+                            # Present lower:null distinguishes telemetry with unknown policy from archive-only points.
+                            actual[ts]['lower']=None
                             policy=row.get('comfort_policy') or {}
                             if all(number(policy.get(k)) is not None for k in ('target','lower','upper')):
                                 _,lo,hi,_=comfort_at(datetime.fromtimestamp(ts,ZoneInfo('Europe/Kyiv')),policy)
@@ -2673,7 +2675,8 @@ class DecisionJournal:
         for key,value in (stored or {}).items():
             if not isinstance(value,dict) or number(value.get('started_at')) is None:continue
             for point in value.get('actual') or []:
-                observe(point.get('ts'),point.get('temperature'),point.get('temperature') is not None)
+                if number(point.get('ts')) not in observations:
+                    observe(point.get('ts'),point.get('temperature'),point.get('temperature') is not None)
             if value.get('forecast'):
                 cycles[key]={k:value.get(k) for k in ('cycle_id','started_at','start_known','reference_at','reference_kind','physical_started_at')}
                 cycles[key]['forecast']=frozen(value['forecast'])

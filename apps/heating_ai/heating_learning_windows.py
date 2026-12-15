@@ -421,6 +421,7 @@ def build_observation_windows(samples, tz, *, storage_span=False):
     rows = [row for row in samples if number(row.get("ts")) is not None]
     times = [row["ts"] for row in rows]
     reports, counts, windows = {}, Counter(), []
+    solar_attempts = {}
     if any(a >= b for a, b in zip(times, times[1:])):
         return dict(windows=[], eligible_minutes=0., unique_primary_reports=0,
                     rejection_counts={"duplicate_or_nonmonotonic_telemetry":1}, independent_days=0,
@@ -457,6 +458,19 @@ def build_observation_windows(samples, tz, *, storage_span=False):
         if midnight:
             reasons.add("local_midnight")
             solar_only=False
+        # Counterfactual diagnostics only: no window or guard may change here.
+        # Exclude known night; unknown astronomy stays distinguishable from low sun.
+        samples = rows[max(0,bisect_right(times,start)-1):bisect_left(times,end)+1]
+        if any(r.get("astronomical_night") is not True for r in samples):
+            if reasons and not solar_only:
+                diagnostic = set(reasons)
+            elif any(s[2]>.05 for s in steps):
+                diagnostic = {"heat_not_idle"}
+            elif sum(s[0]*s[3] for s in steps)/(end-start)<=.05:
+                diagnostic = {"solar_factor_too_low"}
+            else:
+                diagnostic = set()
+            solar_attempts[(start,end)] = diagnostic
         if reasons and not solar_only:
             conditioned = _return_conditioned_steps(rows, times, start, end, first, row)
             if conditioned and "room_jump" not in reasons:
@@ -515,7 +529,7 @@ def build_observation_windows(samples, tz, *, storage_span=False):
                                   and (kw:=number(r.get("interval_kw"))) is not None
                                   and 0<=kw<=10.5 for r in rows))
     return dict(windows=windows,rejection_counts=dict(counts),unique_primary_reports=len(reports),
-                eligibility_counts=eligibility_counts,solar_weather=weather_report,
+                eligibility_counts=eligibility_counts,solar_weather=weather_report,solar_attempts=solar_attempts,
                 last_verified_anchor=anchor_at,
                 current_observation_quality={
                     "primary_fresh": observation.get("primary_fresh",False),
@@ -1821,9 +1835,23 @@ def drift_totals(history, now, days):
     return totals
 
 
+def drift_ledger(state, stamp, event=None):
+    """Actual coefficient moves only; migration never backfills missing evidence."""
+    saved = state.get("drift_ledger")
+    rows = saved["events"] if saved is not None else state.get("changes_history", ())
+    complete_from = saved["complete_from"] if saved is not None else stamp
+    cutoff = stamp - 30*86400
+    return dict(complete_from=complete_from, events=[
+        {"at": r["at"], "changes": r["changes"]}
+        for r in [*rows, *([event] if event else [])]
+        if cutoff <= r["at"] <= stamp and r.get("changes")
+    ])
+
+
 def model_drift_allowed(active, proposed, state, now):
+    events = drift_ledger(state, now.timestamp())["events"]
     for days, limit in DRIFT_LIMITS:
-        totals = drift_totals(state.get("changes_history", ()), now, days)
+        totals = drift_totals(events, now, days)
         if any(totals[key]+abs(proposed[key]-active[key])/abs(active[key]) > limit+1e-12
                for key in proposed if key in totals and proposed[key]!=active[key]):
             return False
@@ -1841,7 +1869,8 @@ def promotion_allowed(active, fitted_base, proposed, evidence, state, now, *, le
                 and all(k in BASE_FIT_FIELDS and number(proposed[k]) is not None
                         and BOUNDS[k][0]<=proposed[k]<=BOUNDS[k][1]
                         and 0<abs(proposed[k]-active[k])<=.01*abs(active[k])+1e-12
-                        and (number(marks.get(k)) or 0.)<watermarks[k]<=stamp for k in proposed))
+                        and (number(marks.get(k)) or 0.)<watermarks[k]<=stamp for k in proposed)
+                and model_drift_allowed(active,proposed,state,now))
     date=now.date().isoformat()
     baseline=(legacy_day or {}).get("baseline",active) if (legacy_day or {}).get("date")==date else active
     return (active==fitted_base and active.get("validated") is True and bool(proposed)
@@ -1890,6 +1919,15 @@ def monitored_snapshot(snapshot, checkpoint):
     return snapshot
 
 
+def incremental_validation(checks):
+    cohorts = {}
+    for horizon in (1,3):
+        selected = list(independent_checks(checks,horizon))
+        cohorts[str(horizon)] = dict(n=len(selected), days=len({r["day"] for r in selected}), required=2)
+    return dict(status="passed" if all(c["n"]>=2 for c in cohorts.values()) else "pending",
+                checks=cohorts)
+
+
 def monitored_rollback(checks, monitoring):
     if not (monitoring.get("cooling_update") or monitoring.get("incremental")):
         return rollback_reason(checks, monitoring["strata"])
@@ -1935,6 +1973,8 @@ def _run_learning(path, rows, forecasts, model, checkpoint, now, eligible, power
         i=bisect_right(starts,w["end"])
         if i==0 or long_windows[i-1]["end"]<w["start"]:
             gaps.append(w)
+    attempts={**short.get("solar_attempts",{}),**window_report.get("solar_attempts",{})}
+    solar_rejections=Counter(reason for issues in attempts.values() for reason in issues)
     window_report["windows"]=sorted(long_windows+gaps,key=lambda w:w["start"])
     windows=windows+window_report["windows"]
     history_seed=saved["report"].get("history_seed")
@@ -1972,6 +2012,7 @@ def _run_learning(path, rows, forecasts, model, checkpoint, now, eligible, power
                       and stamp-max(p[0] for p in snapshot["points"].values())<600):
             archive.append(dict(snapshot=snapshot,checks=list(checks.values())))
     coverage=_coverage(windows)
+    monitoring=checkpoint.get("monitoring")
     cooldown=stamp<checkpoint.get("frozen_until",0)
     power_eligible=(power_context or {}).get("eligible",eligible)
     incremental_eligible=eligible and not cooldown
@@ -1988,8 +2029,9 @@ def _run_learning(path, rows, forecasts, model, checkpoint, now, eligible, power
                 current_reasons=window_report["current_observation_quality"]["reasons"],
                 measured_replay=replay["metrics"],replay_version=model.get("version"),
                 solar_weather=window_report.get("solar_weather",{}),
+                solar_rejections=dict(solar_rejections.most_common(12)),
                 analysis_status="pending", analysis_blockers=[])
-    evidence_key = sha256(_encode(["whole_house_loss_v3",now.date().isoformat(),model,eligible,cooldown,power_context,
+    evidence_key = sha256(_encode(["whole_house_loss_v4",now.date().isoformat(),model,eligible,cooldown,power_context,monitoring,
                                   history_seed,[(w['start'],w['end']) for w in windows],
                                   [(f['snapshot']['start'],f['checks']) for f in archive]])).hexdigest()
     previous_report = saved["report"]
@@ -2002,8 +2044,9 @@ def _run_learning(path, rows, forecasts, model, checkpoint, now, eligible, power
                     metrics=previous_report.get("metrics",{}),
                     power_learning=previous_report.get("power_learning"),
                     solar=previous_report.get("solar"),
-                    solar_prospective=previous_report.get("solar_prospective"))
-    monitoring=checkpoint.get("monitoring")
+                    solar_prospective=previous_report.get("solar_prospective"),
+                    independent_validation=previous_report.get("independent_validation"))
+    pending_incremental=False
     if monitoring and monitoring["version"]==model.get("version"):
         assessments={(r["start"],r["horizon"]):r for r in monitoring.get("checks",())}
         assessed=[r for item in archive
@@ -2011,10 +2054,19 @@ def _run_learning(path, rows, forecasts, model, checkpoint, now, eligible, power
                   for r in score_frozen(monitored_snapshot(item["snapshot"],checkpoint),item["checks"],now.tzinfo)]
         assessments.update({(r["start"],r["horizon"]):r for r in assessed if r["valid"]})
         assessed=list(assessments.values())
+        if monitoring.get("incremental"):
+            result["independent_validation"]=incremental_validation(assessed)
+            pending_incremental=result["independent_validation"]["status"]=="pending"
+            result["_monitoring_checks"]=[
+                {k:r[k] for k in ("start","end","day","horizon","old_error","shadow_error",
+                    "valid","stratum","violation") if k in r}
+                for r in sorted(assessed,key=lambda r:r["end"])[-64:]]
         monitor_eligible=power_eligible if monitoring.get("auto_power_only") else eligible
         reason=monitored_rollback(assessed,monitoring) if monitor_eligible else None
         if reason:
             result.update(status="rolled_back",reason=reason,rollback=True)
+            if "independent_validation" in result:
+                result["independent_validation"]["status"]="failed"
         elif (eligible or power_eligible) and not monitoring.get("incremental"):
             result.update(status="collecting",reason="post_promotion_monitoring")
             # Allow further updates only after accumulating comparable checks.
@@ -2080,11 +2132,16 @@ def _run_learning(path, rows, forecasts, model, checkpoint, now, eligible, power
         equipment=(context["equipment"],context["mode"]) if "equipment" in context and "mode" in context else None
         update=adapt_room_coefficients(windows,model,checkpoint,now,equipment)
         if update:
-            result.update(update,status="accepted",reason="incremental_temperature_update",
-                          analysis_status="accepted",analysis_blockers=[])
+            result.update(update,status="accepted",reason="incremental_temperature_update")
+    drift_blocked=bool(result.get("proposed") and not model_drift_allowed(model,result["proposed"],checkpoint,now))
+    if (pending_incremental or drift_blocked) and not result.get("rollback"):
+        for key in ("proposed","proposed_power","evidence","evidence_fingerprint"):
+            result.pop(key,None)
+        result.update(status="collecting",reason="post_promotion_monitoring" if pending_incremental else "rolling_drift_limit")
     result["history_seed"]=history_seed
     payload=dict(windows=windows,forecasts=archive,comparisons=[],report={
         "replay":replay,
+        "independent_validation":result.get("independent_validation"),
         "history_seed":history_seed,"status":result["status"], "reason":result["reason"], "updated_at":stamp,
         "evidence_key":None if result.get("proposed") or result.get("proposed_power") or result.get("rollback") else evidence_key,
         "power_learning":result.get("power_learning"),"solar":result.get("solar"),

@@ -99,3 +99,51 @@ class Incremental(unittest.TestCase):
         c['electrical_validated']=False
         self.assertEqual(model_module.modulation_power(25.,model_module.power_profile(
             'auto',{'candidates':{'auto':c}},None,19,kws=True)),3.)
+
+    def test_incremental_shares_rolling_budget(self):
+        active = dict(MODEL)
+        value = active["room_loss"]
+        state = {"changes_history": [
+            {"at": NOW.timestamp() - day * 86400, "changes": {"room_loss": [value/1.01, value]}}
+            for day in range(1, 6)
+        ]}
+        evidence = dict(status="accepted", incremental=True,
+                        watermarks={"room_loss": NOW.timestamp() - 60})
+        self.assertFalse(learning.promotion_allowed(active, active,
+                         {"room_loss": value*1.005}, evidence, state, NOW))
+
+    def test_pending_incremental_keeps_collecting_without_replacing_baseline(self):
+        stamp = NOW.timestamp()
+        windows = [window(stamp-7200), window(stamp-3600, "floor_air", 1.25)]
+        with TemporaryDirectory() as d:
+            p = Path(d)/"evidence.json"
+            learning.save_evidence(p, dict(windows=windows, forecasts=[], comparisons=[], report={}))
+            checkpoint = {"monitoring": {"version": MODEL["version"], "at": stamp-3600,
+                                        "incremental": True, "strata": {}},
+                          "prior_model": {**MODEL, "room_loss": MODEL["room_loss"]*.99}}
+            result = learning.run_learning(p, [], [], MODEL, checkpoint,
+                                           NOW, True, dict(mode="auto", equipment=19, eligible=True))
+            self.assertEqual(result["reason"], "post_promotion_monitoring")
+            self.assertEqual(result["independent_validation"]["checks"]["3"]["n"], 0)
+            self.assertEqual(result["independent_windows"], 2)
+            self.assertNotIn("proposed", result)
+
+            checkpoint["monitoring"]["checks"]=[
+                dict(start=stamp-offset, end=stamp-offset+horizon*3600,
+                     day="2026-12-01", horizon=horizon, old_error=.04, shadow_error=.05, valid=True)
+                for horizon in (1,3) for offset in (28000,14000)]
+            ready = learning.run_learning(p, [], [], MODEL, checkpoint,
+                                          NOW, True, dict(mode="auto", equipment=19, eligible=True))
+            self.assertEqual(ready["independent_validation"]["status"], "passed")
+            self.assertEqual(ready["reason"], "incremental_temperature_update")
+
+    def test_drift_ledger_outlives_ui_history_and_includes_rollback(self):
+        now = NOW.timestamp()
+        prior = {"at": now-29*86400, "changes": {"room_loss": [.01, .011]}}
+        rollback = {"at": now, "changes": {"room_loss": [.011, .01]}}
+        ledger = learning.drift_ledger({"changes_history": [prior]}, now, rollback)
+        self.assertEqual(len(ledger["events"]), 2)
+        self.assertAlmostEqual(learning.drift_totals(ledger["events"], NOW, 30)["room_loss"],
+                               .1 + .001/.011)
+        self.assertEqual(ledger["complete_from"], now)
+        self.assertEqual(len(learning.drift_ledger({"drift_ledger": ledger}, now+2*86400)["events"]), 1)

@@ -1,6 +1,7 @@
 """Temporary persistence files must stay outside the HA backup input tree."""
 import ast
 from copy import deepcopy
+from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
@@ -10,6 +11,8 @@ import time
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
+
+import heating_learning_windows as learning
 
 ROOT = Path(__file__).resolve().parents[1]
 CLIMATE = ROOT / "apps/heating_ai/heating_climate.py"
@@ -35,11 +38,13 @@ class AtomicStagingTests(unittest.TestCase):
         self.controller = SimpleNamespace(
             cfg={"atomic_staging_dir": str(self.staging)}, memory={},
             model={"version": 6}, weather=[], statefile=self.data/"state.json",
-            telemetry=self.data/"telemetry.jsonl", _learning_history=lambda *a: [],
+            telemetry=self.data/"telemetry.jsonl", now=lambda: datetime(2026, 12, 15, tzinfo=timezone.utc),
             _learning_status={}, log=lambda *a, **kw: None)
         self.save = method(CLIMATE, "save")
         self.append = method(CLIMATE, "append_telemetry")
         self.learn = method(PRODUCTION, "_commit_learning_model")
+        history = method(PRODUCTION, "_learning_history")
+        self.controller._learning_history = lambda *a: history(self.controller, *a)
 
     def capture(self, action):
         real_replace = os.replace
@@ -70,7 +75,9 @@ class AtomicStagingTests(unittest.TestCase):
         c = self.controller
         self.capture(lambda: self.assertTrue(self.learn(c, {"version":7},
             {"last_successful_learning":1}, "accepted", "test")))
-        self.assertEqual(json.loads(c.statefile.read_text())["model"]["version"], 7)
+        saved = json.loads(c.statefile.read_text())
+        self.assertEqual(saved["model"]["version"], 7)
+        self.assertEqual(saved["online_learning"]["drift_ledger"]["complete_from"], c.now().timestamp())
 
     def test_no_staging_configuration(self):
         c = self.controller

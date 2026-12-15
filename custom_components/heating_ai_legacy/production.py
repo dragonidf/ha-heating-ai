@@ -753,13 +753,25 @@ class NativeController(HeatingClimate):
             return
         self._learning_job=None
         result=data["result"]
+        checkpoint=self.memory.setdefault("online_learning",{})
+        monitoring=checkpoint.get("monitoring")
+        if (monitoring and monitoring.get("incremental") and result.get("_monitoring_checks")
+                and issued["model"]==self.model and monitoring["version"]==self.model.get("version")
+                and issued["cohort"]==self.cfg.get("observation_cohort")
+                and issued["fingerprint"]==checkpoint.get("fingerprint")
+                and monitoring.get("observation_cohort")==self.cfg.get("observation_cohort")):
+            joined={(r["start"],r["horizon"]):r for r in
+                    [*monitoring.get("checks",()),*result["_monitoring_checks"]]}
+            monitoring["checks"]=sorted(joined.values(),key=lambda r:r["end"])[-64:]
         schedule=issued.get("schedule") or {}
         if schedule.get("slot"):
             self.memory["adaptive_schedule"]=dict(schedule,completed_at=self.now().isoformat())
         self._learning_status={k:v for k,v in result.items()
                                if k in ("status","reason","metrics","independent_windows","qualified_minutes",
                                         "verified_reports","rejection_counts","current_reasons","eligibility_counts",
-                                        "analysis_status","analysis_blockers","parameter_support","solar","solar_prospective","solar_weather","history_seed","measured_replay","replay_version")}
+                                        "analysis_status","analysis_blockers","parameter_support","solar","solar_prospective","solar_weather","history_seed","measured_replay","replay_version",
+                                        "solar_rejections")}
+        self._learning_status["base_version"]=issued["model"].get("version")
         if result.get("power_learning") is not None:
             self.memory.setdefault("online_learning",{})["power_learning"]=result["power_learning"]
         self._apply_learning_result(issued,result)
@@ -947,8 +959,18 @@ class NativeController(HeatingClimate):
 
     def _commit_learning_model(self, model, checkpoint, status, reason):
         """Commit the model and its rollback evidence at one filesystem boundary."""
-        checkpoint={**checkpoint,"changes_history":self._learning_history(checkpoint,status,reason,model)}
+        history=self._learning_history(checkpoint,status,reason,model)
+        checkpoint={**checkpoint,"changes_history":history,
+                    "drift_ledger":learning.drift_ledger(checkpoint,history[-1]["at"],history[-1])}
         if status=="accepted":
+            row=history[-1]
+            incremental=(checkpoint.get("monitoring") or {}).get("incremental")
+            fit={key:dict(windows=v["windows"],minutes=v["minutes"],
+                          mae_before=v["old"]["mae"],mae_after=v["new"]["mae"])
+                 for key,v in checkpoint.get("metrics",{}).get("incremental",{}).items()} if incremental else {}
+            checkpoint["last_applied"]=dict(at=row["at"],version=row["version"],
+                kind="incremental" if incremental else "auto" if reason=="kws_independent_thermal_holdout" else "independent",
+                changes=[dict(parameter=k,before=v[0],after=v[1]) for k,v in row["changes"].items()],fit=fit)
             checkpoint["prior_kws_profile"]=deepcopy(self.memory.get("kws_forecast_profile"))
         values={**self.memory,"model":model,"weather":self.weather,"online_learning":checkpoint,
                 "previous_model":dict(self.model),"predictions":[],"hour_errors":[]}
@@ -1356,7 +1378,7 @@ class NativeController(HeatingClimate):
                 previous[key] = state.pop(key)
         state["model"] = {**model, "version": model["version"] + 1}
         state["online_learning"] = {key:checkpoint[key] for key in (
-            "changes_history", "frozen_until", "rollback_reason", "promotion_day",
+            "changes_history", "drift_ledger", "last_applied", "frozen_until", "rollback_reason", "promotion_day",
         ) if key in checkpoint}
         # Keep the last operational reserve while the new forecast builds
         # its own evidence. Old errors stay outside current accuracy metrics.
@@ -1372,6 +1394,7 @@ class NativeController(HeatingClimate):
         self.memory.pop("pending_model",None)
         self._native_solar_fit=False
         checkpoint=self.memory.get("online_learning") or {}
+        self.memory["online_learning"]={**checkpoint,"drift_ledger":learning.drift_ledger(checkpoint,time.time())}
         if checkpoint.get("rollback_reason"):
             self._learning_status=dict(status="rolled_back",reason=checkpoint["rollback_reason"])
         # Preserve all learned data and counters; old in-flight commands cannot
@@ -2409,7 +2432,52 @@ class NativeController(HeatingClimate):
             changes=[dict(parameter=key,before=previous[key],after=self.model[key])
                      for key in learning.FIT_FIELDS
                      if key in previous and key in self.model and previous[key]!=self.model[key]]
-            attributes.update(last_accepted_changes=changes,
+            certificate=self.active_solar_risk_certificate()
+            solar=report.get("solar") or {}
+            prospective=report.get("solar_prospective") or {}
+            solar_current=solar.get("identity")==self._advisory_identity()[:3]
+            monitoring=checkpoint.get("monitoring") or {}
+            validation=None
+            if monitoring.get("version")==self.model.get("version") and monitoring.get("incremental"):
+                checks=monitoring.get("checks",())
+                validation=learning.incremental_validation(checks)
+                if learning.monitored_rollback(checks,monitoring):
+                    validation["status"]="failed"
+            elif checkpoint.get("rollback_reason"):
+                validation=dict(status="failed",checks={})
+            events=checkpoint.get("changes_history",())
+            applied=checkpoint.get("last_applied")
+            if applied is None:
+                last=next((r for r in reversed(events) if r["status"]=="accepted"),None)
+                if last:
+                    kind={"incremental_temperature_update":"incremental","independent_holdout_passed":"independent",
+                          "kws_independent_thermal_holdout":"auto"}.get(last.get("reason"),"legacy")
+                    fit={key:dict(windows=v["windows"],minutes=v["minutes"],
+                                  mae_before=v["old"]["mae"],mae_after=v["new"]["mae"])
+                         for key,v in accepted_metrics.get("incremental",{}).items()
+                         if kind=="incremental" and last["version"]==self.model.get("version")}
+                    applied=dict(at=last["at"],version=last["version"],kind=kind,
+                        changes=[dict(parameter=k,before=v[0],after=v[1]) for k,v in last.get("changes",{}).items()],fit=fit)
+            summary=dict(analysis=dict(at=completed.get("completed_at"),base_version=report.get("base_version"),
+                         status=report.get("analysis_status","pending"),blockers=report.get("analysis_blockers",[]),
+                         gate=report.get("reason")),
+                applied=applied,validation=validation,
+                solar=dict(stage=(prospective.get("status") if certificate else solar.get("status")) if solar_current else None,
+                    eligible_windows=solar.get("eligible_windows") if solar_current else None,
+                    eligible_days=solar.get("eligible_days") if solar_current else None,
+                    comfort_credit=bool(certificate.get("comfort_credit")),reasons=report.get("solar_rejections",{})),
+                events=[dict(at=r["at"],version=r["version"],
+                    kind={"accepted":"applied","rolled_back":"rollback"}.get(r["status"],"unchanged"),reason=r["reason"])
+                    for r in reversed(events[-12:])])
+            detail=summary.pop("events")
+            payload=getattr(self,"learning_events_payload",None)
+            if payload is None or payload["events"]!=detail:
+                serialized=json.dumps(detail,sort_keys=True,separators=(",",":"),allow_nan=False)
+                payload=dict(revision=sha256(serialized.encode()).hexdigest()[:20],events=detail)
+                self.learning_events_payload=payload
+            summary["revision"]=payload["revision"]
+            ledger=learning.drift_ledger(checkpoint,now.timestamp())
+            attributes.update(learning_summary=summary,last_accepted_changes=changes,
                 last_completed_analysis=completed.get("completed_at"),
                 last_accepted_mae_1h=accepted_metrics.get("1",{}).get("new",{}).get("mae"),
                 last_accepted_mae_3h=accepted_metrics.get("3",{}).get("new",{}).get("mae"),
@@ -2423,8 +2491,8 @@ class NativeController(HeatingClimate):
                 learning_eligibility=report.get("eligibility_counts",{}),
                 learning_history=[r for r in checkpoint.get("changes_history",())
                                   if now.timestamp()-30*86400<=r["at"]<=now.timestamp()],
-                model_drift={str(days):learning.drift_totals(checkpoint.get("changes_history",()),
-                                                             now,days)
+                model_drift_complete_from=ledger["complete_from"],
+                model_drift={str(days):learning.drift_totals(ledger["events"],now,days)
                              for days,_ in learning.DRIFT_LIMITS},
                 rejection_counts=report.get("rejection_counts",{}),
                 current_reasons=list(self._learning_current_reasons),

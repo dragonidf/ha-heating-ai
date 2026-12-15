@@ -4,6 +4,11 @@ export class HeatingAIPanel extends HTMLElement {
     this.historyRange=24;this.historyVisible=new Set(['room','return']);this.historyEpoch=0;this.timelineCursor=null;this.settingsQuery='';
     this.comparisonDays=0;this.comparisonCache=new Map();this.systemDraft={};this.systemHelp=null;this.systemPending=null;this.manualEnergyKwh=6;this.manualEnergyPending=false;this.manualEnergyMessage='';
     this.shadowRoot.addEventListener('click',e=>this.clicked(e));
+    this.shadowRoot.addEventListener('toggle',e=>{
+      if(!e.target.matches('[data-learning-details]')||this.learningDetailsOpen===e.target.open)return;
+      this.learningDetailsOpen=e.target.open;
+      this.render();
+    },true);
     this.shadowRoot.addEventListener('change',e=>this.changed(e));
     this.shadowRoot.addEventListener('input',e=>this.inputted(e));
     this.shadowRoot.addEventListener('focusout',()=>setTimeout(()=>this.render(),0));
@@ -60,6 +65,7 @@ export class HeatingAIPanel extends HTMLElement {
     cancelAnimationFrame(this.historyFrame);this.historyFrame=0;this.historyEpoch++;
     if(this.historyPending)this.historyAttemptAt=0;
     this.historyPending=null;
+    this.learningEventsRequest=null;
   }
   observePlot() {
     const plots=new Set(this.shadowRoot.querySelectorAll('.forecast-plot,.history-plot,.comparison-plot'));
@@ -104,6 +110,27 @@ export class HeatingAIPanel extends HTMLElement {
       const delay=[2000,8000,30000,60000][Math.min(this.accuracyAttempts++,3)];
       this.accuracyRetry=setTimeout(()=>{this.accuracyRetry=null;this.loadForecastAccuracy();},delay);
       this.render();
+    }
+  }
+  async loadLearningEvents(force=false) {
+    const revision=this.attrs('model').learning_summary?.revision;
+    if(!this.isConnected||this.tab!=='model'||!this.learningDetailsOpen||!revision||!this.hass?.callWS)return;
+    if(this.learningEventsRequest?.revision===revision||(!force&&(this.learningEvents?.revision===revision||this.learningEventsFailed===revision)))return;
+    const request={revision};
+    this.learningEventsRequest=request;
+    this.learningEventsFailed=null;
+    try {
+      const payload=await this.hass.callWS({type:'heating_ai_legacy/learning_events',revision});
+      if(this.learningEventsRequest!==request||this.attrs('model').learning_summary?.revision!==revision)return;
+      if(payload?.revision!==revision||!Array.isArray(payload.events))throw Error('Invalid revision or missing events');
+      this.learningEvents={revision,events:payload.events.slice(0,5)};
+    } catch {
+      if(this.learningEventsRequest===request)this.learningEventsFailed=revision;
+    } finally {
+      if(this.learningEventsRequest===request){
+        this.learningEventsRequest=null;
+        if(this.isConnected&&this.tab==='model'&&this.learningDetailsOpen)this.render();
+      }
     }
   }
   systemFields() {
@@ -356,7 +383,8 @@ export class HeatingAIPanel extends HTMLElement {
     } catch { this.helpersPromise=null;for(const slot of slots)if(slot.isConnected)slot.textContent='Не вдалося завантажити графік Home Assistant. Оновіть сторінку.'; }
   }
   async clicked(e) {
-    const el=e.target.closest('[data-tech],[data-trend],[data-show-forecast],[data-tab],[data-info],[data-press],[data-menu],[data-history-range],[data-history-series],[data-history-refresh],[data-forecast-horizon],[data-comparison-days],[data-accuracy-days],[data-comparison-zoom],[data-comparison-refresh],[data-comparison-apply],[data-system-help],[data-system-close],[data-system-save],[data-system-reset],[data-system-undo],[data-manual-energy],[data-open-manual],[data-kws-toggle],[data-fan-mode]'); if(!el)return;
+    const el=e.target.closest('[data-tech],[data-trend],[data-show-forecast],[data-tab],[data-info],[data-press],[data-menu],[data-history-range],[data-history-series],[data-history-refresh],[data-forecast-horizon],[data-comparison-days],[data-accuracy-days],[data-comparison-zoom],[data-comparison-refresh],[data-comparison-apply],[data-system-help],[data-system-close],[data-system-save],[data-system-reset],[data-system-undo],[data-manual-energy],[data-open-manual],[data-kws-toggle],[data-fan-mode],[data-learning-retry]'); if(!el)return;
+    if(el.hasAttribute('data-learning-retry')){this.loadLearningEvents(true);return;}
     if(el.hasAttribute('data-tech')){this.technicalOpen=!this.technicalOpen;this.render();return;}
     if(el.hasAttribute('data-show-forecast')){this.hideForecast=!this.hideForecast;this.render();return;}
     if(el.dataset.trend){this.trendHours=Number(el.dataset.trend);this.render();return;}

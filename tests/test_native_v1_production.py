@@ -98,8 +98,9 @@ class FakeHA:
                                       async_set=self.set_state)
         self.services = SimpleNamespace(async_call=AsyncMock(side_effect=self.service))
 
-    def set_state(self, entity, value, attributes=None, context=None):
+    def set_state(self, entity, value, attributes=None, context=None, state_info=None):
         row = State(entity, value, attributes)
+        row.state_info = state_info
         row.context = context or row.context
         self.rows[entity] = row
 
@@ -204,6 +205,31 @@ class ProductionTests(unittest.IsolatedAsyncioTestCase):
             self.assertLess(len(json.dumps(attrs).encode()),1000)
             self.assertEqual(attrs['accuracy_revision'],app.quality_accuracy_payload['revision'])
             self.assertEqual(app.quality_accuracy_payload['accuracy_periods'],detail)
+
+    async def test_learning_summary_keeps_events_behind_revision(self):
+        with package(self.root / "package") as (component, _):
+            hass, app = self.controller(component)
+            app.climate_tz = timezone.utc
+            checkpoint = {"changes_history": [{
+                "at": 18000, "version": 6, "status": "accepted", "reason": "example",
+                "changes": {"room_loss": [.01, .0101]},
+            }]}
+            app.memory["online_learning"] = checkpoint
+            app.active_solar_risk_certificate = lambda: {}
+            async def publish():
+                await asyncio.to_thread(app.publish, "sensor.heating_model", "Збір даних")
+                summary = hass.rows["sensor.heating_model"].attributes["learning_summary"]
+                self.assertNotIn("events", summary)
+                self.assertEqual(summary["revision"], app.learning_events_payload["revision"])
+                return summary["revision"]
+            revision = await publish()
+            self.assertEqual(app.learning_events_payload["events"], [
+                {"at": 18000, "version": 6, "kind": "applied", "reason": "example"},
+            ])
+            self.assertEqual(await publish(), revision)
+            checkpoint["changes_history"][0]["reason"] = "new reason"
+            self.assertNotEqual(await publish(), revision)
+            self.assertEqual(app.learning_events_payload["events"][0]["reason"], "new reason")
 
     async def test_kws_grid_and_manual_heating_ignore_deye_and_display_helper(self):
         with package(self.root / "package") as (component, _):
@@ -506,6 +532,10 @@ class ProductionTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(app.memory["ventilation_model"],ventilation)
             self.assertEqual(json.loads(app.statefile.read_text())["ventilation_model"],ventilation)
             self.assertGreater(app.memory["online_learning"]["frozen_until"],app.now().timestamp())
+            ledger=json.loads(app.statefile.read_text())["online_learning"]["drift_ledger"]
+            self.assertEqual([r["changes"]["floor_air"] for r in ledger["events"]],
+                             [[.035,.0351],[.0351,.035]])
+
             self.assertEqual(app.memory["manual_energy"],{"status":"completed"})
             self.assertEqual(app.command_ledger.calls,[])
 

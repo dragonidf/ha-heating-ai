@@ -66,6 +66,19 @@ class TemperatureComparisonTests(unittest.TestCase):
         self.assertEqual(result['cycles'],[])
         self.assertEqual([p['temperature'] for p in result['actual']],[22.4,None])
 
+    def test_archive_duplicates_do_not_replace_telemetry_with_known_or_missing_policy(self):
+        at=self.start+300
+        self.actual=[dict(ts=at,room=20,quality=True,comfort_policy=dict(target=21.5,lower=21,upper=22)),
+                     dict(ts=at+300,room=20,quality=False)]
+        self.write_actual()
+        stored={'cycle':dict(started_at=at,start_known=False,actual=[
+            dict(ts=at,temperature=25),dict(ts=at+150,temperature=20),dict(ts=at+300,temperature=23)])}
+        actual=self.journal.temperature_comparison(self.start,self.end,stored)['actual']
+        self.assertEqual([(r['ts'],r['temperature']) for r in actual],[(at,20),(at+150,20),(at+300,None)])
+        self.assertEqual(actual[0]['lower'],21)
+        self.assertNotIn('lower',actual[1])
+        self.assertIsNone(actual[2]['lower'])
+
     def test_start_gap_and_late_forecasts_do_not_become_twelve_hour_evidence(self):
         at=self.start+86400;self.night(at,'gap')
         path=next(self.journal.directory.glob('*.jsonl'))

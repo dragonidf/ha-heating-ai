@@ -16,6 +16,7 @@ from itertools import permutations
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 from time import perf_counter, process_time
 from unittest.mock import patch
 from zipfile import ZipFile
@@ -188,6 +189,9 @@ async def child(package_path,mode,root,*,full_ring=False,profile=False,groups=10
         app=component.NativeController(FakeHA(),{})
         app.__dict__.update(fixture_app.__dict__)
         app.__dict__.pop("sample",None)
+        # The synthetic HA must be able to queue a scheduled learning job.
+        app.hass.config = SimpleNamespace(latitude=50., longitude=30.)
+        app.directory = root
         return measure_core(app,component.HeatingClimate.tick_inner,mode,root,full_ring=full_ring,profile=profile,groups=groups)
 
 
