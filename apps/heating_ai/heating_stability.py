@@ -96,7 +96,7 @@ def expected(previous,stamp,key,initial):
     return points[-1][1]
 
 
-def replay(now, room, floor, outside, fire, model, weather, settings, segments, split, power_kw=9., reserve_checked=False,context_override=None,window_extensions=(), *, forecast_context=None, reserve_needed=None, strict_upper=False, day_window=None):
+def replay(now, room, floor, outside, fire, model, weather, settings, segments, split, power_kw=9., reserve_checked=False,context_override=None,window_extensions=(), *, forecast_context=None, reserve_needed=None, strict_upper=False, day_window=None, rejections=None):
     """Integrate at <=5 min, splitting at exact session and forecast boundaries."""
     settings=night_priority_settings(settings)
     start=now.timestamp(); public_finish=start+86400
@@ -152,6 +152,10 @@ def replay(now, room, floor, outside, fire, model, weather, settings, segments, 
     upper_power=forecast_upper_power(profile)
     fire_upper_delta=settings.get('fire_upper_delta',fire)
     risk_enabled=upper_power is not None or fire_upper_delta>fire or has_upper_risk(settings)
+    # Attribute a strict rejection only if the fireplace was the sole
+    # difference between the two trajectories up to the crossing.
+    fire_only = (rejections is not None and strict_upper and fire_upper_delta>max(0.,fire)
+                 and model['fire_gain']>0)
     actuator=settings.get('actuator') or {};command=actuator.get('action');command_at=actuator.get('changed_at',0.)
     for block in range(count):
         a=start+1800*block; b=a+1800
@@ -185,11 +189,15 @@ def replay(now, room, floor, outside, fire, model, weather, settings, segments, 
                 delivered_kw=kw if active else 0.
                 r,f=forecast.integrate(r,f,out,delivered_kw,fire_gain,dt,gains[0])
                 risk_kw=max(delivered_kw,upper_power) if active and upper_power is not None else delivered_kw
+                if fire_only and (risk_kw!=delivered_kw or gains[0]!=gains[1]):
+                    fire_only = False
                 ur,uf=(forecast.integrate(ur,uf,out,risk_kw,max(0.,fire_upper_delta)*fire_decay,dt,gains[1])
                        if risk_enabled else (r,f))
                 low=min(low,r); high=max(high,r)
                 fine.append(dict(ts=u,temperature=r,upper_temperature=max(r,ur),**{'return':f}))
                 if max(r,ur)>(hi if strict_upper else max(room,hi)+.01) and (active or all_segments or heats):
+                    if fire_only and r<=hi<ur:
+                        rejections['fireplace_upper'] = rejections.get('fireplace_upper',0)+1
                     return None
                 if active:
                     if r>hi or f>50 or upper_power is not None and uf>50:
@@ -487,6 +495,7 @@ def refine_night_plan(now, room, floor, outside, fire, model, weather, settings,
     forecast_context = forecast_context or ForecastContext(now,weather,outside,model,settings)
     deadline = monotonic()+.25
     seen = {runs}
+    rejections = {} if prefer else None
     checked = 0
     best, best_runs, best_metrics = baseline, runs, before
     schedule = availability(settings.get('outage_schedule') or {}, start, right)
@@ -524,7 +533,8 @@ def refine_night_plan(now, room, floor, outside, fire, model, weather, settings,
                                baseline['split_comfort_applied'],power_kw,reserve_checked=True,
                                context_override=reserve,window_extensions=extensions,
                                forecast_context=forecast_context,
-                               reserve_needed=reserve['morning_required_minutes']>0,strict_upper=True)
+                               reserve_needed=reserve['morning_required_minutes']>0,strict_upper=True,
+                               rejections=rejections)
             if candidate is not None:
                 candidate_reserve = candidate['morning_reserve']
                 metrics = candidate_reserve['comfort_deficit']
@@ -560,6 +570,8 @@ def refine_night_plan(now, room, floor, outside, fire, model, weather, settings,
     status = ('timeout' if expired else 'no_improvement') if best is baseline else (
         'shifted' if shifted and best_metrics['deficit_degree_hours']==before['deficit_degree_hours'] else 'improved')
     result = dict(baseline,local_search_status=status,local_alternatives_evaluated=checked)
+    if status=='no_improvement' and rejections:
+        result['candidate_rejections'] = {**(baseline.get('candidate_rejections') or {}),**rejections}
     if best is not baseline:
         if shifted:
             best['morning_reserve']['no_morning_counterfactual'] = reserve.get('no_morning_counterfactual')
@@ -1100,6 +1112,9 @@ def stable_plan(now, room, floor, outside, fire, model, weather, settings, power
                 reserve=result.get('morning_reserve',{})
                 improved=None
                 result.update(previous.get('search',{}))
+                if not checked and 'fireplace_upper' in (result.get('candidate_rejections') or {}):
+                    result['candidate_rejections'] = {k:v for k,v in result['candidate_rejections'].items()
+                                                      if k!='fireplace_upper'}
                 for name in ('outage_shifted','outage_preheat'):
                     result[name]=previous.get(name,False)
                 if settings.get('split_comfort') and 'night_target' in settings and reserve.get('deficit_degree_hours',0)>.00001 and not checked:

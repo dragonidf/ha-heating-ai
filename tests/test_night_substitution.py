@@ -92,3 +92,51 @@ class NightSubstitutionTests(unittest.TestCase):
         self.assertEqual(candidate['local_search_status'],'timeout')
         self.assertEqual(candidate['local_alternatives_evaluated'],0)
         self.assertEqual(runs(candidate),runs(self.base))
+
+    def test_reports_actual_fireplace_rejections_without_changing_the_plan(self):
+        from heating_ui import forecast_for_panel
+        self.settings['fire_upper_delta'] = 18.
+        base = replay(*self.args, self.segments, True, 6., reserve_checked=True, strict_upper=True)
+        base['candidate_rejections'] = {'outage': 2}
+        result = refine_night_plan(*self.args, 6., base)
+        self.assertEqual(result['local_search_status'], 'no_improvement')
+        self.assertEqual(runs(result), runs(base))
+        self.assertEqual(result['_calculation_curve'], base['_calculation_curve'])
+        self.assertEqual(base['candidate_rejections'], {'outage': 2})
+        self.assertEqual(result['candidate_rejections']['outage'], 2)
+        rejected = result['candidate_rejections'].get('fireplace_upper', 0)
+        self.assertGreater(rejected, 0)
+        self.assertLessEqual(rejected, result['local_alternatives_evaluated'])
+        reserve = forecast_for_panel(result)['morning_reserve']
+        self.assertIn('ризик перегріву від каміна', reserve['impossibility_reason'])
+        self.assertFalse(reserve['physical_impossibility_proven'])
+
+    def test_no_fireplace_claim_for_a_mixed_risk_or_nominal_breach(self):
+        # Both runs are rejected, but neither isolates a fireplace-only crossing.
+        for change in (dict(upper=20.8, fire_upper_delta=.0001), dict(environment=dict(residual=dict(
+                at=self.now.timestamp(), rate=.3)))):
+            with self.subTest(change=change):
+                settings = dict(self.settings, fire_upper_delta=30.) | change
+                rejected = {}
+                self.assertIsNone(replay(*self.args[:-1], settings, self.segments, True, 6.,
+                                         reserve_checked=True, strict_upper=True,
+                                         rejections=rejected))
+                self.assertEqual(rejected, {})
+
+    def test_stale_fireplace_rejections_do_not_follow_a_retained_plan(self):
+        from heating_model import search_input_key
+        from heating_stability import reference, stable_plan
+        from unittest.mock import patch
+        self.settings['fire_upper_delta'] = 18.
+        prior = reference(*self.args, dict(self.base, plan_id='earlier',
+            local_search_status='no_improvement', search_check_key=search_input_key(*self.args),
+            candidate_rejections={'outage': 2, 'fireplace_upper': 1}))
+        with patch('heating_stability.optimise', return_value=None):
+            checked,_ = stable_plan(*self.args, 6., previous=prior, include_auto_opportunity=False)
+            self.settings['fire_upper_delta'] = 0.
+            current,_ = stable_plan(*self.args, 6., previous=prior, include_auto_opportunity=False)
+        self.assertEqual(current['plan_id'], 'earlier')
+        self.assertEqual(current['candidate_rejections'], {'outage': 2})
+        self.assertNotIn('каміна', current['morning_reserve']['impossibility_reason'])
+        self.assertIn('каміна', checked['morning_reserve']['impossibility_reason'])
+        self.assertEqual(prior['search']['candidate_rejections']['fireplace_upper'], 1)

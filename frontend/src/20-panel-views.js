@@ -136,8 +136,18 @@
         return point?{at,lo:Number(point.temperature)-Number(r.error_p90),hi:Number(point.temperature)+Number(r.error_p90)}:null;
       }).filter(Boolean):[];
     const temperatures=[...rows,...actual].map(r=>Number(r.temperature)).concat(edges.flatMap(r=>[r.lo,r.hi]));
-    const low=Math.min(...temperatures,...rows.map(r=>numeric(r.lower)??Number(r.temperature)))-.4;
-    const high=Math.max(...temperatures,...rows.map(r=>numeric(r.upper)??Number(r.temperature)))+.4;
+    // A half-hour sample can straddle a sleep boundary. Never use mutable live settings.
+    const main=this.attrs('forecast'),outlook=this.hass?.states?.['sensor.heating_forecast_outlook']?.attributes;
+    const cuts=outlook?.comfort_bands;
+    const exact=main.plan_id&&main.plan_id===outlook?.plan_id&&main.created_at===outlook.created_at&&
+      (!a.advisory||Math.abs(rows.at(-1).ts-end)<.002)&&
+      Array.isArray(cuts)&&cuts.length&&cuts.at(-1)?.[0]>=end-.001&&
+      cuts.every((c,i)=>Array.isArray(c)&&c.length===3&&c.every(Number.isFinite)&&c[1]<c[2]&&
+        c[0]>(i?cuts[i-1][0]:forecastStart));
+    const bands=exact?cuts.filter((c,i)=>!i||cuts[i-1][0]<end)
+      .map(([ts,lower,upper])=>({ts,lower,upper})):rows;
+    const low=Math.min(...temperatures,...bands.map(r=>numeric(r.lower)??Number(r.temperature)))-.4;
+    const high=Math.max(...temperatures,...bands.map(r=>numeric(r.upper)??Number(r.temperature)))+.4;
     const measured=this.shadowRoot.querySelector('.forecast-plot')?.clientWidth;
     const g=chartLayout(measured||Math.min(Math.max(1,this.clientWidth-80),880));
     const right=g.width-g.right;
@@ -150,7 +160,7 @@
       for(const r of actual)svg+=`<circle cx="${x(r.ts)}" cy="${y(r.temperature)}" r="2" fill="var(--forecast)"/>`;
     }
     let prev=forecastStart;
-    for(const r of rows) {
+    for(const r of bands) {
       if(numeric(r.lower)!==null&&numeric(r.upper)!==null) svg+=`<rect x="${x(prev)}" y="${y(r.upper)}" width="${Math.max(0,x(r.ts)-x(prev))}" height="${Math.max(0,y(r.lower)-y(r.upper))}" fill="var(--comfort-band)"/>`;
       prev=r.ts;
     }
