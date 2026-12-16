@@ -97,3 +97,81 @@ class NightPriorityIntentTests(unittest.TestCase):
                 self.assertTrue(any(s['start']<left for s in forecast['heat_segments']))
                 self.assertTrue(all(s['end']<=left or s['start']>=right for s in forecast['heat_segments']))
                 self.assertNotIn('intended_night_plan',forecast)
+
+    def test_only_all_day_comfort_penalizes_daytime_target_shortfall(self):
+        from heating_model import _plan
+        now, _, _, _, fire, model, weather, settings = cold_day()
+        scores = {}
+        for strategy in ('Переважно вночі','Тільки в дозволені години','Комфорт протягом доби'):
+            given=dict(settings,strategy=strategy,actuator={},outage_schedule={},
+                       morning_min_minutes=0,target=22.2,lower=21.,upper=24.)
+            if strategy=='Тільки в дозволені години':
+                given.update(start='09:00',end='18:00')
+            plan=_plan(now,21.4,21.4,21.4,fire,model,weather,given,6.,hours_override=.5)
+            scores[strategy]=plan['search_score']
+        self.assertEqual(scores['Переважно вночі'],0.)
+        self.assertEqual(scores['Тільки в дозволені години'],0.)
+        self.assertGreater(scores['Комфорт протягом доби'],0.)
+
+    def test_pre_23_lower_rescue_is_available_but_hard_outage_remains(self):
+        from heating_model import _plan
+        now, _, _, _, fire, model, weather, settings = cold_day()
+        now=now.replace(hour=22,minute=46)
+        model=dict(model,floor_air=.05,heat_gain=2.8)
+        given=dict(settings,actuator={},outage_schedule={},morning_min_minutes=0)
+        args=(now,20.5,20.4,-8.,fire,model,weather,given,6.)
+        full=_plan(*args,hours_override=.5)
+        self.assertTrue(full['heat'])
+        end=now.replace(hour=23,minute=0).timestamp()
+        blocked=_plan(*args,hours_override=.5,outages=[dict(start=now.timestamp(),end=end)])
+        self.assertFalse(blocked['heat'])
+        self.assertTrue(all(s['start']>=end for row in blocked['curve'] for s in row['heat_segments']))
+        self.assertLess(full['search_deficit'],blocked['search_deficit'])
+        self.assertLessEqual(full['maximum'],given['night_upper'])
+
+    def test_night_first_reallocates_existing_search_to_useful_overnight_heat(self):
+        from heating_model import comfort_at, plan, prefer_night_daytime
+        from heating_stability import heat_runs
+        now, _, _, _, fire, model, weather, settings = cold_day()
+        now=now.replace(hour=23,minute=0)
+        given=dict(settings,actuator=dict(action='off',changed_at=now.timestamp()-3600),
+                   outage_schedule={},modulation_profile=dict(physical_mode='fixed_6'))
+        result=plan(now,20.52,29.,0.,fire,model,weather,given,6.)
+        start=now.timestamp()
+        end=start+8*3600
+        runs=heat_runs(s for row in result['curve'] for s in row['heat_segments'])
+        night=sum(max(0.,min(b,end)-max(a,start)) for a,b in runs)/60
+        day=sum(b-a for a,b in runs)/60-night
+        # Frozen e5b1511: 240 night and 110 day minutes; .00223 degree-hours deficit.
+        self.assertGreaterEqual(night,300)
+        self.assertLessEqual(day,45)
+        self.assertLessEqual(result['morning_reserve']['comfort_deficit']['deficit_degree_hours'],.001)
+        self.assertLess(result['alternatives_evaluated'],37236)
+        for row in result['_calculation_curve']:
+            for point in row['_fine']:
+                t=datetime.fromtimestamp(point['ts']-.001,now.tzinfo)
+                self.assertLessEqual(point['upper_temperature'],comfort_at(t,given)[2]+.011)
+                self.assertTrue(point['return']<=50)
+        self.assertFalse(prefer_night_daytime(now.replace(hour=6,minute=59),given['strategy']))
+        self.assertTrue(prefer_night_daytime(now.replace(hour=7),given['strategy']))
+        self.assertTrue(prefer_night_daytime(now.replace(hour=22,minute=59),given['strategy']))
+        self.assertFalse(prefer_night_daytime(now,given['strategy']))
+        self.assertFalse(prefer_night_daytime(now.replace(hour=12),'Комфорт протягом доби'))
+
+    def test_fixed_day_lower_applies_even_when_the_sleep_profile_is_still_active(self):
+        from datetime import timedelta
+        from heating_model import comfort_at, trajectory_metrics
+        now, _, _, _, _, _, _, settings=cold_day()
+        given=dict(settings,sleep_end='09:00',lower=20.7,night_lower=20.3,night_upper=21.4)
+        result=[]
+        for hour,minute in ((6,59),(7,0)):
+            start=now.replace(hour=hour,minute=minute)
+            end=(start+timedelta(minutes=1)).timestamp()
+            rows=[dict(ts=end,temperature=20.5)]
+            self.assertEqual(comfort_at(start,given)[1:],(20.3,21.4,'Сон'))
+            metrics=trajectory_metrics(start,20.5,rows,given,end)
+            result.append(metrics['day_deficit_degree_hours'])
+            self.assertEqual(metrics['night_deficit_degree_hours'],0.)
+            other=trajectory_metrics(start,20.5,rows,dict(given,strategy='Комфорт протягом доби'),end)
+            self.assertEqual(other['deficit_degree_hours'],0.)
+        self.assertEqual(result,[0.,.00333])

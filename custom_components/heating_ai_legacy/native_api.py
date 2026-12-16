@@ -34,6 +34,27 @@ def register(hass):
         connection.send_error(msg["id"], "unavailable", "Forecast accuracy is not yet available")
 
     @websocket_command({
+        "type": "heating_ai_legacy/learning_events",
+        probatio.Required("revision"): str,
+    })
+    @async_response
+    async def learning_events(hass, connection, msg):
+        if connection.user is None or not connection.user.is_admin:
+            connection.send_error(msg["id"], "forbidden", "Administrator access required")
+            return
+        for runtime in hass.data.get(DOMAIN, {}).values():
+            controller = getattr(runtime, "controller", None)
+            if controller is not None and controller._running and controller._writer:
+                payload = getattr(controller, "learning_events_payload", None)
+                if payload is not None:
+                    if payload["revision"] != msg["revision"]:
+                        connection.send_error(msg["id"], "stale", "Learning history changed")
+                    else:
+                        connection.send_result(msg["id"], payload)
+                    return
+        connection.send_error(msg["id"], "unavailable", "Learning history is not yet available")
+
+    @websocket_command({
         "type": "heating_ai_legacy/native_snapshot",
         probatio.Required("entry_id"): str,
         probatio.Required("version"): [int],
@@ -210,6 +231,7 @@ def register(hass):
 
     websocket_api.async_register_command(hass, manual_energy_command)
     websocket_api.async_register_command(hass, forecast_accuracy)
+    websocket_api.async_register_command(hass, learning_events)
     websocket_api.async_register_command(hass, preview)
     websocket_api.async_register_command(hass, settings_read)
     websocket_api.async_register_command(hass, settings_save)

@@ -515,7 +515,7 @@
       return `<text x="${x(ts)}" y="204" text-anchor="${i===0?'start':i===count?'end':'middle'}">${h(label)}</text>`;}).join('');
     const forecastPaths=forecasts.flatMap(f=>paths(f.points.filter(p=>Number(p.ts)>=Number(f.cycle.started_at)&&Number(p.ts)<=f.finish),3600)).map(d=>`<path data-comparison-line="forecast" d="${d}" fill="none" stroke="var(--history-return)" stroke-width="2" stroke-dasharray="5 4"/>`).join('');
     const actualPaths=paths(actual,1200).map(d=>`<path data-comparison-line="actual" d="${d}" stroke-linecap="round" fill="none" stroke="var(--history-room)" stroke-width="2.5"/>`).join('');
-    const comfort=paths(actual.map(p=>({...p,temperature:p.lower})),1200)
+    const comfort=paths(actual.filter(p=>Object.hasOwn(p,'lower')).map(p=>({...p,temperature:p.lower})),420)
       .map(d=>`<path data-comparison-comfort d="${d}" fill="none" stroke="var(--report-mint)" stroke-width="1.6" stroke-dasharray="4 3"/>`).join('');
     const lane=(kind,label,top,color)=>{
       const segments=(data?.markers||[]).filter(m=>m.kind===kind&&m.end>start&&m.start<end);
@@ -550,11 +550,14 @@
       const min=Math.round(value);
       return min<60?min+' хв':Math.floor(min/60)+' год '+String(min%60).padStart(2,'0')+' хв';
     };
-    // Only integrate adjacent reports. Keep gaps out of both the numerator and coverage.
+    // Archive-only room points do not carry policy. Do not let them split
+    // valid telemetry; a missing telemetry value or policy does split it.
+    const comfort=actual.filter(p=>Object.hasOwn(p,'lower'));
     let known=0,below=0;
-    for(let i=1;i<actual.length;i++){
-      const a=actual[i-1],b=actual[i],seconds=b.ts-a.ts;
-      if(seconds<=0||seconds>420||[a.temperature,b.temperature,a.lower].some(v=>numeric(v)===null))continue;
+    for(let i=1;i<comfort.length;i++){
+      const a=comfort[i-1],b=comfort[i],seconds=b.ts-a.ts;
+      // Without the actual policy transition timestamp, leave this interval uncovered.
+      if(seconds<=0||seconds>420||[a.temperature,b.temperature,a.lower,b.lower].some(v=>numeric(v)===null)||Number(a.lower)!==Number(b.lower))continue;
       known+=seconds;
       const left=a.lower-a.temperature,right=a.lower-b.temperature;
       if(left>0&&right>0)below+=seconds;
@@ -959,8 +962,6 @@
     const points=rows.filter(r=>r.hours<=12||valid(r)).map(r=>`<div>
       <small>${r.hours} год</small><strong>${valid(r)?fmt(r.mae,2)+'°':'—'}</strong>
       <small>${valid(r)?fmt(r.count,0)+' вим.':'Немає даних'}</small></div>`).join('');
-    const last=a.last_successful_learning||a.last_adaptive_promotion;
-    const state={collecting:'Збір даних',insufficient_data:'Замало даних',accepted:'Модель оновлено',frozen:'Призупинено',rolled_back:'Повернуто попередню модель',evaluating:'Перевірка',rejected:'Збережено попередню модель'};
     return `<div class="model-page compact-page report">${this.temperatureComparison()}
       <section class="card model-accuracy"><h2>Похибка прогнозу <small>${rolling?'За '+period+' днів':'Поточна модель'}</small></h2>
         ${q.accuracy_stale?'<p role="status">Попередні дані. Оновлення не вдалося.</p>':''}
@@ -968,11 +969,88 @@
         <div class="history-ranges">${[7,14,30].map(n=>`<button data-accuracy-days="${n}" aria-pressed="${period===n}">${n} днів</button>`).join('')}</div>
         ${this.accuracyTrend(chosen,q.accuracy_periods?.as_of)}
       </section>
-      <details class="card report-learning"><summary>Навчання <small>${last?'Оновлено '+h(this.time(last,true)):'Немає оновлень'}</small></summary>
-        ${this.row('Стан',state[a.learning_status]||'—')}
-        ${this.row('Останній аналіз',a.last_completed_analysis?this.time(a.last_completed_analysis,true):'—')}
-        ${this.row('Наступний аналіз',a.next_learning?this.time(a.next_learning,true):'—')}
-      </details></div>`;
+      ${this.learningReport()}</div>`;
+  }
+  learningReport() {
+    const model=this.attrs('model'), data=model.learning_summary;
+    const version=numeric(model.active_version??model.parameters?.version);
+    const lastApplied=data?.applied;
+    const applied=version!==null&&numeric(lastApplied?.version)===version?lastApplied:null;
+    const change=Array.isArray(applied?.changes)&&applied.changes.length===1?applied.changes[0]:null;
+    const before=numeric(change?.before), after=numeric(change?.after);
+    const labels={room_loss:'Тепловтрати будинку',floor_air:'Теплообмін між підлогою та кімнатою',floor_decay:'Охолодження підлоги',heat_gain:'Нагрів підлоги'};
+    const pct=before&&after!==null?(after-before)/Math.abs(before)*100:null;
+    const latest=applied?.at?this.time(applied.at,true):null;
+    const explanation=change?.parameter==='room_loss'&&pct
+      ? 'Модель тепер прогнозує трохи '+(pct>0?'швидше':'повільніше')+' охолодження.'
+      : applied&&labels[change?.parameter]?'Оновлено оцінку: '+labels[change.parameter].toLowerCase()+'.'
+      : applied?'Оновлено параметри моделі.':null;
+    const validation={passed:'Незалежні перевірки завершено. Ознак для відкату не виявлено.',failed:'Перевірка виявила погіршення після останньої зміни.',pending:'Вплив на точність ще не підтверджено незалежною перевіркою.'}[data?.validation?.status];
+    const solar=data?.solar?.comfort_credit;
+    const blockers=data?.analysis?.blockers||[];
+    const evidenceNotice=Array.isArray(blockers)&&blockers.some(code=>['independent_holdout','holdout_forecasts_required','independent_days','independent_hours'].includes(code))
+      ? 'Для окремої перевірки поки бракує вимірів або прогнозів.' : null;
+    const fit=applied?.fit?.[change?.parameter], windows=numeric(fit?.windows), minutes=numeric(fit?.minutes);
+    const appliedText=change&&pct!==null&&labels[change.parameter]
+      ? labels[change.parameter]+': '+(pct>0?'+':'')+fmt(pct,1)+' %':null;
+    const fitText=windows===1&&minutes!==null?'Зміну перевірили на одному відрізку ('+fmt(minutes,0)+' хв).'
+      : windows>0?'Відрізків для оцінки: '+fmt(windows,0)+'.':null;
+    const events=this.learningEvents?.revision===data?.revision?this.learningEvents?.events:null;
+    const titles={applied:'Застосовано',unchanged:'Модель без змін',rollback:'Повернуто попередню модель'};
+    const reasons={incremental_temperature_update:'Невелике коригування',kws_independent_thermal_holdout:'Окрема перевірка за вимірами KWS',independent_holdout_passed:'Незалежну перевірку пройдено',forecast_degradation:'Якість прогнозу погіршилася',manual_rollback:'Ручне повернення',post_promotion_monitoring:'Триває перевірка після оновлення',qualified_inputs_required:'Бракує придатних вимірів',current_conditions_unqualified:'Умови не підходять для навчання'};
+    const checks=data?.validation?.checks||{};
+    const progress=data?.validation?.status==='pending'?[1,3].flatMap(hours=>{
+      const n=numeric(checks[hours]?.n), required=numeric(checks[hours]?.required);
+      return n!==null&&required>0?[hours+' год: '+fmt(n,0)+' з '+fmt(required,0)]:[];
+    }):[];
+    const driftSince=numeric(model.model_drift_complete_from);
+    const now=Date.now()/1000;
+    const drift=[7,30].flatMap(days=>{
+      const totals=Object.values(model.model_drift?.[days]||{}).map(numeric).filter(v=>v!==null&&v>=0);
+      const complete=driftSince!==null&&driftSince>0&&driftSince<=now-days*86400;
+      const max=totals.length?Math.max(...totals):null;
+      return max!==null&&(max>0||complete)?[days+' днів: '+fmt(max*100,1)+' %'+(complete?'':' (історія неповна)')]:[];
+    });
+    const holdUntil=numeric(model.model_drift_history_hold_until);
+    const gate=holdUntil>now
+      ? 'Історія після відкату неповна. Дані збираються, але зміни теплових параметрів призупинено до '+this.time(holdUntil,true)+'.'
+      : {rollback_cooldown:'Пауза після повернення попередньої моделі.',
+      post_promotion_monitoring:'Триває перевірка після оновлення.',
+      rolling_drift_limit:'Модель поки без змін: досягнуто межі зміни параметрів.',
+      promotion_limits_or_prior_evidence:'Нове оновлення поки не відповідає умовам застосування.'}[data?.analysis?.gate];
+    const rollback=reasons[model.rollback_reason];
+    const eligible=numeric(data?.solar?.eligible_windows);
+    const solarLabels={heat_not_idle:'Котел працював',missing_solar_context:'Бракує даних про сонячне освітлення',
+      solar_factor_too_low:'Надто слабке сонце',fireplace:'Працював камін',missing_kws:'Немає вимірів котла',
+      unqualified_kws:'Ненадійні виміри котла',missing_weather_issue:'Бракує даних про погоду',
+      stale_weather:'Дані погоди застаріли',unavailable_primary:'Немає кімнатної температури',room_conflict:'Датчики температури не узгоджуються'};
+    const solarReject=eligible===null?[]:Object.entries(data?.solar?.reasons||{})
+      .filter(([key,n])=>Object.hasOwn(solarLabels,key)&&numeric(n)>0)
+      .sort((a,b)=>Number(b[1])-Number(a[1])).slice(0,2)
+      .map(([key,n])=>solarLabels[key]+' ('+fmt(n,0)+')');
+    const rows=(events||[]).filter(e=>titles[e.kind]&&e.at).map(e=>'<li><small>'+h(this.time(e.at,true))+'</small> <strong>'+titles[e.kind]+(numeric(e.version)!==null?' · v'+h(e.version):'')+'</strong>'+(reasons[e.reason]?'<span>'+h(reasons[e.reason])+'</span>':'')+'</li>').join('');
+    const history=!data?.revision?'':`<h3>Останні зміни</h3>${events
+      ? rows?'<ol>'+rows+'</ol>':'<p>Збережених подій немає.</p>'
+      : this.learningEventsFailed===data.revision?'<p role="status">Не вдалося завантажити події.</p><button data-learning-retry>Повторити</button>'
+      : '<p role="status">Завантажуємо події…</p>'}`;
+    return `<section class="card report-learning"><h2>Навчання моделі ${version===null?'':'<small>v'+h(version)+' активна</small>'}</h2>
+      ${latest?'<p class="muted">Остання зміна · '+h(latest)+'</p>':''}
+      ${explanation?'<p>'+h(explanation)+'</p>':''}
+      ${validation?'<p>'+h(validation)+'</p>':''}
+      ${solar===true||solar===false?'<p>Сонячний прогрів '+(solar?'враховується в моделі.':'поки не враховується.')+'</p>':''}
+      <details data-learning-details ${this.learningDetailsOpen?'open':''}><summary>Що перевірили</summary>
+        ${appliedText?'<p>'+h(appliedText)+'</p>':''}${fitText?'<p>'+h(fitText)+'</p>':''}
+        ${data?.analysis?.at?'<p>Останній аналіз · '+h(this.time(data.analysis.at,true))+'</p>':''}
+        ${progress.length?'<p>Незалежні перевірки · '+h(progress.join(' · '))+'</p>':''}
+        ${drift.length?'<p>Найбільша сумарна зміна одного параметра · '+h(drift.join(' · '))+'</p>':''}
+        ${gate?'<p>'+h(gate)+'</p>':''}
+        ${rollback?'<p>Причина останнього повернення: '+h(rollback)+'.</p>':''}
+        ${eligible!==null?'<p>Придатних відрізків для оцінки сонця: '+fmt(eligible,0)+'</p>':''}
+        ${solarReject.length?'<p>Чому відрізки не підійшли: '+h(solarReject.join(' · '))+'</p>':''}
+        ${evidenceNotice?'<p>'+h(evidenceNotice)+'</p>':''}
+        ${!appliedText&&!fitText&&!data?.analysis?.at?'<p>Даних про зміни моделі поки немає.</p>':''}
+        ${history}
+      </details></section>`;
   }
   accuracyTrend(groups,asOf) {
     const available=groups.filter(g=>g.daily?.length).sort((a,b)=>a.horizon-b.horizon);
@@ -1100,5 +1178,6 @@
     this.loadHistory();
     this.loadComparison();
     this.loadForecastAccuracy();
+    this.loadLearningEvents();
   }
 }

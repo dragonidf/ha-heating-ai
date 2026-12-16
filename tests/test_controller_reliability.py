@@ -252,7 +252,8 @@ class ReliabilityTests(unittest.IsolatedAsyncioTestCase):
                                  ('sensor.heating_controller', 'Нагрів заблоковано'))
                 self.assertEqual(published.call_args.kwargs['reason'],
                                  equipment['reason_text'])
-                # A live thermostat must still receive the physical safe OFF.
+                # A previously owned HEAT must still receive the physical safe OFF.
+                app.memory.update(owned=True, last_command="heat", expected_mode="heat", expected_setpoint=24)
                 hass.rows['climate.boiler'].state = 'heat'
                 await asyncio.to_thread(app.apply_action, 'off', False)
                 service.assert_called_once_with('climate/set_hvac_mode',
@@ -698,7 +699,7 @@ class BreakerTests(unittest.TestCase):
                 self.assertEqual(rows['relay']['value'], 'on')
         self.assertGreater(ready_count, 0)
         self.assertLess(time.perf_counter()-started, 10)
-        self.assertEqual(set(vars(guard)), {'grid_since','stable_since','reset_since','observed_grid_loss','last_qualified_link_at','link_grace_seconds'})
+        self.assertEqual(set(vars(guard)), {'grid_since','stable_since','reset_since','last_grid_loss_at','last_qualified_link_at','link_grace_seconds','not_ready_since'})
 
     def test_K03_unchanged_post_return_status_uses_live_device_reports(self):
         guard = kws.KWSReadiness()

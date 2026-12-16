@@ -1,5 +1,5 @@
 /* Heating AI — native Home Assistant panel/card. No tokens or external services. */
-const VERSION = '0.6.19';
+const VERSION = '0.6.20';
 const MANUAL_ENERGY_MAX = 40;
 /* settings-schema:start */
 const SYSTEM_SCHEMA = [{"key":"risk_cold_delta","group":"Графік і прогноз","label":"Холодний стрес-сценарій","default":2,"min":0,"max":10,"step":0.5,"unit":"°C","help":"На скільки холодніша погода в окремій перевірці плану. Сценарій не підміняє погоду й не додає команди нагріву.","target":"config","kind":"number"},{"key":"risk_blackout_short_minutes","group":"Графік і прогноз","label":"Коротке аварійне відключення","default":60,"min":5,"max":240,"step":5,"unit":"хв","help":"Гіпотетична втрата останніх хвилин нічного живлення за невідомого/аварійного графіка. Це перевірка без перепланування, не прогноз аварії.","target":"config","kind":"number"},{"key":"risk_blackout_long_minutes","group":"Графік і прогноз","label":"Довге аварійне відключення","default":120,"min":5,"max":480,"step":5,"unit":"хв","help":"Другий стрес-сценарій. Не гарантує комфорт за довшого blackout і не дозволяє денний нагрів поза обраною політикою.","target":"config","kind":"number"},{"key":"outage_max_age","group":"Графік і прогноз","label":"Свіжість даних Svitlo","default":10800,"min":300,"max":21600,"step":60,"unit":"с","help":"Максимальний вік updated. 10800 с = 3 години. Старіші дані дають unknown; фізичний стан мережі перевіряється окремо.","target":"config","kind":"number"},{"key":"outage_advance_limit","group":"Графік і прогноз","label":"Ліміт завчасного нагріву","default":180,"min":0,"max":360,"step":5,"unit":"хв","help":"Максимальне перенесення нагріву перед відключенням поза дозволеним вікном. Застосовується лише за чинними перевірками комфорту й відомої мережі.","target":"config","kind":"number"},{"key":"day_insurance_kwh","group":"Графік і прогноз","label":"Ліміт страхового догріву","default":3.0,"min":1,"max":9,"step":0.5,"unit":"кВт·год","help":"Межа для одного денного сеансу за максимальною потужністю котла.","target":"config","kind":"number"},{"key":"day_insurance_deficit","group":"Графік і прогноз","label":"Поріг денного дефіциту","default":0.5,"min":0.1,"max":3,"step":0.1,"unit":"°C·год","help":"Мінімальний прогнозований денний дефіцит для розгляду страхового догріву.","target":"config","kind":"number"},{"key":"morning_min_minutes","group":"Графік і прогноз","label":"Мінімальний ранковий сеанс","default":30,"min":5,"max":30,"step":5,"unit":"хв","help":"Мінімальна тривалість ранкового сеансу за наявності потреби в теплі; не змушує котел гріти без потреби.","target":"config","kind":"number"},{"key":"weather_max_age","group":"Графік і прогноз","label":"Свіжість погодинної погоди","default":10800,"min":300,"max":10800,"step":60,"unit":"с","help":"Вік останнього отриманого прогнозу. Після цієї межі використовується чинний резервний розрахунок без погодинних даних.","target":"config","kind":"number"},{"key":"room_max_age","group":"Датчики","label":"Свіжість кімнатного датчика","default":14400,"min":300,"max":14400,"step":60,"unit":"с","help":"Верхня межа віку саме температури, не вологості. За достатньої історії попередження діє після 1,5 типового інтервалу звітів, непридатність — після 3 інтервалів, але не пізніше цієї межі. Резерв потребує свіжого термостата й підтвердженого зміщення.","target":"config","kind":"number"},{"key":"thermostat_temperature_max_age","group":"Датчики","label":"Свіжість резервної температури","default":5400,"min":300,"max":14400,"step":60,"unit":"с","help":"Граничний вік звіту термостата для резервної температури. Потрібне також підтверджене зміщення, не старше доби. Не змінює перевірку прийняття команд термостатом.","target":"config","kind":"number"},{"key":"return_max_age","group":"Датчики","label":"Свіжість датчика обратки","default":1200,"min":60,"max":1200,"step":60,"unit":"с","help":"Після цього віку датчик не вважається придатним для автоматичного керування. Верхня межа залишається 20 хвилин.","target":"config","kind":"number"},{"key":"fireplace_max_age","group":"Датчики","label":"Свіжість датчика каміна","default":14400,"min":300,"max":14400,"step":60,"unit":"с","help":"Застарілий датчик не може створювати автоматичний запит циркуляції.","target":"config","kind":"number"},{"key":"fire_ignite_delta","group":"Камін","label":"Різниця для розпалювання","default":2,"min":0,"max":5,"step":0.1,"unit":"°C","help":"Температура каміна мінус температура кімнати. Разом із додатним трендом визначає розпалювання; сама фаза не запускає вентилятор.","target":"config","kind":"number"},{"key":"fire_start_delta","group":"Камін","label":"Запуск корисного тепла","default":5,"min":2,"max":15,"step":0.1,"unit":"°C","help":"Від цієї різниці формується запит циркуляції. Має бути вище порогів вимкнення та швидкого згасання.","target":"config","kind":"number"},{"key":"fire_intense_delta","group":"Камін","label":"Інтенсивне горіння","default":10,"min":5,"max":30,"step":0.1,"unit":"°C","help":"Від цієї різниці вдень обирається рівень 3, якщо тренд не вказує на згасання.","target":"config","kind":"number"},{"key":"fire_stop_delta","group":"Камін","label":"Різниця для вимкнення","default":3,"min":1,"max":10,"step":0.1,"unit":"°C","help":"Нижче цього порога починається безперервна витримка вимкнення. Повернення до порога скидає таймер.","target":"config","kind":"number"},{"key":"fire_fast_stop_delta","group":"Камін","label":"Різниця швидкого вимкнення","default":4,"min":1,"max":15,"step":0.1,"unit":"°C","help":"Нижче цього перепаду та за сильного негативного тренду запит знімається без витримки.","target":"config","kind":"number"},{"key":"fire_ignite_slope","group":"Камін","label":"Тренд розпалювання","default":0.8,"min":0,"max":5,"step":0.1,"unit":"°C/год","help":"Тренд має бути більшим за це значення, щоб позначити розпалювання за достатньої різниці температур.","target":"config","kind":"number"},{"key":"fire_fade_slope","group":"Камін","label":"Тренд згасання","default":-0.8,"min":-5,"max":0,"step":0.1,"unit":"°C/год","help":"Тренд нижче цього значення позначає згасання й повертає денну інтенсивну швидкість до стандартної.","target":"config","kind":"number"},{"key":"fire_fast_stop_slope","group":"Камін","label":"Сильне охолодження","default":-2,"min":-10,"max":-0.1,"step":0.1,"unit":"°C/год","help":"Тренд не вище цієї межі разом із низькою різницею температур знімає запит одразу.","target":"config","kind":"number"},{"key":"fire_cooldown_seconds","group":"Камін","label":"Витримка вимкнення","default":300,"min":60,"max":600,"step":15,"unit":"с","help":"Безперервний час нижче порога вимкнення; 300 с = 5 хвилин. Прогалини вимірювань не зараховуються.","target":"config","kind":"number"},{"key":"fire_trend_seconds","group":"Камін","label":"Вікно оцінки тренду","default":1800,"min":300,"max":3600,"step":60,"unit":"с","help":"Глибина історії різниці температур для оцінки тренду. При короткій історії зберігається чинне згладжування.","target":"config","kind":"number"},{"key":"fire_continuity_seconds","group":"Камін","label":"Допустима перерва вимірів","default":90,"min":30,"max":90,"step":15,"unit":"с","help":"Більша перерва скидає відлік безперервного низького перепаду. Не змінює період controller tick.","target":"config","kind":"number"},{"key":"fan_night_start","group":"Циркуляція","label":"Початок нічної циркуляції","default":"23:00","target":"config","kind":"time","help":"Час місцевої зони Home Assistant. Межі мають відрізнятися; в нічному вікні рівень 1 має пріоритет над інтенсивним горінням."},{"key":"fan_night_end","group":"Циркуляція","label":"Кінець нічної циркуляції","default":"07:00","target":"config","kind":"time","help":"Час місцевої зони Home Assistant. Межі мають відрізнятися; в нічному вікні рівень 1 має пріоритет над інтенсивним горінням."},{"key":"floor_air","group":"Теплова модель","label":"Передавання тепла в кімнату","help":"Вплив різниці між еквівалентною температурою накопиченого тепла та кімнатою. Більше значення — швидша передача тепла. Зміна проходить чинну перевірку моделі на історії; без достатніх даних може бути відхилена. Попередню модель можна відновити.","default":0.035,"min":0.001,"max":0.2,"step":0.0001,"unit":"","target":"model","kind":"number"},{"key":"room_loss","group":"Теплова модель","label":"Тепловтрати кімнати","help":"Вплив різниці між кімнатою й вулицею. Більше значення — швидше прогнозоване охолодження. Зміна проходить чинну перевірку моделі на історії; без достатніх даних може бути відхилена. Попередню модель можна відновити.","default":0.025,"min":0.001,"max":0.15,"step":0.0001,"unit":"","target":"model","kind":"number"},{"key":"floor_decay","group":"Теплова модель","label":"Охолодження накопиченого тепла","help":"Темп зменшення запасу тепла. Обратка є індикатором запасу, а не температурою поверхні підлоги. Зміна проходить чинну перевірку моделі на історії; без достатніх даних може бути відхилена. Попередню модель можна відновити.","default":0.12,"min":0.01,"max":1.5,"step":0.0001,"unit":"","target":"model","kind":"number"},{"key":"heat_gain","group":"Теплова модель","label":"Накопичення тепла від котла","help":"Вплив виміряної потужності котла на еквівалентний тепловий запас. Зміна проходить чинну перевірку моделі на історії; без достатніх даних може бути відхилена. Попередню модель можна відновити.","default":0.5,"min":0.02,"max":3.0,"step":0.0001,"unit":"","target":"model","kind":"number"},{"key":"fire_gain","group":"Теплова модель","label":"Вплив тепла каміна","help":"Внесок різниці температур каміна та кімнати в прогноз температури. Не змінює пороги циркуляції. Зміна проходить чинну перевірку моделі на історії; без достатніх даних може бути відхилена. Попередню модель можна відновити.","default":0.025,"min":0.0,"max":0.15,"step":0.0001,"unit":"","target":"model","kind":"number"},{"key":"boiler_power_mode","group":"Котел і вимірювання","label":"Режим на котлі","default":"unconfirmed","target":"config","kind":"select","options":{"unconfirmed":"Не підтверджено","fixed_3":"3 кВт","fixed_6":"6 кВт","fixed_9":"9 кВт","auto":"Авто — котел обирає потужність"},"help":"Вкажіть режим, який ви виставили на самому котлі. Цей вибір не перемикає котел. Фіксована номінальна потужність допускає внутрішні відсічення; авто навчається окремо."},{"key":"power_measurement_policy","group":"Котел і вимірювання","label":"Перевірка вимірювань","default":"legacy","target":"config","kind":"select","options":{"legacy":"Попередній алгоритм + shadow A/B","audited":"Узгоджені A/B; непевні дані — unknown"},"help":"Узгоджені A/B перевіряють кожний timestamp і не оцінюють котел за порогом фази чи запитом термостата. За відсутності даних контролер використовує чинний безпечний резерв. Новий окремий облік якості не переписує старі кВт·год."},{"key":"power_partial_reserve","group":"Котел і вимірювання","label":"Резерв при втраті одного лічильника","default":"disabled","target":"config","kind":"select","options":{"disabled":"Штатний auto при втраті обліку","enabled":"Продовжити орієнтовний план"},"help":"Для чинного балансу: загальний ввід, три споживчі групи й GRID інвертора. Справні складові віднімаються; за однієї невідомої групи залишок є лише верхньою межею. План використовує припущення фізичного fixed_3/6/9 і запит термостата. Невідомі Вт та кВт·год не стають виміряними, не навчають модель і не додають тепла до запасу підлоги. Дві несправні групи, втрата вводу/GRID, невідомий режим або несвіжі дані залишають штатний auto. Точність енергії у резерві не підтверджена."},{"key":"power_phase_topology","group":"Котел і вимірювання","label":"Підтверджена схема фаз · JSON","default":{"verified":false,"phases":[]},"target":"config","kind":"json","help":"Для кожної з 3 фаз: input, loads [{entity, physical_id}], background_w і uncertainty_w. GRID інвертора включіть як одне підписане навантаження на підтвердженій фазі. physical_id має бути єдиним для двох інтеграцій того самого приладу. verified=true лише після перевірки реального розміщення лічильників. Непідтверджена схема не застосовується."},{"key":"outage_missing_policy","group":"Електромережа","label":"Сумісність політики графіка","default":"unknown","target":"config","kind":"select","options":{"assume_available":"Перевіряти відсутність обмежень","unknown":"Залишати невизначеність"},"help":"Старий параметр збережено для сумісності. Жоден його варіант не перетворює недоступне чи застаріле джерело на підтверджене світло. Нормальний режим потребує свіжого позитивного підтвердження Svitlo; частковий графік залишається умовним."},{"key":"power_accounting_method","group":"Котел і вимірювання","label":"Джерело обліку котла","default":"legacy","target":"config","kind":"select","options":{"legacy":"Попередній баланс","inlet":"Ввід: основний і резервний баланс","kws":"KWS · прямий фазовий вимір і лічильник"},"help":"Основний метод віднімає три групи лічильників і Deye GRID; локальні та хмарні дублікати є альтернативами. Резерв віднімає окремі неперекривні прилади, перевіряє фази вводу, запит і режим котла. Номінальні 3/6/9 кВт — розрахунок, не незалежний вимір. Старий лічильник зберігається."},{"key":"power_inlet_config","group":"Котел і вимірювання","label":"Ввід і неперекривні споживачі · JSON","default":{},"target":"config","kind":"json","help":"total — загальна активна потужність; phases — три фазові потужності цього вводу. loads: physical_id, entities (локальний сенсор і його резервні дублікати), signed для GRID Deye, phase 0/1/2 або null. Прилад віднімається один раз. Optional groups: три групові лічильники з physical_id/entities. Основний метод не віднімає loads повторно, крім signed GRID. heartbeats: сенсор потужності → список напруг того самого приладу; лише тихі 0–50 Вт можуть лишатися явно утриманою оцінкою за свіжої напруги, не свіжим виміром. Не додавайте LOAD/АКБ та прилади всередині вже врахованої гілки GRID. Невідомі фази перевіряються перебором; відсутні чи застарілі значення не замінюються нулем."},{"key":"kws_auto_restore","group":"Котел і вимірювання","label":"Автовідновлення реле KWS","default":"disabled","target":"config","kind":"select","options":{"disabled":"Вимкнено","enabled":"Одна безпечна спроба після відключення"},"help":"Лише після спостереженого знеструмлення, якщо реле до нього було увімкнене, апаратна аварія вже знята, три фази стабільні, затримка KWS минула і термостат підтвердив OFF. Ручне вимкнення, невідомі дані та активна аварія забороняють автоматичне ввімкнення. Повторних спроб немає."},{"key":"kws_reset_delay","group":"Котел і вимірювання","label":"Підтвердження готовності KWS","default":120,"min":120,"max":900,"step":15,"unit":"с","help":"Програмна затримка після підтвердження безпечної напруги та зв’язку KWS. Мінімум 120 с; якщо апаратна затримка довша, діє довша. Не змінює апаратне реле, пороги напруги чи захисти.","target":"config","kind":"number"},{"key":"day_insurance","group":"Графік і прогноз","label":"Страховий денний догрів","default":"disabled","target":"config","kind":"select","options":{"disabled":"Вимкнено","enabled":"Дозволено"},"help":"Один сеанс за підтвердженого графіка після оптимізації нічного нагріву."},{"key":"day_insurance_start","group":"Графік і прогноз","label":"Денний догрів від","default":"10:00","target":"config","kind":"time","help":"Локальний час дозволеного денного догріву."},{"key":"day_insurance_end","group":"Графік і прогноз","label":"Денний догрів до","default":"20:00","target":"config","kind":"time","help":"Локальний час дозволеного денного догріву."},{"key":"forecast_hours","group":"Системні захисти","label":"Горизонт прогнозу","unit":"год","help":"Фіксований горизонт чинного планувальника. Ця панель не змінює алгоритм прогнозування.","kind":"readonly","target":"fixed"},{"key":"weather_tolerance","group":"Системні захисти","label":"Допуск покриття погоди","unit":"с","help":"Один погодинний інтервал. Більший дефіцит показує попередження; ця діагностична константа не редагується.","kind":"readonly","target":"fixed"},{"key":"boiler_min_on","group":"Системні захисти","label":"Мінімальна робота котла","unit":"с","help":"Чинний захист від частих перемикань; аварійна зупинка має пріоритет. Не редагується з панелі.","kind":"readonly","target":"fixed"},{"key":"boiler_min_off","group":"Системні захисти","label":"Пауза між запусками котла","unit":"с","help":"Чинний захист повторного запуску. Не редагується з панелі.","kind":"readonly","target":"fixed"},{"key":"fan_retry","group":"Системні захисти","label":"Повтор команди вентилятора","unit":"с","help":"Обмеження повторів команд, включно з повтором після помилки. Збережено як системний захист.","kind":"readonly","target":"fixed"},{"key":"inverter_fresh","group":"Системні захисти","label":"Свіжість інвертора","unit":"с","help":"Незмінний захист фактичної доступності живлення. Графік Svitlo не замінює цю перевірку.","kind":"readonly","target":"fixed"},{"key":"grid_input_fresh","group":"Системні захисти","label":"Свіжість вхідної мережі","unit":"с","help":"Незмінний захист фактичного grid monitoring. Не налаштовується через панель.","kind":"readonly","target":"fixed"},{"key":"return_limit","group":"Системні захисти","label":"Межа теплового запасу в прогнозі","unit":"°C","help":"Чинна верхня межа еквівалентної температури, не температура поверхні підлоги. Не редагується з панелі.","kind":"readonly","target":"fixed"}];
@@ -143,6 +143,11 @@ export class HeatingAIPanel extends HTMLElement {
     this.historyRange=24;this.historyVisible=new Set(['room','return']);this.historyEpoch=0;this.timelineCursor=null;this.settingsQuery='';
     this.comparisonDays=0;this.comparisonCache=new Map();this.systemDraft={};this.systemHelp=null;this.systemPending=null;this.manualEnergyKwh=6;this.manualEnergyPending=false;this.manualEnergyMessage='';
     this.shadowRoot.addEventListener('click',e=>this.clicked(e));
+    this.shadowRoot.addEventListener('toggle',e=>{
+      if(!e.target.matches('[data-learning-details]')||this.learningDetailsOpen===e.target.open)return;
+      this.learningDetailsOpen=e.target.open;
+      this.render();
+    },true);
     this.shadowRoot.addEventListener('change',e=>this.changed(e));
     this.shadowRoot.addEventListener('input',e=>this.inputted(e));
     this.shadowRoot.addEventListener('focusout',()=>setTimeout(()=>this.render(),0));
@@ -199,6 +204,7 @@ export class HeatingAIPanel extends HTMLElement {
     cancelAnimationFrame(this.historyFrame);this.historyFrame=0;this.historyEpoch++;
     if(this.historyPending)this.historyAttemptAt=0;
     this.historyPending=null;
+    this.learningEventsRequest=null;
   }
   observePlot() {
     const plots=new Set(this.shadowRoot.querySelectorAll('.forecast-plot,.history-plot,.comparison-plot'));
@@ -243,6 +249,27 @@ export class HeatingAIPanel extends HTMLElement {
       const delay=[2000,8000,30000,60000][Math.min(this.accuracyAttempts++,3)];
       this.accuracyRetry=setTimeout(()=>{this.accuracyRetry=null;this.loadForecastAccuracy();},delay);
       this.render();
+    }
+  }
+  async loadLearningEvents(force=false) {
+    const revision=this.attrs('model').learning_summary?.revision;
+    if(!this.isConnected||this.tab!=='model'||!this.learningDetailsOpen||!revision||!this.hass?.callWS)return;
+    if(this.learningEventsRequest?.revision===revision||(!force&&(this.learningEvents?.revision===revision||this.learningEventsFailed===revision)))return;
+    const request={revision};
+    this.learningEventsRequest=request;
+    this.learningEventsFailed=null;
+    try {
+      const payload=await this.hass.callWS({type:'heating_ai_legacy/learning_events',revision});
+      if(this.learningEventsRequest!==request||this.attrs('model').learning_summary?.revision!==revision)return;
+      if(payload?.revision!==revision||!Array.isArray(payload.events))throw Error('Invalid revision or missing events');
+      this.learningEvents={revision,events:payload.events.slice(0,5)};
+    } catch {
+      if(this.learningEventsRequest===request)this.learningEventsFailed=revision;
+    } finally {
+      if(this.learningEventsRequest===request){
+        this.learningEventsRequest=null;
+        if(this.isConnected&&this.tab==='model'&&this.learningDetailsOpen)this.render();
+      }
     }
   }
   systemFields() {
@@ -495,7 +522,8 @@ export class HeatingAIPanel extends HTMLElement {
     } catch { this.helpersPromise=null;for(const slot of slots)if(slot.isConnected)slot.textContent='Не вдалося завантажити графік Home Assistant. Оновіть сторінку.'; }
   }
   async clicked(e) {
-    const el=e.target.closest('[data-tech],[data-trend],[data-show-forecast],[data-tab],[data-info],[data-press],[data-menu],[data-history-range],[data-history-series],[data-history-refresh],[data-forecast-horizon],[data-comparison-days],[data-accuracy-days],[data-comparison-zoom],[data-comparison-refresh],[data-comparison-apply],[data-system-help],[data-system-close],[data-system-save],[data-system-reset],[data-system-undo],[data-manual-energy],[data-open-manual],[data-kws-toggle],[data-fan-mode]'); if(!el)return;
+    const el=e.target.closest('[data-tech],[data-trend],[data-show-forecast],[data-tab],[data-info],[data-press],[data-menu],[data-history-range],[data-history-series],[data-history-refresh],[data-forecast-horizon],[data-comparison-days],[data-accuracy-days],[data-comparison-zoom],[data-comparison-refresh],[data-comparison-apply],[data-system-help],[data-system-close],[data-system-save],[data-system-reset],[data-system-undo],[data-manual-energy],[data-open-manual],[data-kws-toggle],[data-fan-mode],[data-learning-retry]'); if(!el)return;
+    if(el.hasAttribute('data-learning-retry')){this.loadLearningEvents(true);return;}
     if(el.hasAttribute('data-tech')){this.technicalOpen=!this.technicalOpen;this.render();return;}
     if(el.hasAttribute('data-show-forecast')){this.hideForecast=!this.hideForecast;this.render();return;}
     if(el.dataset.trend){this.trendHours=Number(el.dataset.trend);this.render();return;}
@@ -1122,7 +1150,7 @@ export class HeatingAIPanel extends HTMLElement {
       return `<text x="${x(ts)}" y="204" text-anchor="${i===0?'start':i===count?'end':'middle'}">${h(label)}</text>`;}).join('');
     const forecastPaths=forecasts.flatMap(f=>paths(f.points.filter(p=>Number(p.ts)>=Number(f.cycle.started_at)&&Number(p.ts)<=f.finish),3600)).map(d=>`<path data-comparison-line="forecast" d="${d}" fill="none" stroke="var(--history-return)" stroke-width="2" stroke-dasharray="5 4"/>`).join('');
     const actualPaths=paths(actual,1200).map(d=>`<path data-comparison-line="actual" d="${d}" stroke-linecap="round" fill="none" stroke="var(--history-room)" stroke-width="2.5"/>`).join('');
-    const comfort=paths(actual.map(p=>({...p,temperature:p.lower})),1200)
+    const comfort=paths(actual.filter(p=>Object.hasOwn(p,'lower')).map(p=>({...p,temperature:p.lower})),420)
       .map(d=>`<path data-comparison-comfort d="${d}" fill="none" stroke="var(--report-mint)" stroke-width="1.6" stroke-dasharray="4 3"/>`).join('');
     const lane=(kind,label,top,color)=>{
       const segments=(data?.markers||[]).filter(m=>m.kind===kind&&m.end>start&&m.start<end);
@@ -1157,11 +1185,14 @@ export class HeatingAIPanel extends HTMLElement {
       const min=Math.round(value);
       return min<60?min+' хв':Math.floor(min/60)+' год '+String(min%60).padStart(2,'0')+' хв';
     };
-    // Only integrate adjacent reports. Keep gaps out of both the numerator and coverage.
+    // Archive-only room points do not carry policy. Do not let them split
+    // valid telemetry; a missing telemetry value or policy does split it.
+    const comfort=actual.filter(p=>Object.hasOwn(p,'lower'));
     let known=0,below=0;
-    for(let i=1;i<actual.length;i++){
-      const a=actual[i-1],b=actual[i],seconds=b.ts-a.ts;
-      if(seconds<=0||seconds>420||[a.temperature,b.temperature,a.lower].some(v=>numeric(v)===null))continue;
+    for(let i=1;i<comfort.length;i++){
+      const a=comfort[i-1],b=comfort[i],seconds=b.ts-a.ts;
+      // Without the actual policy transition timestamp, leave this interval uncovered.
+      if(seconds<=0||seconds>420||[a.temperature,b.temperature,a.lower,b.lower].some(v=>numeric(v)===null)||Number(a.lower)!==Number(b.lower))continue;
       known+=seconds;
       const left=a.lower-a.temperature,right=a.lower-b.temperature;
       if(left>0&&right>0)below+=seconds;
@@ -1566,8 +1597,6 @@ export class HeatingAIPanel extends HTMLElement {
     const points=rows.filter(r=>r.hours<=12||valid(r)).map(r=>`<div>
       <small>${r.hours} год</small><strong>${valid(r)?fmt(r.mae,2)+'°':'—'}</strong>
       <small>${valid(r)?fmt(r.count,0)+' вим.':'Немає даних'}</small></div>`).join('');
-    const last=a.last_successful_learning||a.last_adaptive_promotion;
-    const state={collecting:'Збір даних',insufficient_data:'Замало даних',accepted:'Модель оновлено',frozen:'Призупинено',rolled_back:'Повернуто попередню модель',evaluating:'Перевірка',rejected:'Збережено попередню модель'};
     return `<div class="model-page compact-page report">${this.temperatureComparison()}
       <section class="card model-accuracy"><h2>Похибка прогнозу <small>${rolling?'За '+period+' днів':'Поточна модель'}</small></h2>
         ${q.accuracy_stale?'<p role="status">Попередні дані. Оновлення не вдалося.</p>':''}
@@ -1575,11 +1604,88 @@ export class HeatingAIPanel extends HTMLElement {
         <div class="history-ranges">${[7,14,30].map(n=>`<button data-accuracy-days="${n}" aria-pressed="${period===n}">${n} днів</button>`).join('')}</div>
         ${this.accuracyTrend(chosen,q.accuracy_periods?.as_of)}
       </section>
-      <details class="card report-learning"><summary>Навчання <small>${last?'Оновлено '+h(this.time(last,true)):'Немає оновлень'}</small></summary>
-        ${this.row('Стан',state[a.learning_status]||'—')}
-        ${this.row('Останній аналіз',a.last_completed_analysis?this.time(a.last_completed_analysis,true):'—')}
-        ${this.row('Наступний аналіз',a.next_learning?this.time(a.next_learning,true):'—')}
-      </details></div>`;
+      ${this.learningReport()}</div>`;
+  }
+  learningReport() {
+    const model=this.attrs('model'), data=model.learning_summary;
+    const version=numeric(model.active_version??model.parameters?.version);
+    const lastApplied=data?.applied;
+    const applied=version!==null&&numeric(lastApplied?.version)===version?lastApplied:null;
+    const change=Array.isArray(applied?.changes)&&applied.changes.length===1?applied.changes[0]:null;
+    const before=numeric(change?.before), after=numeric(change?.after);
+    const labels={room_loss:'Тепловтрати будинку',floor_air:'Теплообмін між підлогою та кімнатою',floor_decay:'Охолодження підлоги',heat_gain:'Нагрів підлоги'};
+    const pct=before&&after!==null?(after-before)/Math.abs(before)*100:null;
+    const latest=applied?.at?this.time(applied.at,true):null;
+    const explanation=change?.parameter==='room_loss'&&pct
+      ? 'Модель тепер прогнозує трохи '+(pct>0?'швидше':'повільніше')+' охолодження.'
+      : applied&&labels[change?.parameter]?'Оновлено оцінку: '+labels[change.parameter].toLowerCase()+'.'
+      : applied?'Оновлено параметри моделі.':null;
+    const validation={passed:'Незалежні перевірки завершено. Ознак для відкату не виявлено.',failed:'Перевірка виявила погіршення після останньої зміни.',pending:'Вплив на точність ще не підтверджено незалежною перевіркою.'}[data?.validation?.status];
+    const solar=data?.solar?.comfort_credit;
+    const blockers=data?.analysis?.blockers||[];
+    const evidenceNotice=Array.isArray(blockers)&&blockers.some(code=>['independent_holdout','holdout_forecasts_required','independent_days','independent_hours'].includes(code))
+      ? 'Для окремої перевірки поки бракує вимірів або прогнозів.' : null;
+    const fit=applied?.fit?.[change?.parameter], windows=numeric(fit?.windows), minutes=numeric(fit?.minutes);
+    const appliedText=change&&pct!==null&&labels[change.parameter]
+      ? labels[change.parameter]+': '+(pct>0?'+':'')+fmt(pct,1)+' %':null;
+    const fitText=windows===1&&minutes!==null?'Зміну перевірили на одному відрізку ('+fmt(minutes,0)+' хв).'
+      : windows>0?'Відрізків для оцінки: '+fmt(windows,0)+'.':null;
+    const events=this.learningEvents?.revision===data?.revision?this.learningEvents?.events:null;
+    const titles={applied:'Застосовано',unchanged:'Модель без змін',rollback:'Повернуто попередню модель'};
+    const reasons={incremental_temperature_update:'Невелике коригування',kws_independent_thermal_holdout:'Окрема перевірка за вимірами KWS',independent_holdout_passed:'Незалежну перевірку пройдено',forecast_degradation:'Якість прогнозу погіршилася',manual_rollback:'Ручне повернення',post_promotion_monitoring:'Триває перевірка після оновлення',qualified_inputs_required:'Бракує придатних вимірів',current_conditions_unqualified:'Умови не підходять для навчання'};
+    const checks=data?.validation?.checks||{};
+    const progress=data?.validation?.status==='pending'?[1,3].flatMap(hours=>{
+      const n=numeric(checks[hours]?.n), required=numeric(checks[hours]?.required);
+      return n!==null&&required>0?[hours+' год: '+fmt(n,0)+' з '+fmt(required,0)]:[];
+    }):[];
+    const driftSince=numeric(model.model_drift_complete_from);
+    const now=Date.now()/1000;
+    const drift=[7,30].flatMap(days=>{
+      const totals=Object.values(model.model_drift?.[days]||{}).map(numeric).filter(v=>v!==null&&v>=0);
+      const complete=driftSince!==null&&driftSince>0&&driftSince<=now-days*86400;
+      const max=totals.length?Math.max(...totals):null;
+      return max!==null&&(max>0||complete)?[days+' днів: '+fmt(max*100,1)+' %'+(complete?'':' (історія неповна)')]:[];
+    });
+    const holdUntil=numeric(model.model_drift_history_hold_until);
+    const gate=holdUntil>now
+      ? 'Історія після відкату неповна. Дані збираються, але зміни теплових параметрів призупинено до '+this.time(holdUntil,true)+'.'
+      : {rollback_cooldown:'Пауза після повернення попередньої моделі.',
+      post_promotion_monitoring:'Триває перевірка після оновлення.',
+      rolling_drift_limit:'Модель поки без змін: досягнуто межі зміни параметрів.',
+      promotion_limits_or_prior_evidence:'Нове оновлення поки не відповідає умовам застосування.'}[data?.analysis?.gate];
+    const rollback=reasons[model.rollback_reason];
+    const eligible=numeric(data?.solar?.eligible_windows);
+    const solarLabels={heat_not_idle:'Котел працював',missing_solar_context:'Бракує даних про сонячне освітлення',
+      solar_factor_too_low:'Надто слабке сонце',fireplace:'Працював камін',missing_kws:'Немає вимірів котла',
+      unqualified_kws:'Ненадійні виміри котла',missing_weather_issue:'Бракує даних про погоду',
+      stale_weather:'Дані погоди застаріли',unavailable_primary:'Немає кімнатної температури',room_conflict:'Датчики температури не узгоджуються'};
+    const solarReject=eligible===null?[]:Object.entries(data?.solar?.reasons||{})
+      .filter(([key,n])=>Object.hasOwn(solarLabels,key)&&numeric(n)>0)
+      .sort((a,b)=>Number(b[1])-Number(a[1])).slice(0,2)
+      .map(([key,n])=>solarLabels[key]+' ('+fmt(n,0)+')');
+    const rows=(events||[]).filter(e=>titles[e.kind]&&e.at).map(e=>'<li><small>'+h(this.time(e.at,true))+'</small> <strong>'+titles[e.kind]+(numeric(e.version)!==null?' · v'+h(e.version):'')+'</strong>'+(reasons[e.reason]?'<span>'+h(reasons[e.reason])+'</span>':'')+'</li>').join('');
+    const history=!data?.revision?'':`<h3>Останні зміни</h3>${events
+      ? rows?'<ol>'+rows+'</ol>':'<p>Збережених подій немає.</p>'
+      : this.learningEventsFailed===data.revision?'<p role="status">Не вдалося завантажити події.</p><button data-learning-retry>Повторити</button>'
+      : '<p role="status">Завантажуємо події…</p>'}`;
+    return `<section class="card report-learning"><h2>Навчання моделі ${version===null?'':'<small>v'+h(version)+' активна</small>'}</h2>
+      ${latest?'<p class="muted">Остання зміна · '+h(latest)+'</p>':''}
+      ${explanation?'<p>'+h(explanation)+'</p>':''}
+      ${validation?'<p>'+h(validation)+'</p>':''}
+      ${solar===true||solar===false?'<p>Сонячний прогрів '+(solar?'враховується в моделі.':'поки не враховується.')+'</p>':''}
+      <details data-learning-details ${this.learningDetailsOpen?'open':''}><summary>Що перевірили</summary>
+        ${appliedText?'<p>'+h(appliedText)+'</p>':''}${fitText?'<p>'+h(fitText)+'</p>':''}
+        ${data?.analysis?.at?'<p>Останній аналіз · '+h(this.time(data.analysis.at,true))+'</p>':''}
+        ${progress.length?'<p>Незалежні перевірки · '+h(progress.join(' · '))+'</p>':''}
+        ${drift.length?'<p>Найбільша сумарна зміна одного параметра · '+h(drift.join(' · '))+'</p>':''}
+        ${gate?'<p>'+h(gate)+'</p>':''}
+        ${rollback?'<p>Причина останнього повернення: '+h(rollback)+'.</p>':''}
+        ${eligible!==null?'<p>Придатних відрізків для оцінки сонця: '+fmt(eligible,0)+'</p>':''}
+        ${solarReject.length?'<p>Чому відрізки не підійшли: '+h(solarReject.join(' · '))+'</p>':''}
+        ${evidenceNotice?'<p>'+h(evidenceNotice)+'</p>':''}
+        ${!appliedText&&!fitText&&!data?.analysis?.at?'<p>Даних про зміни моделі поки немає.</p>':''}
+        ${history}
+      </details></section>`;
   }
   accuracyTrend(groups,asOf) {
     const available=groups.filter(g=>g.daily?.length).sort((a,b)=>a.horizon-b.horizon);
@@ -1707,6 +1813,7 @@ export class HeatingAIPanel extends HTMLElement {
     this.loadHistory();
     this.loadComparison();
     this.loadForecastAccuracy();
+    this.loadLearningEvents();
   }
 }
 const styles=`
@@ -2654,6 +2761,14 @@ main .overview .hero button,main .overview .heat-sources button,main .overview .
   .report-energy>div{grid-template-columns:minmax(0,1fr) auto;gap:4px}
   .report-energy i{grid-row:2;grid-column:1/-1}
 }
+
+.report .report-learning{padding-block:12px;overflow-wrap:anywhere}
+.report-learning p,.report-learning ol{margin:6px 0;font-size:.82rem;line-height:1.45}
+.report-learning details{border-top:1px solid var(--stroke);margin-top:10px}
+.report-learning summary,.report-learning [data-learning-retry]{min-height:44px}
+.report-learning ol{padding-inline-start:1.4em}
+.report-learning li{margin-bottom:6px}
+.report-learning li span{display:block;color:var(--muted)}
 `;
 if(!customElements.get('heating-ai-panel'))customElements.define('heating-ai-panel',HeatingAIPanel);
 window.customCards=window.customCards||[];

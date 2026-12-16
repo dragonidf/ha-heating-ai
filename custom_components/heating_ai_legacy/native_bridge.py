@@ -32,6 +32,19 @@ _POOL_CLOSE_TIMEOUT = 15
 _SERIAL_CLOSE_TIMEOUT = 5
 _ENTITY_ID = re.compile(r"[a-z_0-9]+\.[a-z_0-9]+")
 
+# Only Recorder omits bulky diagnostics and forecast arrays. Keep unchanged
+# live attributes for dashboards and the full-fidelity private history archive.
+_RECORDER_STATE_INFO = {
+    "sensor.heating_model": {"unrecorded_attributes": frozenset((
+        "journal", "learning_history", "forecast_validation", "measured_replay",
+        "parameter_support", "thermal_holdout", "incremental_metrics",
+        "power_learning", "learning_eligibility", "rejection_counts",
+    ))},
+    "sensor.heating_forecast_outlook": {"unrecorded_attributes": frozenset((
+        "curve", "advisory_48h", "heat_segments",
+    ))},
+}
+
 
 def _terminate_process_pool(pool):
     if hasattr(pool, "terminate_workers"):
@@ -224,8 +237,10 @@ class Hass:
             if not self._running:
                 return
             self._published.add(entity_id)
+            state_info = _RECORDER_STATE_INFO.get(entity_id)
             self.hass.states.async_set(entity_id, state, deepcopy(attributes or {}),
-                                       context=self._context)
+                                       context=self._context,
+                                       **({"state_info": state_info} if state_info else {}))
         return self._on_loop(write)
 
     def render_template(self, template, variables=None, **kwargs):
@@ -266,9 +281,9 @@ class Hass:
             guard = getattr(self, "async_command_allowed", None)
             if guard is not None and not guard(domain, action, data):
                 # A voltage change between planning and dispatch must also stop heat.
-                voltage = getattr(self, "voltage_status", None)
-                if (domain == "climate" and voltage is not None
-                        and voltage.get("voltage_qualified") is False):
+                abort = getattr(self, "async_voltage_abort_allowed", None)
+                if (domain == "climate" and not (action == "set_hvac_mode"
+                        and data.get("hvac_mode") == "off") and abort and abort()):
                     await self.hass.services.async_call("climate", "set_hvac_mode", {
                         "entity_id": self.args["thermostat"], "hvac_mode": "off",
                     }, blocking=True, context=self._context)

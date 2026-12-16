@@ -1004,3 +1004,78 @@ test('daily accuracy leaves unverified days blank and supports separate horizons
  assert.match(plot(),/<line /);
  assert.doesNotMatch(plot(),/0,21 °C/);
 });
+
+test('comfort coverage ignores archive-only shifts but preserves telemetry gaps and policy changes',()=>{
+  const p=Object.create(HeatingAIPanel.prototype);
+  p.lastNight=()=>null;
+  const start=1700000000,end=start+3600;
+  const telemetry=Array.from({length:13},(_,i)=>({ts:start+i*300,temperature:20,lower:21}));
+  const summary=actual=>p.reportSummary({start,end},{actual}).summary;
+  for (const lag of [1,150]) {
+    const mixed=[...telemetry,...telemetry.slice(0,-1).map(r=>({ts:r.ts+lag,temperature:20}))].sort((a,b)=>a.ts-b.ts);
+    assert.match(summary(mixed),/1 год 00 хв/);
+    assert.match(summary(mixed),/100,0 %/);
+  }
+  const missing=telemetry.map((r,i)=>i===4?{...r,lower:null}:r);
+  assert.match(summary(missing),/50 хв/);
+  assert.match(summary(missing),/83,3 %/);
+  const changed=telemetry.map((r,i)=>i>=6?{...r,lower:19}:r);
+  assert.match(summary(changed),/25 хв/);
+  assert.match(summary(changed),/91,7 %/);
+});
+
+test('model learning history separates incumbent, held-out evidence and solar, and fetches events only on expansion',async()=>{
+  const p=Object.create(HeatingAIPanel.prototype);
+  p.isConnected=true;p.tab='model';p.state=()=>'';p.time=()=> '15.12 18:17';p.render=()=>{};
+  const s={revision:'rev32',applied:{at:1797351420,version:32,kind:'incremental',changes:[{parameter:'room_loss',before:.008192,after:.00827392}],fit:{room_loss:{windows:1,minutes:32.3}}},validation:{status:'pending'},solar:{stage:'collecting',eligible_windows:0,comfort_credit:false}};
+  p.attrs=()=>({active_version:32,learning_summary:s});
+  let calls=0,complete;
+  p._hass={callWS:m=>{assert.equal(m.type,'heating_ai_legacy/learning_events');calls++;return Promise.resolve(complete);}};
+  assert.match(p.learningReport(),/v32 активна/);
+  assert.match(p.learningReport(),/швидше охолодження/);
+  assert.match(p.learningReport(),/не підтверджено незалежною перевіркою/);
+  s.validation.status='passed';
+  assert.match(p.learningReport(),/Незалежні перевірки завершено/);
+  assert.doesNotMatch(p.learningReport(),/Точність підтверджено/);
+  s.validation.status='pending';
+  assert.match(p.learningReport(),/поки не враховується/);
+  await p.loadLearningEvents();assert.equal(calls,0);
+  p.learningDetailsOpen=true;
+  complete={revision:'rev32',events:[{at:s.applied.at,version:32,kind:'applied'}]};
+  await p.loadLearningEvents();
+  await p.loadLearningEvents();assert.equal(calls,1);
+  assert.match(p.learningReport(),/Застосовано/);
+  s.revision='rev33';assert.doesNotMatch(p.learningReport(),/Застосовано/);
+  s.solar.comfort_credit=true;assert.match(p.learningReport(),/враховується в моделі/);
+});
+
+test('learning details use only scoped solar reasons, real progress and bounded drift history',()=>{
+  const p=Object.create(HeatingAIPanel.prototype);
+  p.time=()=> '15.12 18:17';
+  const solar={eligible_windows:0,comfort_credit:false,reasons:{heat_not_idle:3,missing_solar_context:2,internal_token:22}};
+  const data={active_version:32,learning_summary:{analysis:{gate:'rollback_cooldown'},solar,
+    validation:{status:'pending',checks:{'1':{n:0,days:0,required:2},'3':{n:1,days:1,required:2}}}},
+    model_drift_complete_from:Date.now()/1000-86400,model_drift:{'7':{room_loss:.03},'30':{room_loss:.08}},
+    rollback_reason:'forecast_degradation'};
+  p.attrs=()=>data;
+  const report=p.learningReport();
+  assert.match(report,/Придатних відрізків для оцінки сонця: 0/);
+  assert.match(report,/Котел працював/);
+  assert.match(report,/Бракує даних про сонячне освітлення/);
+  assert.doesNotMatch(report,/internal_token/);
+  assert.match(report,/1 год: 0 з 2/);
+  assert.match(report,/3 год: 1 з 2/);
+  assert.match(report,/7 днів: 3,0 %/);
+  assert.match(report,/30 днів: 8,0 %/);
+  assert.match(report,/історія неповна/i);
+  assert.match(report,/Пауза після повернення попередньої моделі/);
+  data.learning_summary.analysis.gate='rolling_drift_limit';
+  assert.match(p.learningReport(),/досягнуто межі зміни параметрів/);
+  data.model_drift_history_hold_until=Date.now()/1000+3600;
+  assert.match(p.learningReport(),/Історія після відкату неповна/);
+  data.model_drift_history_hold_until=Date.now()/1000-10;
+  assert.doesNotMatch(p.learningReport(),/Історія після відкату неповна/);
+  assert.match(report,/Якість прогнозу погіршилася/);
+  solar.eligible_windows=null;
+  assert.doesNotMatch(p.learningReport(),/Придатних відрізків для оцінки сонця: 0/);
+});

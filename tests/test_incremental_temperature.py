@@ -99,3 +99,144 @@ class Incremental(unittest.TestCase):
         c['electrical_validated']=False
         self.assertEqual(model_module.modulation_power(25.,model_module.power_profile(
             'auto',{'candidates':{'auto':c}},None,19,kws=True)),3.)
+
+    def test_incremental_shares_rolling_budget(self):
+        active = dict(MODEL)
+        value = active["room_loss"]
+        state = {"changes_history": [
+            {"at": NOW.timestamp() - day * 86400, "changes": {"room_loss": [value/1.01, value]}}
+            for day in range(1, 6)
+        ]}
+        evidence = dict(status="accepted", incremental=True,
+                        watermarks={"room_loss": NOW.timestamp() - 60})
+        self.assertFalse(learning.promotion_allowed(active, active,
+                         {"room_loss": value*1.005}, evidence, state, NOW))
+
+    def test_pending_incremental_keeps_collecting_without_replacing_baseline(self):
+        stamp = NOW.timestamp()
+        windows = [window(stamp-7200), window(stamp-3600, "floor_air", 1.25)]
+        with TemporaryDirectory() as d:
+            p = Path(d)/"evidence.json"
+            learning.save_evidence(p, dict(windows=windows, forecasts=[], comparisons=[], report={}))
+            checkpoint = {"monitoring": {"version": MODEL["version"], "at": stamp-3600,
+                                        "incremental": True, "strata": {}},
+                          "prior_model": {**MODEL, "room_loss": MODEL["room_loss"]*.99}}
+            result = learning.run_learning(p, [], [], MODEL, checkpoint,
+                                           NOW, True, dict(mode="auto", equipment=19, eligible=True))
+            self.assertEqual(result["reason"], "post_promotion_monitoring")
+            self.assertEqual(result["independent_validation"]["checks"]["3"]["n"], 0)
+            self.assertEqual(result["independent_windows"], 2)
+            self.assertNotIn("proposed", result)
+
+            checkpoint["monitoring"]["checks"]=[
+                dict(start=stamp-offset, end=stamp-offset+horizon*3600,
+                     day="2026-12-01", horizon=horizon, old_error=.04, shadow_error=.05, valid=True)
+                for horizon in (1,3) for offset in (28000,14000)]
+            ready = learning.run_learning(p, [], [], MODEL, checkpoint,
+                                          NOW, True, dict(mode="auto", equipment=19, eligible=True))
+            self.assertEqual(ready["independent_validation"]["status"], "passed")
+            self.assertEqual(ready["reason"], "incremental_temperature_update")
+
+    def test_drift_ledger_outlives_ui_history_and_includes_rollback(self):
+        now = NOW.timestamp()
+        prior = {"at": now-29*86400, "changes": {"room_loss": [.01, .011]}}
+        rollback = {"at": now, "changes": {"room_loss": [.011, .01]}}
+        ledger = learning.drift_ledger({"changes_history": [prior]}, now, rollback)
+        self.assertEqual(len(ledger["events"]), 2)
+        self.assertAlmostEqual(learning.drift_totals(ledger["events"], NOW, 30)["room_loss"],
+                               .1 + .001/.011)
+        self.assertEqual(ledger["complete_from"], now)
+        self.assertEqual(len(learning.drift_ledger({"drift_ledger": ledger}, now+2*86400)["events"]), 1)
+
+    def test_drift_budget_preserves_native_downgrade_round_trip(self):
+        now = NOW.timestamp()
+        a = {"at": now-7*86400, "changes": {"floor_air": [.035, .03605],
+                                             "room_loss": [.008, .00808]}}
+        old = {"at": now-1800, "changes": {"floor_air": [.03605, .0371315]}}
+        undo = {"at": now-60, "changes": {"floor_air": [.0371315, .03605]}}
+        duplicate = {"at": a["at"], "changes": {"room_loss": (.008, .00808),
+                                                 "floor_air": (.035, .03605)},
+                     "reason": "incremental_temperature_update", "version": 31}
+        stored = learning.drift_ledger({
+            "changes_history": [a, {"at": now-31*86400, "changes": old["changes"]}]}, now)
+        state = {"drift_ledger": stored, "changes_history": [duplicate, old, undo]}
+        merged = learning.drift_ledger(state, now, undo, reconcile_legacy=True)
+        self.assertEqual([r["at"] for r in merged["events"]], [a["at"], old["at"], undo["at"]])
+        self.assertAlmostEqual(learning.drift_totals(merged["events"], NOW, 7)["floor_air"],
+                               .03 + .03 + .03/1.03)
+        self.assertEqual(merged["complete_from"], now)
+        state["drift_ledger"] = merged
+        self.assertEqual(merged, learning.drift_ledger(state, now, reconcile_legacy=True))
+        self.assertFalse(learning.model_drift_allowed({**MODEL, "floor_air": .03605},
+                                                     {"floor_air": .03605 * 1.005}, state, NOW))
+
+    def test_evicted_legacy_movements_hold_only_until_unknown_prefix_ages_out(self):
+        now = NOW.timestamp()
+        head = {"at": now-9*86400, "status": "accepted", "version": MODEL["version"],
+                "changes": {"floor_air": [.0282, MODEL["floor_air"]]}}
+        baseline = {"generation": MODEL["version"], "changes_history": [head]}
+        ledger = learning.drift_checkpoint(baseline, MODEL, head["at"], reconcile_legacy=True)
+        oldest = now-8*86400
+        rows = [{"at": oldest+i*7200, "status": "insufficient_data", "version": MODEL["version"]+1,
+                 "changes": {}} for i in range(96)]
+        new_model = {**MODEL, "version": MODEL["version"]+1, "room_loss": MODEL["room_loss"]*1.01}
+        old_written = {"generation": new_model["version"], "changes_history": rows, "drift_ledger": ledger}
+        upgraded = learning.drift_checkpoint(old_written, new_model, now, reconcile_legacy=True)
+        self.assertEqual(upgraded["uncertain_through"], oldest)
+        self.assertEqual(upgraded["events"], [ledger["events"][0]])
+        state = {**old_written, "drift_ledger": upgraded}
+        proposal = {"room_loss": new_model["room_loss"]*1.005}
+        end = NOW + timedelta(days=22)
+        self.assertFalse(learning.model_drift_allowed(new_model, proposal, state, end))
+        self.assertTrue(learning.model_drift_allowed(new_model, proposal, state, end+timedelta(seconds=1)))
+        with TemporaryDirectory() as d:
+            path=Path(d)/"evidence.json"
+            learning.save_evidence(path,dict(windows=[window(now-3600,"floor_air",1.25)],
+                                             forecasts=[],comparisons=[],report={}))
+            outcome=learning.run_learning(path, [], [], new_model, state, NOW, True,
+                                          dict(mode="auto",equipment=19,eligible=True))
+            self.assertEqual(outcome["reason"],"drift_history_incomplete")
+            self.assertEqual(outcome["independent_windows"],1)
+            self.assertNotIn("proposed",outcome)
+
+        restarted = learning.drift_checkpoint(state, new_model, now+3600, reconcile_legacy=True)
+        self.assertEqual(restarted["uncertain_through"], oldest)
+        aged = learning.drift_checkpoint(old_written, new_model, now+30*86400, reconcile_legacy=True)
+        self.assertIsNone(learning.drift_history_hold_until({"drift_ledger": aged}, now+30*86400))
+
+    def test_drift_watermark_never_holds_first_upgrade_and_recovers_short_history(self):
+        now=NOW.timestamp()
+        model={**MODEL, "version": 9}
+        old_event={"at":now-600,"version":8,"status":"accepted","changes":{"room_loss":[.008,.00805]}}
+        state={"generation":8,"changes_history":[old_event]}
+        ledger=learning.drift_checkpoint(state,model,now-480,reconcile_legacy=True)
+        self.assertNotIn("uncertain_through",ledger)
+        rollback={"at":now-240,"version":8,"status":"rolled_back","changes":{"room_loss":[.00805,.008]}}
+        short={**state,"changes_history":[old_event,rollback],"evidence_after":rollback["at"],"drift_ledger":ledger}
+        roundtrip=learning.drift_checkpoint(short,{**model,"version":8},now,reconcile_legacy=True)
+        self.assertNotIn("uncertain_through",roundtrip)
+        self.assertEqual(len(roundtrip["events"]),2)
+        empty={**short,"changes_history":[]}
+        unknown=learning.drift_checkpoint(empty,{**model,"version":8},now,reconcile_legacy=True)
+        self.assertEqual(unknown["uncertain_through"],now)
+        cold_boot=learning.drift_checkpoint({"generation":8},model,now,reconcile_legacy=True)
+        self.assertNotIn("uncertain_through",cold_boot)
+
+    def test_drift_history_hold_does_not_block_qualified_solar_shadow(self):
+        from unittest.mock import patch
+        thermal = dict(status="evaluated", coefficients={"floor_air": MODEL["floor_air"]*1.005},
+                       holdout_start=NOW.date().isoformat(), equipment=[19,"auto"])
+        now=NOW.timestamp()
+        power=dict(mode="auto",equipment=19,eligible=True)
+        solar=dict(status="holdout_passed",coefficient=.1)
+        with TemporaryDirectory() as d, patch.object(learning, "evaluate_windows", return_value=thermal), \
+                patch.object(learning, "promotion_evidence", return_value={"status":"accepted"}), \
+                patch.object(learning, "solar_evidence", side_effect=lambda *a: dict(solar)):
+            active=learning.run_learning(Path(d)/"active.json",[],[],MODEL,{},NOW,True,power)
+            held=learning.run_learning(Path(d)/"held.json",[],[],MODEL,
+                {"drift_ledger":{"events":[],"complete_from":now,"uncertain_through":now}},NOW,True,power)
+        self.assertFalse(active["solar"]["risk_eligible"])
+        self.assertTrue(active["proposed"])
+        self.assertNotIn("proposed",held)
+        self.assertTrue(held["solar"]["risk_eligible"])
+        self.assertEqual(held["reason"],"drift_history_incomplete")

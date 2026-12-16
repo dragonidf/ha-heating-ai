@@ -12,7 +12,7 @@ from heating_model import (held_action,number,plan as optimise, step, outdoor_at
                            modulation_power, forecast_upper_power, morning_runs, morning_runs_valid,comfort_at,weather_coverage,
                            reserve_context,attach_reserve,coast_reserve_needed,local_boundary,
                            SEARCH_POLICY_VERSION,SEARCH_FIELDS,search_input_key,apply_search_diagnostics,power_profile,
-                           ForecastContext,night_priority_settings,night_only_segment,trajectory_metrics,heating_cycle)
+                           ForecastContext,night_priority_settings,night_only_segment,trajectory_metrics,heating_cycle,planning_lower_at)
 from heating_outages import blocked, availability, schedule_covered
 from heating_environment import forecast_step,gain_at,safe_upper,has_upper_risk,ENVIRONMENT_POLICY_VERSION
 
@@ -694,7 +694,9 @@ def night_period_deficits(now,forecast,settings,left,right,until):
             for period,(a,b) in enumerate(((previous,left),(left,right),(right,until))):
                 begin,end=max(a,previous),min(b,stop)
                 if end>begin:
-                    _,lower,_,_=comfort_at(datetime.fromtimestamp((begin+end)/2,now.tzinfo),settings)
+                    when=datetime.fromtimestamp((begin+end)/2,now.tzinfo)
+                    _,lower,_,_=comfort_at(when,settings)
+                    lower=planning_lower_at(when,settings,lower)
                     totals[period]+=max(0.,lower-point['temperature'])*(end-begin)/3600
             previous=stop
             if stop>=until:

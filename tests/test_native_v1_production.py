@@ -8,6 +8,7 @@ import importlib
 from io import BytesIO
 import json
 import runpy
+import re
 from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
@@ -36,6 +37,36 @@ def run_callback(loop, function, *args):
     return future
 
 
+class InvalidTestTarget(Exception):
+    pass
+
+
+def core_entity_ids_fixture(value):
+    """Match the Core config_validation rules used by this fixture."""
+    if isinstance(value, str):
+        if value.lower() in ("all", "none"):
+            return value.lower()
+        value = [part.strip() for part in value.split(",")]
+    if not isinstance(value, (list, tuple)) or any(
+            not isinstance(x, str) or not re.fullmatch(r"[a-z0-9_]+\.[a-z0-9_]+", x.lower()) for x in value):
+        raise InvalidTestTarget()
+    return [x.lower() for x in value]
+
+
+def core_exclude_fixture(value):
+    if not isinstance(value, dict):
+        raise InvalidTestTarget()
+    value = dict(value)
+    if "entity_id" in value:
+        ids = value["entity_id"]
+        ids = [ids] if isinstance(ids, str) else ids
+        if not isinstance(ids, (tuple, list)) or any(
+                not isinstance(x, str) or not re.fullmatch(r"[a-z0-9_]+\.[a-z0-9_]+", x) for x in ids):
+            raise InvalidTestTarget()
+        value["entity_id"] = list(ids)
+    return value
+
+
 @contextmanager
 def package(directory):
     name = "v1_production_fixture"
@@ -55,7 +86,9 @@ def package(directory):
         "homeassistant.components.weather.const": module("homeassistant.components.weather.const", DATA_COMPONENT="weather"),
         "homeassistant.exceptions": module("homeassistant.exceptions", ConfigEntryNotReady=RuntimeError),
         "homeassistant.helpers": module("homeassistant.helpers", entity_registry=SimpleNamespace(
-            async_get=lambda hass: SimpleNamespace(async_get=lambda entity: None))),
+            async_get=lambda hass: SimpleNamespace(async_get=lambda entity: None)),
+            config_validation=SimpleNamespace(comp_entity_ids=core_entity_ids_fixture,
+                TARGET_EXCLUDE_SCHEMA=core_exclude_fixture, probatio=SimpleNamespace(Invalid=InvalidTestTarget))),
         "homeassistant.helpers.dispatcher": module("homeassistant.helpers.dispatcher",
             async_dispatcher_connect=Mock()),
         "homeassistant.helpers.event": module("homeassistant.helpers.event",
@@ -98,8 +131,9 @@ class FakeHA:
                                       async_set=self.set_state)
         self.services = SimpleNamespace(async_call=AsyncMock(side_effect=self.service))
 
-    def set_state(self, entity, value, attributes=None, context=None):
+    def set_state(self, entity, value, attributes=None, context=None, state_info=None):
         row = State(entity, value, attributes)
+        row.state_info = state_info
         row.context = context or row.context
         self.rows[entity] = row
 
@@ -204,6 +238,31 @@ class ProductionTests(unittest.IsolatedAsyncioTestCase):
             self.assertLess(len(json.dumps(attrs).encode()),1000)
             self.assertEqual(attrs['accuracy_revision'],app.quality_accuracy_payload['revision'])
             self.assertEqual(app.quality_accuracy_payload['accuracy_periods'],detail)
+
+    async def test_learning_summary_keeps_events_behind_revision(self):
+        with package(self.root / "package") as (component, _):
+            hass, app = self.controller(component)
+            app.climate_tz = timezone.utc
+            checkpoint = {"changes_history": [{
+                "at": 18000, "version": 6, "status": "accepted", "reason": "example",
+                "changes": {"room_loss": [.01, .0101]},
+            }]}
+            app.memory["online_learning"] = checkpoint
+            app.active_solar_risk_certificate = lambda: {}
+            async def publish():
+                await asyncio.to_thread(app.publish, "sensor.heating_model", "Збір даних")
+                summary = hass.rows["sensor.heating_model"].attributes["learning_summary"]
+                self.assertNotIn("events", summary)
+                self.assertEqual(summary["revision"], app.learning_events_payload["revision"])
+                return summary["revision"]
+            revision = await publish()
+            self.assertEqual(app.learning_events_payload["events"], [
+                {"at": 18000, "version": 6, "kind": "applied", "reason": "example"},
+            ])
+            self.assertEqual(await publish(), revision)
+            checkpoint["changes_history"][0]["reason"] = "new reason"
+            self.assertNotEqual(await publish(), revision)
+            self.assertEqual(app.learning_events_payload["events"][0]["reason"], "new reason")
 
     async def test_kws_grid_and_manual_heating_ignore_deye_and_display_helper(self):
         with package(self.root / "package") as (component, _):
@@ -496,6 +555,7 @@ class ProductionTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(app.memory["energy_cursor"],3.)
             from test_unified_learning import pairs
             issued=app.now().timestamp()
+            app.memory["online_learning"]["drift_ledger"]["uncertain_through"]=issued
             app._learning_forecasts.append({"model":dict(app.model),"start":issued,
                                             "points":{"1":[issued+3600]}})
             app.climate_tz=timezone.utc
@@ -506,6 +566,12 @@ class ProductionTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(app.memory["ventilation_model"],ventilation)
             self.assertEqual(json.loads(app.statefile.read_text())["ventilation_model"],ventilation)
             self.assertGreater(app.memory["online_learning"]["frozen_until"],app.now().timestamp())
+            ledger=json.loads(app.statefile.read_text())["online_learning"]["drift_ledger"]
+            self.assertEqual([r["changes"]["floor_air"] for r in ledger["events"]],
+                             [[.035,.0351],[.0351,.035]])
+            self.assertEqual(ledger["uncertain_through"],issued)
+            self.assertEqual(ledger["native_head"]["identity"],[7,6,issued])
+
             self.assertEqual(app.memory["manual_energy"],{"status":"completed"})
             self.assertEqual(app.command_ledger.calls,[])
 
@@ -765,6 +831,7 @@ class ProductionTests(unittest.IsolatedAsyncioTestCase):
         with package(self.root / "package") as (component, _):
             hass, app = self.controller(component)
             app.memory.update(last_command="heat", command_at=995, owned=True,
+                              expected_mode="heat", expected_setpoint=24,
                               adaptive_night_active=True)
             app.decision_context = dict(demand=True, adaptive_night_opportunity=False)
             self.assertFalse(app._can_hold_kws_link_gap("heat", False))
@@ -783,6 +850,7 @@ class ProductionTests(unittest.IsolatedAsyncioTestCase):
                 with self.subTest(fault=fault):
                     hass,app=self.controller(component)
                     app.memory.update(last_command='off',command_at=970,owned=True,
+                                      expected_mode='heat',expected_setpoint=24,
                                       manual_energy=dict(status='active',target_kwh=1))
                     app.manual_energy_demand=True
                     if fault=='voltage':
@@ -830,6 +898,435 @@ class ProductionTests(unittest.IsolatedAsyncioTestCase):
                         await asyncio.to_thread(app.apply_voltage_stop)
                 self.assertEqual(saved.call_count,1)
                 self.assertEqual(hass.services.async_call.await_count,1)
+
+    async def test_kws_pending_does_not_stop_unowned_manual_thermostat(self):
+        with package(self.root / "package") as (component, _):
+            hass, app = self.controller(component)
+            hass.rows["input_boolean.armed"].state = "off"
+            hass.rows["input_select.mode"].state = "Спостереження"
+            app.memory["owned"] = False
+            app.async_kws_status = lambda: dict(ready=False, reason="kws_reset_pending")
+            app._track_comfort_lock = Mock()
+            with patch.object(app, "apply_voltage_stop", return_value=False):
+                await asyncio.to_thread(app.apply_action, "observe", False)
+            hass.services.async_call.assert_not_called()
+
+    async def test_kws_pending_leaves_thermostat_already_changed_by_owner(self):
+        with package(self.root / "package") as (component, _):
+            hass, app = self.controller(component)
+            # The thermostat changed before its external-change callback ran.
+            app.memory.update(owned=True, last_command="heat", expected_mode="heat", expected_setpoint=23)
+            report = dict(ready=False, reason="kws_reset_pending")
+            with patch.object(app, "apply_voltage_stop", return_value=False), \
+                    patch.object(app, "async_kws_status", return_value=report), \
+                    patch.object(app, "_track_comfort_lock"):
+                await asyncio.to_thread(app.apply_action, "off", False)
+            hass.services.async_call.assert_not_called()
+
+    async def test_kws_hard_stop_overrides_manual_but_not_actuation_disabled(self):
+        with package(self.root / "package") as (component, _):
+            hass, app = self.controller(component)
+            hass.rows["input_boolean.armed"].state = "off"
+            app.cfg["allow_actuation"] = False
+            report = dict(ready=False, reason="kws_protection", hard_stop=True)
+            with patch.object(app, "apply_voltage_stop", return_value=False), \
+                    patch.object(app, "async_kws_status", return_value=report), \
+                    patch.object(app, "_track_comfort_lock"):
+                await asyncio.to_thread(app.apply_action, "observe", False)
+                hass.services.async_call.assert_not_called()
+                app.cfg["allow_actuation"] = True
+                await asyncio.to_thread(app.apply_action, "observe", False)
+                self.assertEqual(hass.services.async_call.call_args.args[:3], (
+                    "climate", "set_hvac_mode", {"entity_id": "climate.boiler", "hvac_mode": "off"}))
+                self.assertFalse(app.memory.get("owned", False))
+
+    async def test_fresh_kws_trip_with_partial_voltage_vector_still_stops_manual_heat(self):
+        with package(self.root / "package") as (component, _):
+            hass, app = self.controller(component)
+            app.cfg["power_accounting_method"] = "kws"
+            hass.rows["input_boolean.armed"].state = "off"
+            hass.rows["input_select.mode"].state = "Спостереження"
+            hass.rows["sensor.l2"].state = "unavailable"
+            fault = "binary_sensor.energy_meter_kotel_problema"
+            hass.rows[fault] = State(fault, "on", {"fault_code": 2})
+            with patch.object(component.time, "time", return_value=1000), \
+                    patch.object(app, "_track_comfort_lock"):
+                self.assertEqual(app.async_voltage_status()["physical_grid"], "unknown")
+                report = app.async_kws_status()
+                self.assertFalse(report["ready"])
+                self.assertTrue(report["hard_stop"])
+                await asyncio.to_thread(app.apply_action, "observe", False)
+            self.assertEqual(hass.services.async_call.call_args.args[:3], (
+                "climate", "set_hvac_mode", {"entity_id": "climate.boiler", "hvac_mode": "off"}))
+
+    async def test_kws_readiness_stop_does_not_override_manual_transition_during_prepare(self):
+        with package(self.root / "package") as (component, _):
+            hass, app = self.controller(component)
+            app.memory.update(owned=True, last_command="heat", expected_mode="heat", expected_setpoint=24)
+            mark = app.mark_equipment_command_sent
+            def mark_then_manual(evidence):
+                mark(evidence)
+                hass.rows["input_boolean.armed"].state = "off"
+            report = dict(ready=False, reason="kws_link_unknown")
+            with patch.object(app, "async_kws_status", return_value=report), \
+                    patch.object(app, "mark_equipment_command_sent", side_effect=mark_then_manual):
+                with self.assertRaisesRegex(PermissionError, "safety interlock"):
+                    await asyncio.to_thread(app._call_safety_stop, "kws", False)
+            hass.services.async_call.assert_not_called()
+
+    def daytime_fallback_fixture(self, component, *, room=20.9, mode="off", target=20, owned=False,
+                                 hour=7):
+        hass, app = self.controller(component)
+        for key, entity, value in (
+            ("strategy", "input_select.strategy", "Переважно вночі"),
+            ("lower", "input_number.lower", 20.7), ("upper", "input_number.upper", 22.2),
+            ("target", "input_number.target", 21.2),
+            ("native_setpoint", "input_number.native", 21.5),
+            ("room", "sensor.room", room),
+            ("start", "input_datetime.start", "23:00"), ("end", "input_datetime.end", "07:00"),
+        ):
+            app.cfg[key] = entity
+            hass.rows[entity] = State(entity, value)
+        thermostat = hass.rows["climate.boiler"]
+        thermostat.state = mode
+        thermostat.attributes.update(current_temperature=20, temperature=target,
+                                     min_temp=5, max_temp=35, target_temp_step=.5)
+        app.memory.update(owned=owned, expected_mode=mode, expected_setpoint=target,
+                          thermostat_bias=1, thermostat_bias_at=1040)
+        app.memory.update(native_manual_epoch=1, native_manual_signature=app.async_manual_snapshot()["signature"])
+        if owned and mode == "auto":
+            thermostat.context = app._context
+            app._owned_fallback_receipt = (app._day_ownership_key(), target)
+        # With no outstanding commands the real ledger does not open a fence
+        # merely because it prepares a STOP; the generic FakeLedger omits this flag.
+        original_prepare = app.command_ledger.prepare
+        app.command_ledger.prepare = lambda *a, **kw: {**original_prepare(*a, **kw), "fenced": False}
+        app.climate_tz = timezone.utc
+        app.now = lambda: datetime(2026, 12, 16, hour, tzinfo=timezone.utc)
+        app.grid_state = lambda: "on"
+        app.outage_execution_schedule = lambda *a, **kw: dict(valid=False)
+        app.source_temperature = lambda: (room, "primary", room, room+1)
+        app.temperature_quality = dict(primary_status="normal", thermostat_age_seconds=10,
+                                       warning_seconds=300)
+        return hass, app
+
+    async def test_prefer_night_fallback_at_07_never_requests_daytime_target(self):
+        with package(self.root / "package") as (component, _):
+            hass, app = self.daytime_fallback_fixture(component)
+            with patch.object(component.time, "time", return_value=1000):
+                app.async_voltage_status()
+            with patch.object(component.time, "time", return_value=1040):
+                await asyncio.to_thread(app.apply_action, "fallback", False)
+            self.assertFalse([c for c in hass.services.async_call.await_args_list if c.args[0] == "climate"])
+
+    async def test_daytime_fallback_cancels_only_proven_old_automatic_demand(self):
+        with package(self.root / "package") as (component, _):
+            for owned in (False, True):
+                with self.subTest(owned=owned):
+                    hass, app = self.daytime_fallback_fixture(component, mode="auto", target=26, owned=owned)
+                    with patch.object(component.time, "time", return_value=1000):
+                        app.async_voltage_status()
+                    with patch.object(component.time, "time", return_value=1040):
+                        await asyncio.to_thread(app.apply_action, "fallback", False)
+                    climate = [(c.args[1], c.args[2]) for c in hass.services.async_call.await_args_list
+                               if c.args[0] == "climate"]
+                    expected = [("set_hvac_mode", {"entity_id": "climate.boiler", "hvac_mode": "off"})] if owned else []
+                    self.assertEqual(climate, expected)
+
+    async def test_daytime_fallback_rescues_only_fresh_room_below_floor(self):
+        with package(self.root / "package") as (component, _):
+            for fresh in (True, False):
+                with self.subTest(fresh=fresh):
+                    hass, app = self.daytime_fallback_fixture(component, room=20.2)
+                    app.cfg["fallback_bias_enabled"] = True
+                    hass.rows["climate.boiler"].attributes["current_temperature"] = 21.2
+                    with patch.object(component.time, "time", return_value=1000):
+                        app.async_voltage_status()
+                    if not fresh:
+                        hass.rows["sensor.room"].last_reported = datetime.fromtimestamp(700, timezone.utc)
+                    with patch.object(component.time, "time", return_value=1040):
+                        await asyncio.to_thread(app.apply_action, "fallback", False)
+                    targets = [c.args[2]["temperature"] for c in hass.services.async_call.await_args_list
+                               if c.args[0:2] == ("climate", "set_temperature")]
+                    self.assertEqual(targets, [21.5] if fresh else [])
+
+    async def test_daytime_fallback_guard_ends_at_23_and_does_not_modify_explicit_auto(self):
+        with package(self.root / "package") as (component, _):
+            for hour, mode in ((23, "Автоматичне керування"), (7, "Штатний auto")):
+                with self.subTest(hour=hour, mode=mode):
+                    hass, app = self.daytime_fallback_fixture(component, hour=hour)
+                    hass.rows["input_select.mode"].state = mode
+                    with patch.object(component.time, "time", return_value=1000):
+                        app.async_voltage_status()
+                    with patch.object(component.time, "time", return_value=1040):
+                        await asyncio.to_thread(app.apply_action, "fallback", False)
+                    self.assertEqual([c.args[2]["temperature"] for c in hass.services.async_call.await_args_list
+                                      if c.args[0:2] == ("climate", "set_temperature")], [21.5])
+
+    async def test_daytime_fallback_stop_rejects_manual_change_after_prepare(self):
+        with package(self.root / "package") as (component, _):
+            hass, app = self.daytime_fallback_fixture(component, mode="auto", target=26, owned=True)
+            mark = app.mark_equipment_command_sent
+            def change(evidence):
+                mark(evidence)
+                hass.rows["climate.boiler"].attributes["temperature"] = 22
+            with patch.object(component.time, "time", return_value=1000):
+                app.async_voltage_status()
+            with patch.object(component.time, "time", return_value=1040), \
+                    patch.object(app, "mark_equipment_command_sent", side_effect=change):
+                with self.assertRaisesRegex(PermissionError, "safety interlock"):
+                    await asyncio.to_thread(app.apply_action, "fallback", False)
+            self.assertFalse([c for c in hass.services.async_call.await_args_list if c.args[0] == "climate"])
+
+    async def test_daytime_fallback_rechecks_mode_stage_after_setpoint_echo(self):
+        with package(self.root / "package") as (component, _):
+            for takeover in (False, True):
+                with self.subTest(takeover=takeover):
+                    hass, app = self.daytime_fallback_fixture(component, room=20.2)
+                    app.cfg["fallback_bias_enabled"] = True
+                    thermostat = hass.rows["climate.boiler"]
+                    thermostat.attributes["current_temperature"] = 21.2
+                    async def echo(domain, service, data, **kwargs):
+                        if domain == "climate" and service == "set_temperature":
+                            thermostat.attributes["temperature"] = data["temperature"]
+                            thermostat.replace("off", context=kwargs["context"].id)
+                        elif service != "notify":
+                            await hass.service(domain, service, data, **kwargs)
+                    hass.services.async_call.side_effect = echo
+                    mark = app.mark_equipment_command_sent
+                    def observe_after_prepare(evidence):
+                        mark(evidence)
+                        if takeover and evidence["service"] == "set_hvac_mode":
+                            # Same target, different owner, between PREPARED and physical send.
+                            thermostat.replace("off", context="user")
+                    with patch.object(component.time, "time", return_value=1000):
+                        app.async_voltage_status()
+                    with patch.object(component.time, "time", return_value=1040), \
+                            patch.object(app, "mark_equipment_command_sent", side_effect=observe_after_prepare):
+                        if takeover:
+                            with self.assertRaisesRegex(PermissionError, "safety interlock"):
+                                await asyncio.to_thread(app.apply_action, "fallback", False)
+                        else:
+                            await asyncio.to_thread(app.apply_action, "fallback", False)
+                    modes = [c.args[2]["hvac_mode"] for c in hass.services.async_call.await_args_list
+                             if c.args[0:2] == ("climate", "set_hvac_mode")]
+                    self.assertEqual(modes, [] if takeover else ["auto"])
+                    if not takeover:
+                        self.assertEqual(app._owned_fallback_receipt,
+                                         (app._day_ownership_key(), 21.5))
+                        hass.rows["sensor.room"].state = "20.9"
+                        with patch.object(component.time, "time", return_value=1055):
+                            await asyncio.to_thread(app.apply_action, "fallback", False)
+                        modes = [c.args[2]["hvac_mode"] for c in hass.services.async_call.await_args_list
+                                 if c.args[0:2] == ("climate", "set_hvac_mode")]
+                        self.assertEqual(modes, ["auto", "off"])
+
+    async def test_day_fallback_never_cancels_normal_heat_or_unproven_auto(self):
+        with package(self.root / "package") as (component, _):
+            for mode, current_owner in (("heat", "ours"), ("auto", "external")):
+                with self.subTest(mode=mode):
+                    hass, app = self.daytime_fallback_fixture(component, mode=mode, target=26, owned=True)
+                    app.memory.update(last_command="heat", command_at=980)
+                    if current_owner == "external":
+                        hass.rows["climate.boiler"].context = SimpleNamespace(id="other-owner", user_id="user")
+                    with patch.object(component.time, "time", return_value=1000):
+                        app.async_voltage_status()
+                    with patch.object(component.time, "time", return_value=1040):
+                        await asyncio.to_thread(app.apply_action, "fallback", False)
+                    self.assertFalse([c for c in hass.services.async_call.await_args_list if c.args[0] == "climate"])
+
+    async def test_persistent_day_fallback_releases_owned_heat_only_after_minimum(self):
+        with TemporaryDirectory() as folder, package(self.root / "package") as (component, _):
+            hass, app = self.daytime_fallback_fixture(component, mode="heat", target=26, owned=True)
+            ledger = component.CriticalLedger(folder, owner_id="owner", boot_id="boot", owner_epoch=0)
+            app.attach_command_ledger(ledger, ledger.status())
+            thermostat = hass.rows["climate.boiler"]
+            thermostat.context = app._context
+            thermostat.last_updated = thermostat.last_reported = datetime.fromtimestamp(1599, timezone.utc)
+            app._owned_heat_receipt = (app._day_ownership_key(), 26)
+            app.memory.update(last_command="heat", command_at=1000,
+                              temporary_fallback=dict(retry_at=1800))
+            async def echo(domain, service, data, **kw):
+                if domain == "climate" and service == "set_temperature":
+                    thermostat.attributes["temperature"] = data["temperature"]
+                    thermostat.replace("heat", context=kw["context"].id)
+                else:
+                    await hass.service(domain, service, data, **kw)
+            hass.services.async_call.side_effect = echo
+            mark = app.mark_equipment_command_sent
+            def interleaved_ambient(evidence):
+                mark(evidence)
+                thermostat.attributes["current_temperature"] = 20.1
+                thermostat.replace("heat", context="ordinary-ambient-during-journal")
+            for phase in ("sensor.l1", "sensor.l2", "sensor.l3"):
+                hass.rows[phase].last_reported = datetime.fromtimestamp(1530, timezone.utc)
+            with patch.object(component.time, "time", return_value=1530):
+                app.async_voltage_status()
+            for at in (1570, 1599, 1600, 1615, 1630):
+                if at == 1600:
+                    # Core expired the original service Context during ambient telemetry.
+                    thermostat.replace("heat", context="late-anonymous-report")
+                for phase in ("sensor.l1", "sensor.l2", "sensor.l3"):
+                    hass.rows[phase].last_reported = datetime.fromtimestamp(at, timezone.utc)
+                with patch.object(component.time, "time", return_value=at), \
+                        patch.object(app, "mark_equipment_command_sent", side_effect=interleaved_ambient):
+                    await asyncio.to_thread(app.apply_action, "off", False)
+                calls = [(c.args[1], c.args[2].get("temperature"))
+                         for c in hass.services.async_call.await_args_list if c.args[0] == "climate"]
+                self.assertEqual(calls, [] if at < 1600 else [("set_temperature", 18.0)])
+            status = ledger.status()
+            self.assertFalse(status["fenced"])
+            self.assertEqual([(m["action"], m["stage"]) for m in status["commands"].values()],
+                             [("STOP", "HA_ECHO")])
+
+    async def test_day_fallback_ends_owned_auto_after_anonymous_ambient_report(self):
+        with package(self.root / "package") as (component, _):
+            hass, app = self.daytime_fallback_fixture(component, mode="auto", target=26, owned=True)
+            thermostat = hass.rows["climate.boiler"]
+            self.assertEqual(app._owned_fallback_receipt[1], 26)
+            thermostat.attributes["current_temperature"] = 20.1
+            thermostat.replace("auto", context="anonymous-telemetry-or-external")
+            with patch.object(component.time, "time", return_value=1000):
+                app.async_voltage_status()
+            mark = app.mark_equipment_command_sent
+            def interleaved_ambient(evidence):
+                mark(evidence)
+                thermostat.attributes["current_temperature"] = 20.2
+                thermostat.replace("auto", context="auto-ambient-during-journal")
+            with patch.object(component.time, "time", return_value=1040), \
+                    patch.object(app, "mark_equipment_command_sent", side_effect=interleaved_ambient):
+                await asyncio.to_thread(app.apply_action, "fallback", False)
+            self.assertEqual([c.args[2].get("hvac_mode") for c in hass.services.async_call.await_args_list
+                              if c.args[0] == "climate"], ["off"])
+
+    async def test_explicit_identical_thermostat_intent_revokes_day_lease(self):
+        with package(self.root / "package") as (component, _):
+            for scope, external in (("climate.boiler", True), ("climate.other", True), ("climate.boiler", False),
+                                    ("CLIMATE.BOILER", True), ("climate.other, CLIMATE.BOILER", True), ("All", True)):
+                with self.subTest(scope=scope, external=external):
+                    hass, app = self.daytime_fallback_fixture(component, mode="auto", target=26, owned=True)
+                    app._async_listen_kws_manual_intent()
+                    listener = next(fn for name, fn in hass.listeners if name == "call_service")
+                    event = SimpleNamespace(context=SimpleNamespace(id="user" if external else app._context.id),
+                        data=dict(domain="climate", service="set_temperature",
+                                  service_data={"entity_id": scope, "temperature": 26}))
+                    listener(event)
+                    with patch.object(component.time, "time", return_value=1000):
+                        app.async_voltage_status()
+                    with patch.object(component.time, "time", return_value=1040):
+                        await asyncio.to_thread(app.apply_action, "fallback", False)
+                    calls = [c.args[2].get("hvac_mode") for c in hass.services.async_call.await_args_list
+                             if c.args[0] == "climate"]
+                    self.assertEqual(calls, [] if external and scope != "climate.other" else ["off"])
+
+    async def test_climate_area_device_labels_use_core_target_resolver(self):
+        with package(self.root / "package") as (component, _):
+            _, app = self.daytime_fallback_fixture(component)
+            name = "homeassistant.helpers.target"
+            target_selection = Mock(side_effect=lambda arg: arg)
+            resolver = Mock(return_value=SimpleNamespace(referenced=set(),
+                indirectly_referenced={"climate.boiler"}))
+            excluded = Mock(return_value={"climate.boiler"})
+            with patch.dict(sys.modules, {name: module(name, TargetSelection=target_selection,
+                    async_extract_referenced_entity_ids=resolver, async_extract_excluded_entity_ids=excluded)}):
+                self.assertTrue(app._event_targets_thermostat({"area_id": ["boiler-room"]}))
+                resolver.assert_called_once_with(app.hass, {"area_id": ["boiler-room"]}, True)
+                self.assertTrue(app._event_targets_thermostat({"entity_id": "group.boiler"}))
+                self.assertTrue(app._event_targets_thermostat({"entity_id": "all"}))
+                self.assertTrue(app._event_targets_thermostat({"entity_id": "climate.other, CLIMATE.BOILER"}))
+                self.assertFalse(app._event_targets_thermostat({"entity_id": "climate.boiler, invalid"}))
+                with_exclusion = {"entity_id": "All", "exclude": {"entity_id": "group.boiler"}}
+                self.assertFalse(app._event_targets_thermostat(with_exclusion))
+                excluded.assert_called_once_with(app.hass,
+                    {"entity_id": "all", "exclude": {"entity_id": ["group.boiler"]}}, True)
+                self.assertFalse(app._event_targets_thermostat(
+                    {"entity_id": "All", "exclude": {"entity_id": "CLIMATE.BOILER"}}))
+                resolver.return_value.indirectly_referenced = {"climate.other"}
+                selected = {"entity_id": "climate.boiler", "exclude": {"entity_id": "climate.boiler"}}
+                self.assertFalse(app._event_targets_thermostat(selected))
+                self.assertFalse(app._event_targets_thermostat({"device_id": ["elsewhere"]}))
+                resolver.side_effect = RuntimeError("registry unavailable")
+                self.assertTrue(app._event_targets_thermostat({"device_id": ["unresolved"]}))
+
+    async def test_compliant_cold_auto_does_not_restart_after_anonymous_telemetry(self):
+        with package(self.root / "package") as (component, _):
+            hass, app = self.daytime_fallback_fixture(component, room=20.2, mode="auto", target=21.5, owned=True)
+            app.cfg["fallback_bias_enabled"] = True
+            thermostat = hass.rows["climate.boiler"]
+            thermostat.attributes["current_temperature"] = 21.2
+            thermostat.replace("auto", context="routine-telemetry")
+            with patch.object(component.time, "time", return_value=1000):
+                app.async_voltage_status()
+            with patch.object(component.time, "time", return_value=1040):
+                await asyncio.to_thread(app.apply_action, "fallback", False)
+            self.assertFalse([c for c in hass.services.async_call.await_args_list if c.args[0] == "climate"])
+
+    async def test_day_heat_stop_rechecks_intent_even_if_explicit_target_is_identical(self):
+        with package(self.root / "package") as (component, _):
+            hass, app = self.daytime_fallback_fixture(component, mode="auto", target=26, owned=True)
+            app._async_listen_kws_manual_intent()
+            listener = next(fn for name, fn in hass.listeners if name == "call_service")
+            mark = app.mark_equipment_command_sent
+            def after_prepare(evidence):
+                mark(evidence)
+                listener(SimpleNamespace(context=SimpleNamespace(id="user"), data=dict(
+                    domain="climate", service="set_hvac_mode", service_data={
+                        "entity_id": "climate.boiler", "hvac_mode": "auto"})))
+            with patch.object(component.time, "time", return_value=1000):
+                app.async_voltage_status()
+            with patch.object(component.time, "time", return_value=1040), \
+                    patch.object(app, "mark_equipment_command_sent", side_effect=after_prepare):
+                with self.assertRaises(PermissionError):
+                    await asyncio.to_thread(app.apply_action, "fallback", False)
+            self.assertFalse([c for c in hass.services.async_call.await_args_list if c.args[0] == "climate"])
+
+    async def test_thermostat_transitions_revoke_day_proof_but_ambient_only_retains_it(self):
+        with package(self.root / "package") as (component, _):
+            for new_mode, new_target, user_id, revoke in (
+                ("auto", 26, None, False), ("auto", 26, "user", True),
+                ("auto", 25, None, True), ("heat", 26, None, True),
+                ("unavailable", None, None, True),
+            ):
+                with self.subTest(mode=new_mode, target=new_target, user=user_id):
+                    hass, app = self.daytime_fallback_fixture(component, mode="auto", target=26, owned=True)
+                    old = hass.rows["climate.boiler"]
+                    new = State("climate.boiler", new_mode, {"temperature": new_target, "current_temperature": 20.3})
+                    new.context = SimpleNamespace(id="external", user_id=user_id)
+                    key = app._day_ownership_key()
+                    # State callback must invalidate before a later state can match the old receipt again.
+                    app._async_day_thermostat_changed(SimpleNamespace(data=dict(
+                        entity_id="climate.boiler", old_state=old, new_state=new)))
+                    self.assertEqual(app._day_ownership_key() != key, revoke)
+
+    async def test_day_heat_manual_rearm_permits_fresh_control_without_old_receipt(self):
+        with package(self.root / "package") as (component, _):
+            hass, app = self.daytime_fallback_fixture(component, mode="auto", target=26, owned=True)
+            app._revoke_day_heat_ownership()
+            self.assertEqual(app.async_manual_snapshot()["signature"], app._day_heat_manual_hold)
+            armed = hass.rows["input_boolean.armed"]
+            armed.replace("off", context="user")
+            armed.replace("on", context="user")
+            await asyncio.to_thread(app._remember_manual_snapshot)
+            self.assertNotEqual(app.async_manual_snapshot()["signature"], app._day_heat_manual_hold)
+            with patch.object(component.time, "time", return_value=1000):
+                app.async_voltage_status()
+            with patch.object(component.time, "time", return_value=1040):
+                self.assertFalse(app._async_fallback_snapshot()[3])
+                await asyncio.to_thread(app.apply_action, "fallback", False)
+            self.assertFalse([c for c in hass.services.async_call.await_args_list if c.args[0] == "climate"])
+
+    async def test_day_fallback_never_reuses_ownership_from_a_previous_boot(self):
+        with TemporaryDirectory() as folder, package(self.root / "package") as (component, _):
+            hass, app = self.daytime_fallback_fixture(component, mode="auto", target=26, owned=True)
+            old_boot = app.command_ledger_status["boot_id"]
+            ledger = component.CriticalLedger(folder, owner_id="owner", boot_id=old_boot, owner_epoch=0)
+            app.attach_command_ledger(ledger, ledger.claim_boot("new-boot", expected_owner_id="owner"))
+            with patch.object(component.time, "time", return_value=1040):
+                self.assertFalse(app._async_fallback_snapshot()[3])
+                hass.rows["input_select.mode"].state = "Спостереження"
+                await asyncio.to_thread(app._reconcile_writer_fence)
+            hass.services.async_call.assert_not_called()
+            self.assertTrue(ledger.status()["fenced"])
 
     async def test_stabilized_voltage_delegates_unchanged_v1_and_keeps_manual_pause(self):
         with package(self.root / "package") as (component, _):

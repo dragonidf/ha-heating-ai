@@ -32,6 +32,36 @@ async def lifecycle(readings, directory) -> None:
     from homeassistant.components import frontend, panel_custom
     from custom_components import heating_ai_legacy as component
     from custom_components.heating_ai_legacy.native_runtime import V1ShadowCoordinator
+    from custom_components.heating_ai_legacy.native_bridge import Hass
+    from homeassistant.components.recorder.db_schema import StateAttributes
+    from homeassistant.core import State
+
+    events = {}
+    def publish(entity_id, value, attributes, *, context, state_info=None):
+        state = State(entity_id, value, attributes, context=context, state_info=state_info)
+        events[entity_id] = SimpleNamespace(data={"new_state": state})
+
+    io = object.__new__(Hass)
+    io.hass = SimpleNamespace(states=SimpleNamespace(async_set=publish))
+    io._on_loop = lambda callback: callback()
+    io._running = True
+    io._published = set()
+    io._context = None
+    large = "x" * 20000
+    for entity_id, attribs in {
+        "sensor.heating_model": {"active_version": 32, "learning_history": [large],
+                                 "journal": [large], "learning_summary": {"analysis": {"status": "ready"}}},
+        "sensor.heating_forecast_outlook": {"plan_id": "p1", "curve": [large], "advisory_48h": {"curve": [large]}},
+        "sensor.heating_heartbeat": {"runtime": "native_v1"},
+    }.items():
+        io.set_state(entity_id, state="fixture", attributes=attribs)
+        event = events[entity_id]
+        assert dict(event.data["new_state"].attributes) == attribs
+        stored = StateAttributes.shared_attrs_bytes_from_event(event, None)
+        assert 2 < len(stored) <= 12 * 1024, (entity_id, stored)
+        assert b"x" * 100 not in stored
+        assert all(key.encode() in stored for key in ("active_version", "learning_summary")
+                   if entity_id == "sensor.heating_model")
 
     async def first_refresh(self):
         self.data = await self._async_update_data()
@@ -87,7 +117,7 @@ async def lifecycle(readings, directory) -> None:
         assert set(commands) == {
             "heating_ai_legacy/native_snapshot", "heating_ai_legacy/settings/read",
             "heating_ai_legacy/settings/save", "heating_ai_legacy/manual_energy",
-            "heating_ai_legacy/forecast_accuracy",
+            "heating_ai_legacy/forecast_accuracy", "heating_ai_legacy/learning_events",
         }
         accuracy = commands["heating_ai_legacy/forecast_accuracy"].__wrapped__
         request = {"id": 17}
@@ -104,6 +134,25 @@ async def lifecycle(readings, directory) -> None:
             _running=True, _writer=True, quality_accuracy_payload=snapshot_payload))
         await accuracy(hass, connection, request)
         connection.send_result.assert_called_once_with(17, snapshot_payload)
+        events = commands["heating_ai_legacy/learning_events"].__wrapped__
+        payload = {"revision": "a1", "events": [{"kind": "applied", "version": 32}]}
+        hass.data[component.DOMAIN]["production-fixture"].controller.learning_events_payload = payload
+        request = {"id": 18, "revision": "a1"}
+        connection.send_error.reset_mock()
+        connection.send_result.reset_mock()
+        connection.user.is_admin = False
+        await events(hass, connection, request)
+        connection.send_error.assert_called_once_with(18, "forbidden", "Administrator access required")
+        connection.send_result.assert_not_called()
+        connection.send_error.reset_mock()
+        connection.user.is_admin = True
+        await events(hass, connection, {**request, "revision": "old"})
+        connection.send_error.assert_called_once_with(18, "stale", "Learning history changed")
+        connection.send_result.assert_not_called()
+        connection.send_error.reset_mock()
+        await events(hass, connection, request)
+        connection.send_result.assert_called_once_with(18, payload)
+        connection.send_error.assert_not_called()
         del hass.data[component.DOMAIN]["production-fixture"]
         assert hass.data[component.DOMAIN][entry.entry_id] is entry.runtime_data
         assert entry.runtime_data.data["physical_commands_enabled"] is False

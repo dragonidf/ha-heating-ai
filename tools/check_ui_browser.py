@@ -320,7 +320,29 @@ def check_compact_tabs(page):
     page.locator('nav [data-tab="model"]').click()
     assert page.locator('.report-summary strong').count()==3
     assert page.locator('.model-tools,.history-raw').count()==0
-    assert page.locator('.report-learning').get_attribute('open') is None
+    assert page.locator('[data-learning-details]').get_attribute('open') is None
+    page.evaluate("""window.savedWS=mockHass.callWS;window.learningEventsCalls=0;
+        mockHass.callWS=async request=>{
+            if(request.type!=='heating_ai_legacy/learning_events')return savedWS(request);
+            if(request.revision!=='mobile32')throw Error('Wrong revision');
+            ++learningEventsCalls;
+            return {revision:'mobile32',events:[{at:1797351420,version:32,kind:'applied'}]};
+        };
+        setHeatingScenario({'sensor.heating_model':{attributes:{active_version:32,learning_summary:{
+            revision:'mobile32',applied:{at:1797351420,version:32,kind:'incremental',changes:[
+                {parameter:'room_loss',before:.008192,after:.00827392}]},validation:{status:'pending'},
+            solar:{stage:'no_candidate',eligible_windows:0,comfort_credit:false}}}}});""")
+    assert 'v32 активна' in page.locator('.report-learning').inner_text()
+    assert page.evaluate('learningEventsCalls')==0
+    learning=page.locator('[data-learning-details]>summary')
+    learning.press('Enter')
+    page.wait_for_selector('[data-learning-details] li >> text=Застосовано')
+    assert page.evaluate('learningEventsCalls')==1
+    learning.press('Enter')
+    assert page.locator('[data-learning-details]').get_attribute('open') is None
+    learning.press('Enter')
+    assert page.locator('[data-learning-details] li').is_visible()
+    assert page.evaluate('learningEventsCalls')==1
     page.wait_for_selector('[data-show-forecast]')
     page.locator('[data-show-forecast]').click()
     assert page.locator('[data-comparison-line="forecast"]').count()==0
@@ -330,10 +352,11 @@ def check_compact_tabs(page):
     original_size = page.viewport_size
     for scheme in ("light", "dark"):
         page.emulate_media(color_scheme=scheme)
-        for width in (320, 1440):
+        for width in (320, 360, 390, 1440):
             page.set_viewport_size({"width": width, "height": 900})
             assert page.locator(".model-accuracy .report-points").is_visible()
             assert page.evaluate("document.documentElement.scrollWidth<=innerWidth")
+    page.evaluate("mockHass.callWS=savedWS;panel.hass=mockHass")
     page.emulate_media(color_scheme="light")
     page.set_viewport_size(original_size)
     page.locator('nav [data-tab="settings"]').click()

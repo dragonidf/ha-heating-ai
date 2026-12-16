@@ -28,6 +28,78 @@ class KWSLinkResilienceTests(unittest.TestCase):
         self.assertTrue(guard.evaluate(1121, "on", True, rows(1121), grid_epoch=800)["ready"])
         return guard
 
+    def test_return_does_not_reuse_old_phase_or_fault_samples(self):
+        guard = KWSReadiness()
+        guard.evaluate(995, "off", False, {})
+        guard.evaluate(1000, "on", False, rows(990))
+        guard.evaluate(1030, "on", True, rows(1030))
+        for key in ("a", "fault"):
+            with self.subTest(key=key):
+                r = rows(1150)
+                r[key]["at"] = 990
+                self.assertFalse(guard.evaluate(1150, "on", True, r)["ready"])
+        self.assertTrue(guard.evaluate(1151, "on", True, rows(1151))["ready"])
+        r = rows(1600)
+        for key in ("relay", "status", "fault"):
+            r[key]["at"] = 1151
+        self.assertTrue(guard.evaluate(1600, "on", True, r)["ready"])
+
+    def test_new_grid_epoch_requalifies_even_without_an_observed_grid_off(self):
+        guard = KWSReadiness()
+        guard.evaluate(1000, "on", True, rows(1000), grid_epoch=900)
+        self.assertTrue(guard.evaluate(1121, "on", True, rows(1121), grid_epoch=900)["ready"])
+        # Contact OFF→ON occurred between evaluations. Before this fix, the
+        # previous epoch's voltage and KWS status could still pass.
+        report = guard.evaluate(1130, "on", True, rows(1121), grid_epoch=1129)
+        self.assertFalse(report["ready"])
+        self.assertFalse(report["continue_allowed"])
+        self.assertEqual(report["grid_since"], 1129)
+        self.assertFalse(guard.evaluate(1249, "on", True, rows(1249), grid_epoch=1129)["ready"])
+        self.assertTrue(guard.evaluate(1250, "on", True, rows(1250), grid_epoch=1129)["ready"])
+
+    def test_real_return_epoch_counts_reports_before_first_controller_sample(self):
+        guard = KWSReadiness()
+        guard.evaluate(1000, "off", False, {})
+        # The contact changes at 1030; the device reports at 1035 and the
+        # controller first sees the restored inputs at 1045.
+        self.assertFalse(guard.evaluate(1045, "on", True, rows(1035), grid_epoch=1030)["ready"])
+        sample = rows(1165)
+        for key in ("fault", "relay", "status"):
+            sample[key]["at"] = 1035
+        report = guard.evaluate(1165, "on", True, sample, grid_epoch=1030)
+        self.assertEqual(report["grid_since"], 1030)
+        self.assertTrue(report["ready"])
+
+    def test_voltage_data_gap_does_not_invent_a_grid_return(self):
+        guard = KWSReadiness()
+        guard.evaluate(1000, "on", True, rows(1000), grid_epoch=900)
+        self.assertTrue(guard.evaluate(1120, "on", True, rows(1120), grid_epoch=900)["ready"])
+        gap = guard.evaluate(1121, "unknown", False, {}, grid_epoch=900, contact_on=True)
+        self.assertFalse(gap["ready"])
+        self.assertFalse(gap["continue_allowed"])
+        self.assertEqual(gap["grid_since"], 900)
+        sample = rows(1122)
+        sample["fault"]["at"] = 1120
+        self.assertFalse(guard.evaluate(1122, "on", True, sample, grid_epoch=900)["ready"])
+        sample = rows(1242)
+        sample["fault"]["at"] = 1120
+        self.assertTrue(guard.evaluate(1242, "on", True, sample, grid_epoch=900)["ready"])
+
+    def test_fresh_fault_can_stop_even_while_voltage_stabilizes(self):
+        guard = KWSReadiness()
+        guard.evaluate(1000, "off", False, {})
+        before = rows(999, fault="on", code=2)
+        self.assertFalse(guard.evaluate(1001, "on", False, before)["hard_stop"])
+        now = rows(1002, fault="on", code=2)
+        self.assertTrue(guard.evaluate(1002, "on", False, now)["hard_stop"])
+        missing = rows(1003, fault="unknown", code=None)
+        self.assertFalse(guard.evaluate(1003, "on", False, missing)["hard_stop"])
+
+    def test_reload_does_not_spend_diagnosis_timer_on_healthy_prior_grid(self):
+        report = KWSReadiness().evaluate(1500, "on", True, rows(1500), grid_epoch=800)
+        self.assertEqual(report["reset_remaining_seconds"],120)
+        self.assertFalse(report["diagnosis_overdue"])
+
     def test_short_gap_retains_only_continuity(self):
         for delay in (5, 30, 60, 180, 300):
             with self.subTest(delay=delay):

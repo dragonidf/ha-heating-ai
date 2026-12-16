@@ -1710,7 +1710,7 @@ class HeatingRecovery:
         attrs=attrs.get("attributes") or {}
         if action=="fallback":
             mode="auto"
-            target=self.fallback_target(current,attrs)
+            target=None
         else:
             mode="heat"
             step=number(attrs.get("target_temp_step")) or .5
@@ -1723,7 +1723,19 @@ class HeatingRecovery:
                     return
                 mode="auto"
                 action="fallback"
-                target=self.fallback_target(current,attrs)
+                target=None
+        lower_owned_heat=False
+        if action=='fallback':
+            select=getattr(self,'select_fallback_target',None)
+            choice=select(current,attrs,committed=committed) if select else ("auto",self.fallback_target(current,attrs))
+            if choice is None:
+                return
+            mode,target=choice
+            if mode=="heat":
+                # Native selected the normal OFF action in the current HEAT
+                # mode. Lower its target without re-arming HEAT in a second service.
+                action="off"
+                lower_owned_heat=True
         if action=='fallback' and not release:
             stamp=time.time()
             if not self.memory.get('temporary_fallback'):
@@ -1782,7 +1794,7 @@ class HeatingRecovery:
                         if self.call_service('climate/set_temperature',entity_id=self.cfg['thermostat'],temperature=target) is False:
                             command.update(status='awaiting_echo')
                             return
-                    if self.call_service('climate/set_hvac_mode',entity_id=self.cfg['thermostat'],hvac_mode=mode) is False:
+                    if not lower_owned_heat and self.call_service('climate/set_hvac_mode',entity_id=self.cfg['thermostat'],hvac_mode=mode) is False:
                         command.update(status='awaiting_echo')
                         return
                 generation=self.memory.get("command_generation",0)+1
@@ -2594,6 +2606,8 @@ class DecisionJournal:
                         ts=number(row.get('ts'))
                         if ts is not None and start-1200<=ts<=end:
                             observations[ts]=row
+                            # Present lower:null distinguishes telemetry with unknown policy from archive-only points.
+                            actual[ts]['lower']=None
                             policy=row.get('comfort_policy') or {}
                             if all(number(policy.get(k)) is not None for k in ('target','lower','upper')):
                                 _,lo,hi,_=comfort_at(datetime.fromtimestamp(ts,ZoneInfo('Europe/Kyiv')),policy)
@@ -2673,7 +2687,8 @@ class DecisionJournal:
         for key,value in (stored or {}).items():
             if not isinstance(value,dict) or number(value.get('started_at')) is None:continue
             for point in value.get('actual') or []:
-                observe(point.get('ts'),point.get('temperature'),point.get('temperature') is not None)
+                if number(point.get('ts')) not in observations:
+                    observe(point.get('ts'),point.get('temperature'),point.get('temperature') is not None)
             if value.get('forecast'):
                 cycles[key]={k:value.get(k) for k in ('cycle_id','started_at','start_known','reference_at','reference_kind','physical_started_at')}
                 cycles[key]['forecast']=frozen(value['forecast'])
