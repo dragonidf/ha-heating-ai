@@ -27,7 +27,7 @@ def policy(settings):
             'outage_mode':(settings.get('outage_schedule') or {}).get('mode'),
             'runtime_supply_override':(settings.get('outage_schedule') or {}).get('runtime_supply_override'),
             'search_policy_version':SEARCH_POLICY_VERSION,
-            **({'night_priority_policy':2} if settings.get('strategy')=='Переважно вночі' else {})}
+            **({'night_priority_policy':3} if settings.get('strategy')=='Переважно вночі' else {})}
 
 
 def approved_extensions(settings, proposal):
@@ -373,6 +373,90 @@ def night_gap_variants(runs, left, right, outages):
         yield (*runs, (a,b))
 
 
+def _night_exchanges(runs, left, right, following, outages):
+    """Trade the earliest rescues for the latest available stored heat.
+
+    Durations are search probes, not an assumed heat conversion. A warmer
+    floor changes both the loss rate and the time to reach the room.
+    """
+    day = [(max(a,right),min(b,following)) for a,b in runs if a<following and b>right]
+    gaps = full_night_variant((),left,right,[*outages,*[dict(start=a,end=b) for a,b in runs]])
+    if not day or not gaps:
+        return
+    duration = sum(b-a for a,b in day)
+    for fraction,ratios in ((1.,(2/3,.9,1.,5/6,7/6)),(.75,(.9,2/3,1.)),
+                            (.5,(.9,2/3)),(.25,(.9,2/3))):
+        remaining = max(300,round(duration*fraction/300)*300) if fraction<1 else duration
+        cuts = []
+        for a,b in day:
+            if remaining<1:
+                break
+            end = min(b,a+remaining)
+            # Leave a usable remainder, or remove the entire run.
+            if b-end<600:
+                end=b
+            cuts.append((a,end))
+            remaining -= end-a
+        trimmed = _interval_difference(runs,cuts)
+        removed = sum(b-a for a,b in cuts)
+        for ratio in ratios:
+            need = max(300,round(removed*ratio/300)*300)
+            extra = []
+            for a,b in reversed(gaps):
+                if need<=0:
+                    break
+                begin = max(a,b-need)
+                if a<begin<a+900 and any(y==a for _,y in runs):
+                    begin = a+900
+                if begin<b:
+                    extra.append((begin,b))
+                    need -= b-begin
+            if extra:
+                yield (*trimmed,*extra)
+
+
+def _night_use(now, plan, settings):
+    """Full-horizon rescue kWh and tariff cost, not the 24h display totals."""
+    reserve = plan['morning_reserve']
+    right,following = reserve['cycle_end'],reserve['next_allowed_heat_at']
+    night_price = number(settings.get('night_price')) or .5
+    day_price = number(settings.get('day_price')) or 1.
+    rescue = cost = 0.
+    for row in plan['_calculation_curve']:
+        for segment in row['heat_segments']:
+            a,b = segment['start'],segment['end']
+            kwh = segment['kwh']
+            rescue += kwh*max(0.,min(b,following)-max(a,right))/(b-a)
+            when = datetime.fromtimestamp(a,now.tzinfo)
+            cost += kwh*(night_price if in_window(when,'23:00','07:00') else day_price)
+    return round(rescue,6),round(cost,6)
+
+
+def _better_exchange(now, settings, current, candidate):
+    old,new = current['morning_reserve'],candidate['morning_reserve']
+    before,after = old['comfort_deficit'],new['comfort_deficit']
+    if (old['assessment_until']!=new['assessment_until']
+            or new['minimum_unmet_minutes']>old['minimum_unmet_minutes']
+            or new['deficit_degree_hours']>old['deficit_degree_hours']
+            or after['deficit_degree_hours']>before['deficit_degree_hours']
+            or after['comfort_minutes']<before['comfort_minutes']
+            or after['minimum_before_next_heat']<before['minimum_before_next_heat']
+            or after['day_max_shortfall']>before['day_max_shortfall']
+            or after['day_deficit_minutes']>before['day_deficit_minutes']
+            or after['night_deficit_degree_hours']>before['night_deficit_degree_hours']
+            or after['day_deficit_degree_hours']>before['day_deficit_degree_hours']):
+        return False
+    new_use,old_use = _night_use(now,candidate,settings),_night_use(now,current,settings)
+    if new_use[0]>=old_use[0] or new_use[1]>old_use[1]:
+        return False
+    # Do not pay for a better night with worse daytime comfort, or mask a
+    # shortfall after 23:00 with an improvement earlier in the same day.
+    def deficits(plan):
+        return night_period_deficits(now,plan,settings,old['cycle_start'],old['cycle_end'],
+                                     old['assessment_until'],following=old['next_allowed_heat_at'])
+    return all(a<=b+1e-8 for a,b in zip(deficits(candidate),deficits(current)))
+
+
 def refine_night_plan(now, room, floor, outside, fire, model, weather, settings, power_kw, baseline,
                       *, forecast_context=None):
     """Bounded search on the same physical forecast and confirmed execution rules."""
@@ -380,7 +464,9 @@ def refine_night_plan(now, room, floor, outside, fire, model, weather, settings,
     before = reserve.get('comfort_deficit') or {}
     until = reserve.get('assessment_until')
     start = now.timestamp()
-    if (not until or before.get('deficit_degree_hours',0.) <= .01
+    prefer = settings.get('strategy')=='Переважно вночі'
+    additive = before.get('deficit_degree_hours',0.) > .01
+    if (not until or not (additive or prefer)
             or not settings.get('split_comfort') or 'night_target' not in settings
             or ((settings.get('actuator') or {}).get('safety_stop') and
                 (settings.get('actuator') or {}).get('safety_stop_reason') not in
@@ -391,6 +477,11 @@ def refine_night_plan(now, room, floor, outside, fire, model, weather, settings,
         return baseline
     runs = heat_runs(s for row in baseline.get('_calculation_curve',baseline['curve'])
                      for s in row['heat_segments'])
+    following = reserve.get('next_allowed_heat_at')
+    exchange = (prefer and following and any(b>right and a<following for a,b in runs)
+                and not provisional_auto(settings.get('modulation_profile') or {}))
+    if not (additive or exchange):
+        return baseline
     budget = settings.get('cycle_energy_budget')
     extensions = baseline.get('approved_window_extensions') or []
     forecast_context = forecast_context or ForecastContext(now,weather,outside,model,settings)
@@ -400,28 +491,23 @@ def refine_night_plan(now, room, floor, outside, fire, model, weather, settings,
     best, best_runs, best_metrics = baseline, runs, before
     schedule = availability(settings.get('outage_schedule') or {}, start, right)
     outages = schedule.get('outages', []) if schedule.get('valid') else []
-    full = full_night_variant(runs,left,right,outages)
-    # Try all available night time, then entire remaining usable gaps.
-    # Keep the original wall-clock budget; do not widen the expensive beam.
-    for step, limit in ((0,1),(-1,4),(900,16),(300,8)):
+    # Share the original time and replay budgets. If today's deficit is
+    # entirely before this night, adding heat alone cannot affect it.
+    stages = [(0,1),(-1,4),(900,16),(300,8)]
+    if exchange:
+        future = night_period_deficits(now,baseline,settings,left,right,until)[1:]
+        stages = ([(0,1),(-1,4),(900,8),(300,4)] if additive and any(future) else []) + [(-2,12)]
+    expired = shifted = False
+    for step, limit in stages:
         changed = 0
-        variants = ((full,) if step == 0 else
+        variants = (_night_exchanges(best_runs,left,right,following,outages) if step==-2 else
+                    (full_night_variant(best_runs,left,right,outages),) if step == 0 else
                     night_gap_variants(best_runs,left,right,outages) if step == -1 else
                     night_variants(best_runs,left,right,step))
         for variant in variants:
             if monotonic() >= deadline:
-                # Do not discard an already fully validated improvement just
-                # because the bounded search has exhausted its time budget.
-                result = dict(baseline,local_search_status='timeout' if best is baseline else 'improved',
-                              local_alternatives_evaluated=checked)
-                if best is not baseline:
-                    result.update(best,outage_shifted=baseline.get('outage_shifted',False),
-                                  outage_preheat=baseline.get('outage_preheat',False))
-                    result['local_deficit_reduction_degree_hours'] = round(
-                        before['deficit_degree_hours']-best_metrics['deficit_degree_hours'],5)
-                else:
-                    result['morning_reserve'] = dict(reserve)
-                return apply_search_diagnostics(now,settings,result)
+                expired = True
+                break
             proposal = heat_runs(dict(start=a,end=b) for a,b in variant)
             if proposal in seen:
                 continue
@@ -444,11 +530,22 @@ def refine_night_plan(now, room, floor, outside, fire, model, weather, settings,
                 metrics = candidate_reserve['comfort_deficit']
                 simulated = [s for row in candidate['_calculation_curve'] for s in row['heat_segments']]
                 retained = heat_runs(simulated)==proposal
-                if budget:
+                if budget and step==-2:
+                    used = sum(s['kwh']*max(0.,min(s['end'],budget['end'])
+                                           -max(s['start'],budget['start']))/(s['end']-s['start'])
+                               for s in simulated)
+                    retained = retained and used<=budget['remaining_kwh']+1e-8
+                elif budget:
                     used = sum(s['power_kw']*max(0.,min(s['end'],budget['end'])
                                                -max(s['start'],budget['start']))/3600 for s in simulated)
                     retained = retained and used<=budget['remaining_kwh']+.001
-                if (retained and candidate_reserve['minimum_unmet_minutes']<=reserve['minimum_unmet_minutes']
+                if step==-2:
+                    if retained and _better_exchange(now,settings,best,candidate):
+                        best,best_runs,best_metrics = candidate,proposal,metrics
+                        shifted = True
+                        if not any(a<following and b>right for a,b in proposal):
+                            break
+                elif (retained and candidate_reserve['minimum_unmet_minutes']<=reserve['minimum_unmet_minutes']
                         and metrics['deficit_degree_hours'] < best_metrics['deficit_degree_hours']-.01
                         and metrics['day_deficit_degree_hours'] <= before['day_deficit_degree_hours']+.001
                         and metrics['night_deficit_degree_hours'] <= before['night_deficit_degree_hours']+.001
@@ -456,11 +553,17 @@ def refine_night_plan(now, room, floor, outside, fire, model, weather, settings,
                         and metrics['day_max_shortfall'] <= before['day_max_shortfall']+.001
                         and metrics['minimum_before_next_heat'] >= before['minimum_before_next_heat']-.001):
                     best,best_runs,best_metrics = candidate,proposal,metrics
-            if changed>=limit or best_metrics['deficit_degree_hours']<=.001:
+            if changed>=limit or (step!=-2 and best_metrics['deficit_degree_hours']<=.001):
                 break
-    status = 'no_improvement' if best is baseline else 'improved'
+        if expired:
+            break
+    status = ('timeout' if expired else 'no_improvement') if best is baseline else (
+        'shifted' if shifted and best_metrics['deficit_degree_hours']==before['deficit_degree_hours'] else 'improved')
     result = dict(baseline,local_search_status=status,local_alternatives_evaluated=checked)
     if best is not baseline:
+        if shifted:
+            best['morning_reserve']['no_morning_counterfactual'] = reserve.get('no_morning_counterfactual')
+            best['split_reason'] = 'Нічний нагрів замінює частину денного без погіршення комфорту'
         result.update(best, outage_shifted=baseline.get('outage_shifted',False),
                       outage_preheat=baseline.get('outage_preheat',False))
         result['local_deficit_reduction_degree_hours'] = round(
@@ -684,14 +787,17 @@ def attach_auto_opportunity(now,room,floor,outside,fire,model,weather,settings,p
     return result
 
 
-def night_period_deficits(now,forecast,settings,left,right,until):
-    """Integrate the same replay trajectory against the three local periods."""
-    totals=[0.,0.,0.]
+def night_period_deficits(now,forecast,settings,left,right,until,*,following=None):
+    """Integrate by local period, optionally separating the next night."""
     previous=now.timestamp()
+    periods=[(previous,left),(left,right),(right,until)]
+    if following is not None and following<until:
+        periods[2:]=[(right,following),(following,until)]
+    totals=[0.]*len(periods)
     for row in forecast['_calculation_curve']:
         for point in row['_fine']:
             stop=min(point['ts'],until)
-            for period,(a,b) in enumerate(((previous,left),(left,right),(right,until))):
+            for period,(a,b) in enumerate(periods):
                 begin,end=max(a,previous),min(b,stop)
                 if end>begin:
                     when=datetime.fromtimestamp((begin+end)/2,now.tzinfo)
@@ -903,6 +1009,22 @@ def equivalent_night_plan(current, candidate, stamp):
         for (a,b),(c,d) in zip(old,new)))
 
 
+def _stable_exchange(now, settings, current, alternative):
+    """At equal deficit only replace a day tail, never move commitments."""
+    if alternative.get('local_search_status') not in ('shifted','improved'):
+        return False
+    reserve=current['morning_reserve']
+    left,right,following=reserve['cycle_start'],reserve['cycle_end'],reserve['next_allowed_heat_at']
+    old,new=(heat_runs(s for row in p['_calculation_curve'] for s in row['heat_segments'])
+             for p in (current,alternative))
+    added,removed=_interval_difference(new,old),_interval_difference(old,new)
+    if (not added or not removed or any(a<left or b>right for a,b in added)
+            or any(a<right or b>following for a,b in removed)
+            or (old and old[0][0]<=now.timestamp() and old[0]!=new[0])):
+        return False
+    return _better_exchange(now,settings,current,alternative)
+
+
 def stable_plan(now, room, floor, outside, fire, model, weather, settings, power_kw=9., previous=None,
                 *, include_auto_opportunity=True):
     settings=night_priority_settings(settings)
@@ -983,11 +1105,17 @@ def stable_plan(now, room, floor, outside, fire, model, weather, settings, power
                 if settings.get('split_comfort') and 'night_target' in settings and reserve.get('deficit_degree_hours',0)>.00001 and not checked:
                     alternative=search()
                     other=(alternative or {}).get('morning_reserve',{}).get('deficit_degree_hours',0)
-                    if (alternative is not None and other<reserve['deficit_degree_hours']-.00001
+                    if (alternative is not None
+                            and (other<reserve['deficit_degree_hours']-.00001
+                                 or prefer_night and _stable_exchange(now,settings,result,alternative))
                             and not (prefer_night and equivalent_night_plan(result,alternative,now.timestamp()))):
                         improved=alternative
                     elif alternative is not None:
-                        result.update({k:alternative.get(k) for k in (*SEARCH_FIELDS,'candidate_rejections')})
+                        fields=(*SEARCH_FIELDS,'candidate_rejections')
+                        if prefer_night and alternative.get('local_search_status')=='shifted':
+                            # A rejected alternative did not shift the retained plan.
+                            fields=tuple(k for k in fields if not k.startswith('local_'))
+                        result.update({k:alternative.get(k) for k in fields})
                         previous=dict(previous,search_check_key=key,
                             search={k:result.get(k) for k in (*SEARCH_FIELDS,'candidate_rejections')})
                 apply_search_diagnostics(now,settings,result)

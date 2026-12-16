@@ -623,6 +623,7 @@ def apply_search_diagnostics(now,settings,result):
     if reserve['deficit_degree_hours']>.00001:
         checked='виконаний' if result.get('expanded_search_performed') else 'не виконаний'
         local = {'improved':'локальний пошук скоротив дефіцит',
+                 'shifted':'частину денного нагріву перенесено на ніч',
                  'no_improvement':'локальний пошук не знайшов кращого безпечного плану',
                  'timeout':'локальний пошук вичерпав ліміт часу',
                  'failed':'помилка локального пошуку'}.get(result.get('local_search_status'))
