@@ -627,6 +627,9 @@ def apply_search_diagnostics(now,settings,result):
                  'no_improvement':'локальний пошук не знайшов кращого безпечного плану',
                  'timeout':'локальний пошук вичерпав ліміт часу',
                  'failed':'помилка локального пошуку'}.get(result.get('local_search_status'))
+        rejected = (result.get('candidate_rejections') or {}).get('fireplace_upper')
+        if rejected and result.get('local_search_status')=='no_improvement':
+            local += f'; через ризик перегріву від каміна відхилено варіантів: {rejected}'
         reserve['impossibility_reason']=', '.join(filter(None,(
             'Знайдений план має дефіцит; розширений пошук '+checked,
             local,'фізичну неможливість не доведено')))

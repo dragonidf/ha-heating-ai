@@ -84,6 +84,29 @@ class LongForecastFixTests(unittest.TestCase):
             self.assertEqual(decoded,items);results.append(pages)
         self.assertLess(results[1],results[0]/2)
 
+    def test_comfort_band_matches_local_wake_time_even_across_dst(self):
+        from datetime import datetime
+        from zoneinfo import ZoneInfo
+        tz=ZoneInfo('Europe/Kyiv')
+        settings=dict(target=21.2,lower=20.7,upper=22.2,sleep_start='23:00',sleep_end='06:30',
+                      night_lower=20.3,night_target=20.8,night_upper=21.7)
+        for month,day in [(1,3),(3,28),(10,24)]:
+            now=datetime(2026,month,day,18,32,tzinfo=tz)
+            rows=[dict(ts=now.timestamp()+n*1800,temperature=20.6) for n in range(1,49)]
+            result=forecast_outlook_for_panel(dict(curve=rows,plan_id='current'),now,settings)
+            self.assertEqual((result['created_at'],result['plan_id']),(now.isoformat(),'current'))
+            self.assertEqual(result['comfort_bands'][:2],[
+                [now.replace(hour=23,minute=0).timestamp(),20.7,22.2],
+                [(now+timedelta(days=1)).replace(hour=6,minute=30).timestamp(),20.3,21.7]])
+            self.assertEqual(len(result['curve']),48)
+            self.assertGreaterEqual(result['comfort_bands'][-1][0],now.timestamp()+48*3600)
+            if month in (3,10):
+                for key in ('sleep_start','sleep_end'):
+                    ambiguous={**settings,key:'03:30'}
+                    fallback=forecast_outlook_for_panel(dict(curve=rows),now,ambiguous)
+                    self.assertEqual(fallback['comfort_bands'],[])
+                    self.assertEqual(len(fallback['curve']),48)
+
     def test_extended_outlook_uses_existing_curve_and_fits_recorder(self):
         fixture=accountability.FrozenTemperatureTests();fixture.setUp();start=fixture.at.timestamp()
         settings=dict(target=21.5,lower=21.,upper=22.)

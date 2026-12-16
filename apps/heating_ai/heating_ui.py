@@ -8,8 +8,8 @@ from pathlib import Path
 from heating_ui_assets import DIGEST, SOURCE, VERSION
 from heating_model import BOUNDS, DEFAULT_MODEL, number
 from heating_fallback import validate_inlet_config
-from datetime import datetime
-from heating_model import comfort_at
+from datetime import datetime, timedelta
+from heating_model import comfort_at, local_boundary
 
 
 def forecast_for_panel(forecast):
@@ -37,6 +37,24 @@ def forecast_for_panel(forecast):
                 energy=display.get('energy'),minimum=display.get('minimum'),intended_night_heat=intent is not None)
 
 
+def _comfort_bands(now,settings,finish):
+    """Display-only [end, lower, upper] runs in the forecast's own local time."""
+    if 'night_target' not in settings:
+        return []
+    cuts={finish}
+    for day in range((datetime.fromtimestamp(finish,now.tzinfo).date()-now.date()).days+1):
+        for value in (settings.get('sleep_start','23:00'),settings.get('sleep_end','07:00')):
+            boundary=local_boundary(now.date()+timedelta(days=day),value,now.tzinfo)
+            ts=boundary.timestamp()
+            # A skipped or repeated wall time cannot be shown as one exact cut.
+            if boundary.strftime('%H:%M')!=value[:5] or boundary.replace(fold=1).timestamp()!=ts:
+                return []
+            if now.timestamp()<ts<finish:
+                cuts.add(ts)
+    return [[ts,*comfort_at(datetime.fromtimestamp(ts-.001,now.tzinfo),settings)[1:3]]
+            for ts in sorted(cuts)]
+
+
 def forecast_outlook_for_panel(forecast,now,settings):
     """Expose already computed lookahead; no extra search or invented sessions."""
     intent=forecast.get('intended_night_plan')
@@ -49,7 +67,8 @@ def forecast_outlook_for_panel(forecast,now,settings):
     sessions=forecast_for_panel(dict(heat_segments=segments))['heat_segments']
     finish=points[-1][0] if points else now.timestamp()
     weather_until=number(forecast.get('weather_known_until'))
-    return dict(curve=points,heat_segments=[[s['start'],s['end'],1 if s.get('conditional') in (True,'true','on') else 0,*([1] if s.get('adaptive_auto') else [])] for s in sessions],
+    return dict(comfort_bands=_comfort_bands(now,settings,max(finish,now.timestamp()+48*3600)),
+        curve=points,heat_segments=[[s['start'],s['end'],1 if s.get('conditional') in (True,'true','on') else 0,*([1] if s.get('adaptive_auto') else [])] for s in sessions],
         weather_complete=weather_until is not None and weather_until>=finish-3600,
         weather_missing_minutes=round(max(0.,finish-weather_until)/60,1) if weather_until is not None else None,
         planned_kwh=round(sum(r.get('kwh',0.) for r in rows),3),

@@ -1079,3 +1079,31 @@ test('learning details use only scoped solar reasons, real progress and bounded 
   solar.eligible_windows=null;
   assert.doesNotMatch(p.learningReport(),/Придатних відрізків для оцінки сонця: 0/);
 });
+
+test('forecast comfort band follows the exact same-plan wake time, not the preceding sample',()=>{
+  const p=Object.create(HeatingAIPanel.prototype),start=Date.parse('2026-01-03T06:02:00+02:00')/1000;
+  p.clientWidth=780;p.shadowRoot={querySelector:()=>null};p.time=()=>'';p.timelineCursor=null;
+  const main={created_at:new Date(start*1000).toISOString(),plan_id:'active',horizon_hours:1,
+    curve:[{ts:start+1800,temperature:20.5,lower:20.7,upper:22.2},
+           {ts:start+3600,temperature:20.8,lower:20.7,upper:22.2}]};
+  const outlook={created_at:main.created_at,plan_id:main.plan_id,
+    comfort_bands:[[start+1680,20.3,21.7],[start+36000,20.7,22.2]]};
+  p.attrs=k=>k==='forecast'?main:{};
+  p._hass={states:{'sensor.heating_forecast_outlook':{attributes:outlook}}};
+  const widths=()=>Array.from(p.forecastChart().matchAll(/<rect [^>]*width="([^"]+)"[^>]*fill="var\(--comfort-band\)"/g),m=>Number(m[1]));
+  const span=widths().reduce((a,b)=>a+b,0);
+  assert.ok(span>0);
+  assert.ok(Math.abs(widths()[0]/span-28/60)<1e-8);
+  for(const patch of [{created_at:'stale'},{plan_id:'other'},{comfort_bands:null},{comfort_bands:[[null,20,22]]}]){
+    p._hass.states['sensor.heating_forecast_outlook'].attributes={...outlook,...patch};
+    assert.ok(Math.abs(widths()[0]/span-.5)<1e-8);
+  }
+  p.forecastHours=48;
+  const tail={status:'conditional',horizon_hours:48,curve:[...main.curve,
+    {ts:start+172800,temperature:20.6,lower:20.7,upper:22.2}]};
+  p._hass.states['sensor.heating_forecast_outlook'].attributes={...outlook,advisory_48h:tail,
+    comfort_bands:[outlook.comfort_bands[0],[start+172800,20.7,22.2]]};
+  assert.ok(Math.abs(widths()[0]/span-1680/172800)<1e-8);
+  tail.curve.at(-1).ts+=60;
+  assert.ok(Math.abs(widths()[0]/span-1800/172800)<1e-8);
+});
