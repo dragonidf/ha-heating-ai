@@ -26,15 +26,15 @@ def availability(data, start, finish):
 
 
 
-def operational_schedule(published, stamp, grid_on_since=None, guard_seconds=600, confirmation_seconds=900):
+def operational_schedule(published, stamp, grid_on_since=None, guard_seconds=900, confirmation_seconds=900):
     """Runtime-only forecast mask. Never mutate the published Svitlo schedule.
 
-    End heat 10 minutes before every published interruption. Within a
-    published OFF period, expose the remaining interval only after BOTH:
-    15 minutes from its scheduled start and 15 minutes of continuously
-    confirmed physical grid. Loss/unknown grid immediately revokes the
-    exception. The renewed supply is a conditional forecast, never proof
-    of future availability.
+    End automatic heat 15 minutes before every published interruption.
+    After 15 minutes from its scheduled start, expose the remaining OFF
+    period when physical grid is confirmed on. Actual loss/unknown grid
+    immediately revokes the exception. No second schedule-specific wait
+    follows a late restoration; real equipment recovery guards still apply.
+    Renewed supply is a conditional forecast, not future availability.
     """
     if not published.get('valid') or published.get('mode')!='scheduled':
         return dict(published, runtime_supply_override=None, published_outages=list(published.get('outages', [])))
@@ -43,7 +43,7 @@ def operational_schedule(published, stamp, grid_on_since=None, guard_seconds=600
     for slot in published.get('outages', []):
         begin,end=slot['start'],slot['end']
         protected_begin=begin-guard_seconds
-        eligible_at=(max(begin+confirmation_seconds,grid_on_since+confirmation_seconds)
+        eligible_at=(max(begin+confirmation_seconds,grid_on_since)
                      if grid_on_since is not None else None)
         if (begin<=stamp<end and eligible_at is not None and stamp>=eligible_at):
             # Keep the original past/protected interval masked; permit only

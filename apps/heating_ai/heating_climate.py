@@ -1768,8 +1768,8 @@ class HeatingClimate(HeatingRecovery,Hass):
                                          control_reserve=(reserve_active or getattr(self,'power_source','') in ('fallback_inlet_stage','fallback_group_balance')) and power>=500 and
                                          (self.memory.get('command_diagnostic') or {}).get('status')=='confirmed'))
         # The source calendar stays untouched. Runtime supply can temporarily
-        # free the *current* published OFF period after two 15-minute checks;
-        # future published outages and their pre-stop margins remain binding.
+        # free the *current* published OFF period after its 15-minute post-start
+        # guard if physical grid is on; future outages and their margins remain binding.
         operational=self.outage_execution_schedule(outage_data,grid,now.timestamp())
         runtime_override=operational.get('runtime_supply_override')
         runtime_key=(runtime_override['published_start'],runtime_override['start']) if runtime_override else None
@@ -1998,6 +1998,9 @@ class HeatingClimate(HeatingRecovery,Hass):
                                                 upper_rows=upper_rows)
         manual_requested=bool(getattr(self,'manual_extra_demand',lambda *_:False)(
             now.timestamp(),grid,outage_now,room,upper,coast_overheat,permitted))
+        # An accepted explicit energy session bypasses the schedule, not the
+        # other vetoes. Keep outage_now for the ordinary automatic plan.
+        outage_blocks_demand=outage_now and not manual_requested
         manual_ending=bool(getattr(self,'_manual_energy_ending',False)
                            and self.memory.get('manual_energy',{}).get('origin_was_idle'))
         safety_stop=(grid!='on' or not permitted or self.raw('mode')!='Автоматичне керування' or
@@ -2055,7 +2058,7 @@ class HeatingClimate(HeatingRecovery,Hass):
                 self.next_compute=0
             if adaptive or once or committed_heat:
                 demand=True
-            if outage_now or (room is not None and room>=upper) or coast_overheat and not once:
+            if outage_blocks_demand or (room is not None and room>=upper) or coast_overheat and not once:
                 demand=False
             action=decide(self.raw("mode"),self.raw("armed")=="on",bool(self.cfg.get("allow_actuation",False)),
                           room,probe_ok,grid,self.raw("thermostat") not in ("unknown","unavailable",None),
@@ -2067,17 +2070,19 @@ class HeatingClimate(HeatingRecovery,Hass):
                     adaptive_night_opportunity=adaptive,adaptive_night_offer=offer if adaptive else None,
                     reason='Немає мережі' if grid=='off' else 'Стан мережі не підтверджено' if grid=='unknown' else
                         'Досягнуто верхню межу' if room is not None and room>=upper else
-                        'Планове відключення' if outage_now else
+                        'Планове відключення' if outage_blocks_demand else
+                        'Додатковий нагрів' if manual_requested and demand and action=='heat' else
                         'Адаптивний нагрів AUTO у нічному вікні' if adaptive else self.decision_context.get('reason'),
                     measurements=dict(room=room,raw_return=probe,estimated_floor=floor,outside=outside,fire=fire),
                     inhibitions=[key for key,value in dict(grid=grid!='on',upper=room is not None and room>=upper,
-                        outage=outage_now,manual=not permitted or self.raw('mode')!='Автоматичне керування').items() if value])
+                        outage=outage_blocks_demand,manual=not permitted or self.raw('mode')!='Автоматичне керування').items() if value])
             self.decision_event('tick_change',action=action)
             reason=('Немає мережі' if grid=='off' else 'Стан мережі не підтверджено' if grid=='unknown' else
                     'Спостереження · автоматичні команди вимкнені' if action=='observe' else
                     'Досягнуто верхню межу' if room is not None and room>=upper else
-                    'Планове відключення' if outage_now else
+                    'Планове відключення' if outage_blocks_demand else
                     'Недостатньо актуальних вимірювань' if not quality else
+                    'Додатковий нагрів' if manual_requested and demand and action=='heat' else
                     'Адаптивний нагрів AUTO у нічному вікні' if adaptive and demand else
                     'Мінімальний сеанс — утримуємо 10 хв' if committed_heat and demand else
                     'Заплановано нагрів' if demand else
@@ -2232,7 +2237,7 @@ class HeatingClimate(HeatingRecovery,Hass):
         if (peak is not None and room is not None and room>=lower and
                 (coast_overheat or peak>=target and not (planned_heat or adaptive) and not preheat and not morning_comfort and not manual_requested)):
             demand=False
-        if outage_now:
+        if outage_blocks_demand:
             demand=False
         if manual_ending and not planned_heat:committed_heat=False
         if committed_heat and not outage_now:
@@ -2244,7 +2249,8 @@ class HeatingClimate(HeatingRecovery,Hass):
         reason=("Немає мережі" if grid=="off" else "Стан мережі не підтверджено" if grid=="unknown" else
                 "Некоректні межі температури або часу" if not valid else
                 "Недостатньо актуальних вимірювань" if not quality else
-                "Планове відключення 3.1 — нагрів не планується" if outage_now else
+                "Планове відключення 3.1 — нагрів не планується" if outage_blocks_demand else
+                "Додатковий нагрів" if manual_requested and demand and action=="heat" else
                 "Адаптивний нагрів AUTO у нічному вікні" if adaptive and demand else
                 "Мінімальний сеанс — утримуємо 10 хв" if committed_heat and demand and not planned_heat else
                 "Завчасний нагрів перед відключенням 3.1" if demand and preheat else
@@ -2300,7 +2306,7 @@ class HeatingClimate(HeatingRecovery,Hass):
                               external_gain=((settings.get('environment') or {}).get('solar') or {}).get('observed_gain')),
             previous_reserve=(previous_reference or {}).get('morning_reserve'),
             inhibitions=[key for key,value in dict(grid=grid!='on',upper=room is not None and room>=upper,
-                inertia=coast_overheat,outage=outage_now,quality=not quality,settings=not valid,
+                inertia=coast_overheat,outage=outage_blocks_demand,quality=not quality,settings=not valid,
                 manual=not permitted or self.raw('mode')!='Автоматичне керування').items() if value])
         if snapshot is None:
             snapshot=self.remember_plan_inputs(now,room,floor,outside,fire,usable_weather,settings,forecast,previous_reference)

@@ -1251,9 +1251,8 @@ class NativeController(HeatingClimate):
         upper = self.active_upper()
         if room >= upper:
             raise ValueError(f"temperature_guard: Температура будинку {room:.2f} °C; верхня межа {upper:g} °C")
-        outage = self.outage_execution_schedule(grid="on")
-        if outage.get("valid") and blocked(time.time(), time.time()+15, outage["outages"]):
-            raise ValueError("scheduled_outage")
+        # An explicit measured-energy request overrides the schedule only.
+        # All real supply, voltage, KWS, temperature and authority checks above remain.
         value, reported_at, idle_since = self._manual_kws_snapshot()
         now = time.time()
         limit = manual_energy.watchdog_minutes(target, self.val("session_limit", 180))
@@ -1301,7 +1300,7 @@ class NativeController(HeatingClimate):
         if not session or session.get("status") != "active":
             self.manual_energy_demand = False
             return False
-        if (grid != "on" or outage or not permitted or self.raw("mode") != "Автоматичне керування"
+        if (grid != "on" or not permitted or self.raw("mode") != "Автоматичне керування"
                 or room is None or room >= upper or coast or self.memory.get("temporary_fallback")
                 or (self.command_ledger_status or {}).get("fenced", True)
                 or not self._on_loop(self.async_voltage_status)["voltage_qualified"]

@@ -782,6 +782,84 @@ class ProductionTests(unittest.IsolatedAsyncioTestCase):
                     app.stop_manual_energy()
                 self.assertEqual(app.memory["manual_energy"]["reason"], "user_stop")
 
+    async def test_explicit_manual_energy_session_can_start_and_continue_during_scheduled_guard(self):
+        with package(self.root / "package") as (component, _):
+            hass, app = self.controller(component)
+            app.model["validated"] = True
+            app.cfg.update(power_accounting_method="kws", session_limit="180")
+            stamp=10000.
+            with patch.object(app, "async_kws_status", return_value={"ready": True}), \
+                 patch.object(app, "async_voltage_status", return_value={"voltage_qualified": True}), \
+                 patch.object(app, "grid_state", return_value="on"), \
+                 patch.object(app, "source_temperature", return_value=(21, "Вітальня", 21, 21)), \
+                 patch.object(app, "val", return_value=180), \
+                 patch.object(app, "outage_execution_schedule", return_value={"valid": True, "outages":[
+                     {"start":stamp-600,"end":stamp+7200}]}), \
+                 patch.object(app, "active_upper", return_value=22), \
+                 patch.object(app, "save"), patch.object(app, "publish"):
+                app._manual_kws_snapshot=lambda:(100.,stamp,None)
+                with patch.object(component.time,"time",return_value=stamp):
+                    app.start_manual_energy(1)
+                session=app.memory["manual_energy"]
+                self.assertEqual(session["status"],"active")
+                app._manual_kws_snapshot=lambda:(100.01,stamp+15,None)
+                self.assertTrue(app.manual_extra_demand(stamp+15,"on",True,21.,22.,False,True))
+                self.assertEqual(session["status"],"active")
+                self.assertFalse(app.manual_extra_demand(stamp+30,"unknown",True,21.,22.,False,True))
+                self.assertEqual(session["reason"],"safety_stop")
+
+    async def test_open_schedule_override_does_not_bypass_real_kws_reset_stale_or_fault_guard(self):
+        with package(self.root / "package") as (component, _):
+            hass,app=self.controller(component)
+            app.model["validated"]=True
+            app.cfg.update(power_accounting_method="kws",session_limit="180")
+            app.read_outage_schedule=lambda:dict(valid=True,mode="scheduled",
+                outages=[dict(start=0,end=10000)],slots=[])
+            def sample(at, *, stale=False, fault=False):
+                for entity in app.args["voltage_entities"]:
+                    hass.rows[entity]=State(entity,230,at=at)
+                hass.rows["sensor.grid"]=State("sensor.grid","Наявна мережа",at=at)
+                for phase in "abc":
+                    entity="sensor.energy_meter_kotel_napruga_"+phase
+                    hass.rows[entity]=State(entity,230,at=990 if stale else at)
+                hass.rows["switch.energy_meter_kotel"]=State("switch.energy_meter_kotel","on",at=at)
+                hass.rows["sensor.energy_meter_kotel_status"]=State("sensor.energy_meter_kotel_status","on",at=at)
+                hass.rows["binary_sensor.energy_meter_kotel_problema"]=State(
+                    "binary_sensor.energy_meter_kotel_problema","on" if fault else "off",
+                    attributes={"fault_code":2 if fault else 0},at=990 if stale else at)
+            with patch.object(app,"source_temperature",return_value=(21,"Вітальня",21,21)), \
+                 patch.object(app,"active_upper",return_value=22), \
+                 patch.object(app,"val",return_value=180), \
+                 patch.object(app,"save"),patch.object(app,"publish"):
+                for at,stale,fault in ((1000,False,False),(1031,False,False),
+                                       (1151,True,False),(1166,False,True)):
+                    with self.subTest(at=at,stale=stale,fault=fault):
+                        sample(at,stale=stale,fault=fault)
+                        with patch.object(component.time,"time",return_value=at):
+                            self.assertEqual(app.grid_state(),"on")
+                            schedule=app.outage_execution_schedule(grid="on",stamp=at)
+                            self.assertIsNotNone(schedule["runtime_supply_override"])
+                            self.assertFalse(app.async_kws_status()["ready"])
+                            with self.assertRaisesRegex(ValueError,"safety_blocked"):
+                                app.start_manual_energy(1)
+                            self.assertNotEqual(app.memory.get("manual_energy",{}).get("status"),"active")
+                hass.services.async_call.assert_not_called()
+
+    async def test_active_manual_demand_continues_across_scheduled_guard_but_not_real_fault(self):
+        with package(self.root / "package") as (component, _):
+            _,app=self.controller(component)
+            stamp=10000.
+            session=component.manual_energy.start(6,100.,stamp,stamp,180)
+            app.memory["manual_energy"]=session
+            with patch.object(app,"async_kws_status",return_value={"ready":True}) as kws, \
+                 patch.object(app,"async_voltage_status",return_value={"voltage_qualified":True}), \
+                 patch.object(app,"save"),patch.object(app,"publish"):
+                app._manual_kws_snapshot=lambda:(100.01,stamp+15,None)
+                self.assertTrue(app.manual_extra_demand(stamp+15,"on",True,21.,22.,False,True))
+                kws.return_value={"ready":False}
+                self.assertFalse(app.manual_extra_demand(stamp+30,"on",True,21.,22.,False,True))
+                self.assertEqual(session["reason"],"safety_stop")
+
     async def test_manual_energy_native_completion_and_grid_cancellation(self):
         with package(self.root / "package") as (component, _):
             hass, app = self.controller(component)
