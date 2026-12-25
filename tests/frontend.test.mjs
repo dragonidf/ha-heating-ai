@@ -94,6 +94,18 @@ test('overview status separates controller heartbeat, grid blocking and actual h
   values.permitted='on';p.boilerActual=()=>({heating:true,power:6000});
   assert.equal(p.overviewStatus().label,'Опалення працює');
 });
+test('published schedule guard is automatic-only, with useful manual explanation and actual-grid priority',()=>{
+  const p=Object.create(HeatingAIPanel.prototype),values={heartbeat:new Date().toISOString(),alive:'on',mode:'Автоматичне керування',permitted:'on',manual_energy:'idle'};
+  const attrs={controller:{quality:true},diagnostics:{control_health:'healthy'},forecast:{created_at:new Date().toISOString(),heat_segments:[]},grid_status:{raw:'on'},outages:{heating_blocked_now:true}};
+  p.state=key=>values[key]??'off';p.attrs=key=>attrs[key]||{};p.boilerActual=()=>({heating:false,power:0});
+  p.controllerHealth=()=>({message:'',severity:'info',stale:false});
+  p.manualEnergyKwh=6;p.manualEnergyPending=false;p.manualEnergyMessage='';
+  assert.match(p.overviewStatus().reason,/автоматичн/i);
+  assert.match(p.overviewStatus().reason,/ручн/i);
+  assert.match(p.manualEnergyControls(),/data-manual-energy="start"(?![^>]*disabled)/);
+  attrs.grid_status.raw='off';
+  assert.equal(p.overviewStatus().label,'Немає електромережі');
+});
 test('overview translates KWS readiness without confusing recovered ledger history with an active failure',()=>{
   const p=Object.create(HeatingAIPanel.prototype),values={heartbeat:new Date().toISOString(),alive:'on',mode:'Автоматичне керування',permitted:'on'};
   const attrs={controller:{quality:true},diagnostics:{control_health:'healthy',control_error:null,reliability:{equipment:{ready:false,reason:'kws_reset_pending',reason_text:'KWS: очікування підтвердженого відновлення'},ledger_recovery:{state:'reconciliation_verified',at:Date.now()/1000}}},forecast:{created_at:new Date().toISOString(),heat_segments:[]},grid_status:{raw:'on'}};

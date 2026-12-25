@@ -201,10 +201,10 @@ class FinalDispatchGuardTests(unittest.TestCase):
                 self.assertEqual(app.memory['last_command'],'off')
                 self.assertLessEqual(app.attrs['temperature'],21)
 
-    def test_immediate_manual_start_respects_pre_outage_stop(self):
+    def test_immediate_manual_start_ignores_planned_pre_outage_stop_with_real_grid(self):
         app=self.app(23)
         stamp=app.at.timestamp()
-        # Scheduled outage starts in 10 minutes: existing hard cutoff applies.
+        # Scheduled outage starts soon, but an active, explicit manual request uses actual grid.
         app.read_outage_schedule=lambda:dict(valid=True,mode='scheduled',
             outages=[dict(start=stamp+600,end=stamp+7200)],slots=[])
         app.memory.update(last_command='off',command_at=stamp-30,
@@ -212,6 +212,36 @@ class FinalDispatchGuardTests(unittest.TestCase):
         app.manual_energy_demand=True
         app.decision_context=dict(forecast=dict(heat_segments=[]))
         app.attrs['temperature']=21
+        self.run_action(app,'heat')
+        self.assertEqual(app.memory['last_command'],'heat')
+        self.assertEqual(app.attrs['temperature'],25)
+
+    def test_scheduled_guard_still_blocks_auto_and_inactive_manual_flags(self):
+        for status in (None,'cancelled','completed'):
+            with self.subTest(status=status):
+                app=self.app(23)
+                stamp=app.at.timestamp()
+                app.read_outage_schedule=lambda:dict(valid=True,mode='scheduled',
+                    outages=[dict(start=stamp+600,end=stamp+7200)],slots=[])
+                app.memory.update(last_command='off',command_at=stamp-1000,
+                                  manual_energy=dict(status=status))
+                app.manual_energy_demand=bool(status)
+                app.decision_context=dict(forecast=dict(heat_segments=[dict(start=stamp,end=stamp+600)]))
+                app.attrs['temperature']=21
+                self.run_action(app,'heat')
+                self.assertEqual(app.memory['last_command'],'off')
+                self.assertLessEqual(app.attrs['temperature'],21)
+
+    def test_manual_completion_inside_schedule_guard_cannot_inherit_stale_planned_demand(self):
+        app=self.app(23)
+        stamp=app.at.timestamp()
+        app.read_outage_schedule=lambda:dict(valid=True,mode='scheduled',
+            outages=[dict(start=stamp+600,end=stamp+7200)],slots=[])
+        app.memory.update(last_command='heat',command_at=stamp-30,
+                          manual_energy=dict(status='completed'))
+        app.manual_energy_demand=False
+        app._manual_energy_ending=True
+        app.decision_context=dict(forecast=dict(heat_segments=[dict(start=stamp,end=stamp+600)]))
         self.run_action(app,'heat')
         self.assertEqual(app.memory['last_command'],'off')
         self.assertLessEqual(app.attrs['temperature'],21)
@@ -402,15 +432,17 @@ class ConfirmedSupplyDispatchTests(unittest.TestCase):
         self.run_action(app,'off')
         self.assertEqual(app.memory['last_command'],'off')
 
-    def test_short_real_return_cannot_bypass_outage(self):
-        app=self.app(0)
-        app.at=app.at.replace(minute=15)
-        begin=app.at.timestamp()-900
-        app.read_outage_schedule=lambda:self.published_blackout(app,begin,begin+10800)
-        app._actual_grid_on_since=app.at.timestamp()-600
-        app._actual_grid_observed_at=app.at.timestamp()-15
-        self.run_action(app,'heat')
-        self.assertEqual(app.memory['last_command'],'off')
+    def test_short_confirmed_real_return_can_heat_only_after_scheduled_guard(self):
+        for minute,second,expected in ((14,45,'off'),(15,0,'heat')):
+            with self.subTest(minute=minute,second=second):
+                app=self.app(0)
+                app.at=app.at.replace(minute=minute,second=second)
+                begin=app.at.replace(minute=0,second=0).timestamp()
+                app.read_outage_schedule=lambda:self.published_blackout(app,begin,begin+10800)
+                app._actual_grid_on_since=begin+300
+                app._actual_grid_observed_at=app.at.timestamp()-15
+                self.run_action(app,'heat')
+                self.assertEqual(app.memory['last_command'],expected)
 
 
 class HealthContractTests(unittest.TestCase):

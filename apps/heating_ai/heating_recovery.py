@@ -1651,7 +1651,9 @@ class HeatingRecovery:
         if action=='fallback' and (grid!='on' or scheduled_off):
             action='off'
         room=self.source_temperature()[0]
-        if action=='heat' and (scheduled_off or self.grid_state()!='on' or
+        manual_active=bool(getattr(self,'manual_energy_demand',False)
+                           and (self.memory.get('manual_energy') or {}).get('status')=='active')
+        if action=='heat' and ((scheduled_off and not manual_active) or self.grid_state()!='on' or
                               room is None or room>=self.active_upper()):
             action="off"
         context=getattr(self,'decision_context',None) or {}
@@ -1661,8 +1663,6 @@ class HeatingRecovery:
         adaptive_requested=not once and context.get('adaptive_night_opportunity') is True
         planned_now=any(s['start']<=time.time()<s['end']
                         for s in (plan_forecast or {}).get('heat_segments',[]))
-        manual_active=bool(getattr(self,'manual_energy_demand',False)
-                           and (self.memory.get('manual_energy') or {}).get('status')=='active')
         if (action=='heat' and not once and not manual_active and (planned_now or adaptive_requested)
                 and not self.planned_settings_current(context.get('settings') or {})):
             self.next_compute=0
@@ -1690,11 +1690,9 @@ class HeatingRecovery:
             scheduled_off or grid!='on' or room is None or room>=self.active_upper() or
             (getattr(self,'decision_context',None) or {}).get('coast_overheat',False) or
             (not once and outside_window and not committed)))
-        # Explicit energy requests skip only the planner's OFF-to-HEAT dwell.
-        # All prior vetoes and the native equipment gateway remain in force.
-        manual_start=(action=='heat' and last=='off' and
-                      getattr(self,'manual_energy_demand',False) and
-                      (self.memory.get('manual_energy') or {}).get('status')=='active')
+        # Explicit energy requests skip the schedule veto above and the
+        # planner's OFF-to-HEAT dwell; physical and equipment guards remain.
+        manual_start=action=='heat' and last=='off' and manual_active
         action=held_action(last,self.memory.get('command_at',0),time.time(),action,urgent or manual_start)
         current=self.val("thermostat",attribute="current_temperature")
         if action!="fallback" and (current is None or not 5<=current<=40 or

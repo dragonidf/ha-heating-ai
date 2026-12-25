@@ -437,10 +437,10 @@
       return {tone:'blocked',label:'Захист напруги',reason:guard.reason||c.reason||'Напруга не підтверджена'};
     if(c.control_state==='blocked'||this.state('controller')==='Нагрів заблоковано')
       return {tone:'blocked',label:'Нагрів заблоковано',reason:c.reason||'Причина уточнюється'};
-    if(isTrue(this.attrs('outages').heating_blocked_now))
-      return {tone:'blocked',label:'Планове відключення',reason:'Нагрів заблоковано чинним графіком і захисним інтервалом.'};
     if(numeric(this.state('temperature'))!==null&&numeric(c.upper_temperature)!==null&&Number(this.state('temperature'))>=Number(c.upper_temperature))
       return {tone:'blocked',label:'Верхня межа температури',reason:`Будинок ${fmt(this.state('temperature'))} °C; межа ${fmt(c.upper_temperature)} °C.`};
+    if(isTrue(this.attrs('outages').heating_blocked_now))
+      return {tone:'blocked',label:'Автоматичний нагрів призупинено',reason:'Автоматичний нагрів очікує завершення захисного інтервалу. Ручний нагрів доступний за підтвердженої мережі й чинних захистів.'};
     const next=mergeSegments(this.attrs('forecast').heat_segments).find(segment=>segment.end>now/1000);
     if(next)return {tone:'scheduled',label:'Очікує за планом',reason:`Наступний нагрів ${next.start<=now/1000?'починається зараз':this.time(next.start,true)}.`};
     return {tone:'normal',label:'Температура в межах комфорту',reason:health.message||'Найближчим часом нагрів не потрібен.'};

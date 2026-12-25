@@ -8,17 +8,21 @@ from heating_model import DEFAULT_MODEL
 
 
 class PlannedExecutionTests(unittest.TestCase):
-    def cycle(self, planned=True, room=21.5, peak=21.5, overheat=False, grid='on', once=False,weather_missing=42,outage_sequence=None,weather_age=None,missing_policy=None,measured_power=0,reserve_prior=None,probe_available=True,stored_floor=None,grid_sequence=None,real_planner=False,mode='Автоматичне керування',migration_margin=None,hour_errors=(),strategy='Тільки в дозволені години',monthly_budget=0,month_used=None):
+    def cycle(self, planned=True, room=21.5, peak=21.5, overheat=False, grid='on', once=False,weather_missing=42,outage_sequence=None,weather_age=None,missing_policy=None,measured_power=0,reserve_prior=None,probe_available=True,stored_floor=None,grid_sequence=None,real_planner=False,mode='Автоматичне керування',migration_margin=None,hour_errors=(),strategy='Тільки в дозволені години',monthly_budget=0,month_used=None,manual_requested=False,minute=5):
         app=HeatingClimate()
         self.created_app=app
         app.control_power_prior=reserve_prior
         app.control_power_bounds=dict(valid=reserve_prior is not None,unknown_components=['group1'],upper_w=6000.)
-        at=datetime(2026,10,14,0,5,tzinfo=ZoneInfo('Europe/Kiev'))
+        at=datetime(2026,10,14,0,minute,tzinfo=ZoneInfo('Europe/Kiev'))
         app.climate_tz=at.tzinfo
         app.now=lambda:at
         app.cfg=dict(allow_actuation=True,return_heartbeat=[],monthly_energy='monthly',night_target='night')
         if missing_policy:app.cfg['outage_missing_policy']=missing_policy
         app.memory=dict(modulation_profile=dict(bands=[],intervals=0,minutes=0))
+        if manual_requested:
+            app.memory['manual_energy']=dict(status='active')
+            app.manual_extra_demand=lambda *_:True
+            app.manual_energy_demand=True
         if migration_margin is not None:
             app.memory['house_loss_migration']={'upper_margin':migration_margin}
         app.memory['hour_errors']=list(hour_errors)
@@ -71,7 +75,7 @@ class PlannedExecutionTests(unittest.TestCase):
                 outage[0]=dict(state='No data' if phase=='normal' else 'Grid ON',attributes=dict(
                     region='kiivska-oblast',queue='3.1',updated=at.isoformat(),
                     now_status='nosched' if phase=='normal' else 'on',
-                    today_48half=[] if phase=='normal' else ['on']*48)) if phase else None
+                    today_48half=[] if phase=='normal' else ['off']*4+['on']*44 if phase=='off' else ['on']*48)) if phase else None
                 app.tick_inner()
             self.planner_calls=planner.call_count
             self.planner_settings=planner.call_args.args[7] if planner.call_args else None
@@ -132,6 +136,25 @@ class PlannedExecutionTests(unittest.TestCase):
                 self.assertEqual(self.outage_status['mode'],'normal')
                 self.assertIsNone(self.outage_status['warning'])
                 self.assertTrue(self.planner_settings['outage_schedule']['valid'])
+    def test_manual_request_passes_current_scheduled_guard_in_fresh_and_cached_cycles(self):
+        actions,status=self.cycle(planned=False,manual_requested=True,
+                                 outage_sequence=['off','off'])
+        self.assertEqual(self.planner_calls,1)
+        self.assertEqual(actions,['heat','heat'])
+        self.assertTrue(self.outage_status['heating_blocked_now'])  # automatic-only mask
+        self.assertNotIn('Планове відключення',status['reason'])
+
+    def test_automatic_demand_still_stops_in_scheduled_guard_in_fresh_and_cached_cycles(self):
+        actions,_=self.cycle(planned=True,outage_sequence=['off','off'])
+        self.assertEqual(self.planner_calls,1)
+        self.assertEqual(actions,['off','off'])
+
+    def test_automatic_plan_resumes_when_power_is_confirmed_after_guard(self):
+        actions,_=self.cycle(planned=True,outage_sequence=['off','off'],minute=15)
+        self.assertTrue(self.outage_status['scheduled_outage_now'])
+        self.assertFalse(self.outage_status['heating_blocked_now'])
+        self.assertEqual(actions,['heat','heat'])
+
     def test_mode_transitions_recompute_with_unchanged_payload_timestamp(self):
         self.cycle(outage_sequence=['normal','scheduled','normal'])
         self.assertEqual(self.planner_calls,3)
