@@ -1745,11 +1745,13 @@ class HeatingRecovery:
                 self.memory['temporary_fallback']=dict(reason=reason,cause='inputs' if faults else 'control',missing_inputs=faults,
                     entered_at=stamp,retry_at=self.next_compute if self.next_compute>stamp else stamp+300)
             fallback=self.memory['temporary_fallback']
+            incident=self.memory.get('control_incident') or {}
+            active_incident=incident if incident.get('active') else {}
             self.publish('sensor.heating_controller','Тимчасовий auto',friendly_name='Клімат — контролер',
                 reason=fallback['reason'],mode=self.raw('mode'),control_method='temporary_native_auto',
-                control_state='fallback',incident_id=(self.memory.get('control_incident') or {}).get('incident_id'),
+                control_state='fallback',incident_id=active_incident.get('incident_id'),
                 missing_inputs=fallback.get('missing_inputs'),
-                error=(self.memory.get('control_incident') or {}).get('signature'),
+                error=active_incident.get('signature'),
                 entered_at=fallback.get('entered_at'),last_attempt_at=fallback.get('last_attempt_at'),
                 execution_state=(self.memory.get('command_diagnostic') or {}).get('status','unconfirmed'),
                 proposed_action='Штатний auto · повторна спроба керування на наступному перерахунку',
@@ -1833,7 +1835,12 @@ class HeatingRecovery:
             if once and action=="heat":
                 self.memory.setdefault("once",{})["command_at"]=time.time()
             if action=="heat":
-                self.run_in(self.verify_boiler_response,180)
+                # A heat response timer belongs to this continuous HEAT
+                # episode, not an earlier request or every setpoint change.
+                self._boiler_response_token=uuid4().hex
+                self.run_in(self._verify_scheduled_boiler_response,180,heat_token=self._boiler_response_token)
+            else:
+                self._boiler_response_token=None
         self.memory.update(owned=not release,last_command=action)
         if not adaptive_only:
             self.memory.pop('adaptive_night_active',None)
@@ -1872,6 +1879,13 @@ class HeatingRecovery:
             self.memory.pop('notification',None)
             self.call_service('persistent_notification/dismiss',notification_id='heating_control_fault')
             self.save()
+
+    def _verify_scheduled_boiler_response(self,kwargs=None,**extra):
+        token={**(kwargs or {}),**extra}.get('heat_token')
+        if token is None or token!=getattr(self,'_boiler_response_token',None):
+            return
+        self._boiler_response_token=None
+        self.verify_boiler_response()
 
     def verify_boiler_response(self,kwargs=None,**extra):
         if (not self.memory.get("owned") or self.memory.get("last_command")!="heat" or

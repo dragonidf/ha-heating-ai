@@ -81,6 +81,123 @@ class FallbackRecoveryTests(unittest.TestCase):
         self.assertEqual(app.values['thermostat'],'heat')
         self.assertEqual(app.attrs['temperature'],21)
         self.assertNotIn('temporary_fallback',app.memory)
+    def test_fallback_does_not_republish_recovered_control_incident(self):
+        signature="TypeError: unsupported operand type(s) for -: 'NoneType' and 'float'"
+        for active in (False,True):
+            with self.subTest(active=active):
+                app=self.app(23)
+                app.memory.update(last_command='heat',control_incident=dict(
+                    active=active,incident_id='fixture-old-incident',signature=signature))
+                app.published={}
+                app.publish=lambda entity,state,**attrs:app.published.update({entity:dict(state=state,**attrs)})
+                with patch('heating_recovery.time.time',return_value=app.at.timestamp()):
+                    app.verify_boiler_response()
+                row=app.published['sensor.heating_controller']
+                self.assertEqual(row['state'],'Тимчасовий auto')
+                self.assertEqual(row['reason'],'Запит нагріву прийнято, але потужність не підтверджена')
+                self.assertEqual(row.get('error'),signature if active else None)
+                self.assertEqual(row.get('incident_id'),'fixture-old-incident' if active else None)
+                self.assertEqual(app.memory['control_incident']['signature'],signature)  # keep history
+
+    def arm_heat_watchdog(self):
+        app=self.app(23)
+        stamp=app.at.timestamp()
+        app.watchdogs=[]
+        app.run_in=lambda callback,delay,**kwargs:app.watchdogs.append((callback,kwargs)) if delay==180 else None
+        app.memory['manual_energy']=dict(status='active')
+        app.manual_energy_demand=True
+        app.attrs['temperature']=21
+        self.run_action(app,'heat',stamp)
+        self.assertEqual(app.memory['last_command'],'heat')
+        self.assertEqual(len(app.watchdogs),1)
+        return app,stamp
+
+    def invoke_heat_watchdog(self,watchdog,stamp):
+        callback,kwargs=watchdog
+        with patch('heating_recovery.time.time',return_value=stamp):
+            callback(kwargs)
+
+    def test_old_heat_watchdog_cannot_cancel_new_continuous_heat_episode(self):
+        from copy import deepcopy
+        app,stamp=self.arm_heat_watchdog()
+        old=app.watchdogs[0]
+        app.memory['manual_energy']['status']='cancelled'
+        app.manual_energy_demand=False
+        app._manual_energy_ending=True
+        self.run_action(app,'off',stamp+70)
+        self.assertEqual(app.memory['last_command'],'off')
+        app.memory['manual_energy']=dict(status='active')
+        app.manual_energy_demand=True
+        app._manual_energy_ending=False
+        self.run_action(app,'heat',stamp+159)
+        self.assertEqual(app.memory['last_command'],'heat')
+        self.assertEqual(len(app.watchdogs),2)
+        new=app.watchdogs[1]
+        app.calls.clear()
+        diag=deepcopy(app.memory.get('command_diagnostic'))
+        self.invoke_heat_watchdog(old,stamp+180)
+        self.assertEqual(app.memory['last_command'],'heat')
+        self.assertNotIn('temporary_fallback',app.memory)
+        self.assertEqual(app.memory.get('command_diagnostic'),diag)
+        self.assertEqual(app.calls,[])
+        self.invoke_heat_watchdog(new,stamp+159+180)
+        self.assertEqual(app.memory['last_command'],'fallback')
+        self.assertEqual(app.memory['temporary_fallback']['reason'],
+                         'Запит нагріву прийнято, але потужність не підтверджена')
+
+    def test_same_episode_setpoint_changes_do_not_invalidate_power_watchdog(self):
+        app,stamp=self.arm_heat_watchdog()
+        old=app.watchdogs[0]
+        generation=app.memory['command_generation']
+        app.attrs['current_temperature']=22.5
+        self.run_action(app,'heat',stamp+60)
+        self.assertGreater(app.memory['command_generation'],generation)
+        self.assertEqual(app.memory['command_at'],stamp)
+        self.assertEqual(len(app.watchdogs),1)
+        self.invoke_heat_watchdog(old,stamp+180)
+        self.assertEqual(app.memory['last_command'],'fallback')
+        self.assertIn('temporary_fallback',app.memory)
+
+    def test_own_heat_watchdog_keeps_confirmed_power_without_fallback(self):
+        app,stamp=self.arm_heat_watchdog()
+        app.val=lambda key,default=None,attribute=None:app.attrs.get(attribute,default) if key=='thermostat' else dict(upper=22.5,native_setpoint=26,power=6000).get(key,default)
+        app.calls.clear()
+        self.invoke_heat_watchdog(app.watchdogs[0],stamp+180)
+        self.assertEqual(app.memory['last_command'],'heat')
+        self.assertNotIn('temporary_fallback',app.memory)
+        self.assertTrue(app.memory['command_diagnostic']['boiler_confirmed'])
+        self.assertEqual(app.calls,[])
+
+    def test_duplicate_current_watchdog_delivery_is_consumed_once(self):
+        from copy import deepcopy
+        app,stamp=self.arm_heat_watchdog()
+        measured=[6000]
+        app.val=lambda key,default=None,attribute=None:app.attrs.get(attribute,default) if key=='thermostat' else dict(upper=22.5,native_setpoint=26,power=measured[0]).get(key,default)
+        app.calls.clear()
+        self.invoke_heat_watchdog(app.watchdogs[0],stamp+180)
+        self.assertTrue(app.memory['command_diagnostic']['boiler_confirmed'])
+        previous=deepcopy(app.memory['command_diagnostic'])
+        measured[0]=0
+        self.invoke_heat_watchdog(app.watchdogs[0],stamp+181)
+        self.assertEqual(app.memory['last_command'],'heat')
+        self.assertNotIn('temporary_fallback',app.memory)
+        self.assertEqual(app.memory['command_diagnostic'],previous)
+        self.assertEqual(app.calls,[])
+
+    def test_current_watchdog_does_not_act_when_grid_missing_or_disarmed(self):
+        from copy import deepcopy
+        for cause in ('off','unknown','disarmed'):
+            with self.subTest(cause=cause):
+                app,stamp=self.arm_heat_watchdog()
+                app.grid_state=lambda:'on' if cause=='disarmed' else cause
+                if cause=='disarmed':app.values['armed']='off'
+                previous=deepcopy(app.memory['command_diagnostic'])
+                app.calls.clear()
+                self.invoke_heat_watchdog(app.watchdogs[0],stamp+180)
+                self.assertNotIn('temporary_fallback',app.memory)
+                self.assertEqual(app.memory['command_diagnostic'],previous)
+                self.assertEqual(app.calls,[])
+
     def test_manual_disarm_and_observation_are_not_overridden(self):
         app=self.app();app.values['armed']='off'
         with patch('heating_climate.time.time',return_value=app.at.timestamp()):
