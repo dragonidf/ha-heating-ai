@@ -439,6 +439,8 @@
       return {tone:'blocked',label:'Нагрів заблоковано',reason:c.reason||'Причина уточнюється'};
     if(numeric(this.state('temperature'))!==null&&numeric(c.upper_temperature)!==null&&Number(this.state('temperature'))>=Number(c.upper_temperature))
       return {tone:'blocked',label:'Верхня межа температури',reason:`Будинок ${fmt(this.state('temperature'))} °C; межа ${fmt(c.upper_temperature)} °C.`};
+    if(health.fallback)
+      return {tone:'warning',label:'Тимчасове резервне керування',reason:health.message};
     if(isTrue(this.attrs('outages').heating_blocked_now))
       return {tone:'blocked',label:'Автоматичний нагрів призупинено',reason:'Автоматичний нагрів очікує завершення захисного інтервалу. Ручний нагрів доступний за підтвердженої мережі й чинних захистів.'};
     const next=mergeSegments(this.attrs('forecast').heat_segments).find(segment=>segment.end>now/1000);
@@ -1126,13 +1128,18 @@
   controllerHealthReason(c,d) {
     const missing=Array.isArray(c.missing_inputs)?c.missing_inputs:[];
     const labels={return:'датчик температури обратки',room:'кімнатний датчик температури',outdoor:'зовнішній датчик температури',power:'вимірювання потужності',grid:'підтвердження електромережі'};
+    const autoStatus=isTrue(c.auto_confirmed)?'Штатний AUTO підтверджено.':'Стан котла ще не підтверджено.';
     if(missing.length){
       const names=missing.map(key=>labels[key]||key).join(', ');
-      return {severity:'warning',message:`Увага: ${names} не передає свіжі дані. Автоматичні рішення Heating AI тимчасово призупинені; котел залишено у штатному AUTO. Перевірте датчик і його доступність у Home Assistant.`};
+      return {severity:'warning',message:`Увага: ${names} не передає свіжі дані. Автоматичні рішення Heating AI тимчасово призупинені. ${autoStatus} Перевірте датчик і його доступність у Home Assistant.`};
     }
-    const raw=String(c.error||d.control_error||c.reason||'');
+    const failed=c.control_state==='error'||d.control_health==='error';
+    const raw=String(c.error||d.control_error||(failed?c.reason:'')||'');
     if(/LedgerConflict|fenced/i.test(raw))return {severity:'error',message:'Безпечне керування тимчасово призупинено після помилки виконання. Котел залишено у безпечному режимі; контролер повторить перевірку автоматично.'};
     if(raw)return {severity:'error',message:`Помилка контролера: ${raw.replace(/^Помилка циклу:\\s*/i,'')}. Автоматичні команди тимчасово не надсилаються.`};
+    if(failed)return {severity:'error',message:'Помилка контролера: потрібна перевірка. Автоматичні команди тимчасово не надсилаються.'};
+    if(c.control_state==='fallback'||c.control_method==='temporary_native_auto'||d.control_health==='fallback')
+      return {severity:'warning',message:`Тимчасове резервне керування: ${c.reason||'Причина уточнюється'}. ${autoStatus}`};
     return {severity:'warning',message:''};
   }
   controllerHealth() {

@@ -106,6 +106,39 @@ test('published schedule guard is automatic-only, with useful manual explanation
   attrs.grid_status.raw='off';
   assert.equal(p.overviewStatus().label,'Немає електромережі');
 });
+test('fallback without an active runtime error explains unconfirmed power rather than inventing a controller exception',()=>{
+  const p=Object.create(HeatingAIPanel.prototype);
+  const actual='Запит нагріву прийнято, але потужність не підтверджена';
+  const old="TypeError: unsupported operand type(s) for -: 'NoneType' and 'float'";
+  let c={control_state:'fallback',control_method:'temporary_native_auto',reason:actual,error:null};
+  let d={control_health:'fallback',control_error:null};
+  let result=p.controllerHealthReason(c,d);
+  assert.equal(result.severity,'warning');
+  assert.match(result.message,/потужність не підтверджена/i);
+  assert.doesNotMatch(result.message,/Помилка контролера|TypeError/);
+  c={...c,error:old};
+  d={...d,control_error:old};
+  result=p.controllerHealthReason(c,d);
+  assert.equal(result.severity,'error');
+  assert.match(result.message,/TypeError/);
+  c={...c,error:null,missing_inputs:['power']};d={...d,control_error:null};
+  result=p.controllerHealthReason(c,d);
+  assert.equal(result.severity,'warning');
+  assert.match(result.message,/вимірювання потужності/);
+});
+test('temporary fallback overview does not promise ordinary scheduled execution and keeps physical status priority',()=>{
+  const p=Object.create(HeatingAIPanel.prototype),values={heartbeat:new Date().toISOString(),alive:'on',mode:'Автоматичне керування',permitted:'on',temperature:'21'};
+  const attrs={controller:{quality:true,upper_temperature:22,control_state:'fallback',control_method:'temporary_native_auto'},grid_status:{raw:'on'},outages:{heating_blocked_now:false},forecast:{heat_segments:[{start:Date.now()/1000+600,end:Date.now()/1000+1200}]}};
+  p.state=key=>values[key]??'off';p.attrs=key=>attrs[key]||{};p.boilerActual=()=>({heating:false,power:0});
+  p.controllerHealth=()=>({message:'Тимчасове резервне керування: потужність не підтверджена.',severity:'warning',fallback:true,stale:false});
+  assert.match(p.overviewStatus().label,/тимчасове резервне керування/i);
+  attrs.grid_status.raw='off';
+  assert.equal(p.overviewStatus().label,'Немає електромережі');
+  attrs.grid_status.raw='on';values.temperature='22.5';
+  assert.equal(p.overviewStatus().label,'Верхня межа температури');
+  values.temperature='21';p.boilerActual=()=>({heating:true,power:6000});
+  assert.equal(p.overviewStatus().label,'Опалення працює');
+});
 test('overview translates KWS readiness without confusing recovered ledger history with an active failure',()=>{
   const p=Object.create(HeatingAIPanel.prototype),values={heartbeat:new Date().toISOString(),alive:'on',mode:'Автоматичне керування',permitted:'on'};
   const attrs={controller:{quality:true},diagnostics:{control_health:'healthy',control_error:null,reliability:{equipment:{ready:false,reason:'kws_reset_pending',reason_text:'KWS: очікування підтвердженого відновлення'},ledger_recovery:{state:'reconciliation_verified',at:Date.now()/1000}}},forecast:{created_at:new Date().toISOString(),heat_segments:[]},grid_status:{raw:'on'}};
