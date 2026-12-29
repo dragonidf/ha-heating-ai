@@ -962,6 +962,115 @@ class ProductionTests(unittest.IsolatedAsyncioTestCase):
                                                 entity_id="climate.boiler", hvac_mode="auto")
                     self.assertEqual(hass.rows["climate.boiler"].state, "off")
 
+    def voltage_restore_fixture(self, component, *, previous="heat", enabled=True):
+        hass, app = self.controller(component)
+        app.cfg.update(power_accounting_method="kws",
+                       voltage_thermostat_protection="enabled",
+                       voltage_thermostat_restore="enabled" if enabled else "disabled")
+        app.cfg.update(room="sensor.room", **{"return": "sensor.return"})
+        app.args.update(room="sensor.room", **{"return": "sensor.return"})
+        hass.rows["sensor.room"] = State("sensor.room", 21)
+        hass.rows["sensor.return"] = State("sensor.return", 30)
+        hass.rows["input_boolean.armed"].state = "off"
+        hass.rows["input_select.mode"].state = "Спостереження"
+        hass.rows["climate.boiler"].state = previous
+        hass.rows["climate.boiler"].attributes.update(preset_mode="comfort")
+        hass.rows["sensor.l2"].state = "196"
+        return hass, app
+
+    async def test_observer_voltage_restore_is_opt_in_and_replays_exact_mode_once(self):
+        with package(self.root / "package") as (component, _):
+            for previous in ("heat", "auto"):
+                with self.subTest(previous=previous):
+                    hass, app = self.voltage_restore_fixture(component, previous=previous)
+                    with patch.object(component.time, "time", return_value=1000):
+                        await asyncio.to_thread(app.apply_voltage_stop)
+                    self.assertEqual(hass.rows["climate.boiler"].state, "off")
+                    self.assertEqual(hass.rows["climate.boiler"].attributes["temperature"],24)
+                    hass.rows["sensor.l2"].state = "230"
+                    with patch.object(app, "async_kws_status", return_value=dict(ready=True,hard_stop=False)):
+                        for stamp in (1001,1031,1032):
+                            with patch.object(component.time, "time", return_value=stamp):
+                                await asyncio.to_thread(app._try_voltage_restore)
+                    self.assertEqual(hass.rows["climate.boiler"].state, previous)
+                    self.assertEqual(hass.rows["climate.boiler"].attributes["temperature"],24)
+                    self.assertEqual([call.args[2]["hvac_mode"] for call in hass.services.async_call.call_args_list],
+                                     ["off",previous])
+                    self.assertEqual([call[2] for call in app.command_ledger.calls if call[0]=="PREPARED"],
+                                     ["STOP","HEAT"])
+                    self.assertFalse(app.memory.get("owned",False))
+
+    async def test_optional_early_stop_off_preserves_hard_voltage_and_kws_stops(self):
+        with package(self.root / "package") as (component, _):
+            for voltage, expected in ((196,"heat"),(190,"off"),(261,"off")):
+                with self.subTest(voltage=voltage):
+                    hass, app = self.voltage_restore_fixture(component)
+                    app.cfg["voltage_thermostat_protection"]="disabled"
+                    hass.rows["sensor.l2"].state=str(voltage)
+                    with patch.object(component.time, "time", return_value=1000), \
+                         patch.object(app, "async_kws_status", return_value=dict(ready=False,
+                            reason="voltage_unqualified",hard_stop=False)), \
+                         patch.object(app, "_track_comfort_lock"):
+                        await asyncio.to_thread(app.apply_action,"observe",False)
+                    self.assertEqual(hass.rows["climate.boiler"].state,expected)
+
+    async def test_voltage_restore_requires_live_ready_and_respects_external_same_state_off(self):
+        with package(self.root / "package") as (component, _):
+            hass, app = self.voltage_restore_fixture(component)
+            app._async_listen_kws_manual_intent()
+            with patch.object(component.time, "time", return_value=1000):
+                await asyncio.to_thread(app.apply_voltage_stop)
+            hass.rows["sensor.l2"].state = "230"
+            with patch.object(app, "async_kws_status", return_value=dict(ready=False,hard_stop=False)):
+                for stamp in (1001,1031):
+                    with patch.object(component.time, "time", return_value=stamp):
+                        await asyncio.to_thread(app._try_voltage_restore)
+            self.assertEqual(hass.rows["climate.boiler"].state,"off")
+            listener = next(fn for name,fn in hass.listeners if name=="call_service")
+            listener(SimpleNamespace(context=SimpleNamespace(id="manual-user"),
+                data=dict(domain="climate",service="set_hvac_mode",service_data=dict(
+                    entity_id="climate.boiler",hvac_mode="off"))))
+            with patch.object(component.time,"time",return_value=1032), \
+                 patch.object(app,"async_kws_status",return_value=dict(ready=True,hard_stop=False)):
+                await asyncio.to_thread(app._try_voltage_restore)
+            self.assertEqual(hass.rows["climate.boiler"].state,"off")
+            self.assertEqual(hass.services.async_call.await_count,1)
+
+    async def test_voltage_restore_revoked_by_intervening_non_voltage_kws_fault(self):
+        with package(self.root / "package") as (component, _):
+            hass, app = self.voltage_restore_fixture(component)
+            with patch.object(component.time, "time", return_value=1000):
+                await asyncio.to_thread(app.apply_voltage_stop)
+            with patch.object(component.time, "time", return_value=1005), \
+                    patch.object(app,"async_kws_status",return_value=dict(ready=False,hard_stop=True,
+                        kws_fault_state="on",kws_fault=3,kws_fault_at=1005)):
+                await asyncio.to_thread(app._try_voltage_restore)
+            hass.rows["sensor.l2"].state = "230"
+            with patch.object(app,"async_kws_status",return_value=dict(ready=True,hard_stop=False)):
+                for stamp in (1010,1040):
+                    with patch.object(component.time,"time",return_value=stamp):
+                        await asyncio.to_thread(app._try_voltage_restore)
+            self.assertEqual(hass.rows["climate.boiler"].state,"off")
+            self.assertEqual(hass.services.async_call.await_count,1)
+
+    async def test_voltage_restore_waits_for_fresh_required_inputs_without_consuming_ticket(self):
+        with package(self.root / "package") as (component, _):
+            hass, app = self.voltage_restore_fixture(component)
+            with patch.object(component.time, "time", return_value=1000):
+                await asyncio.to_thread(app.apply_voltage_stop)
+            hass.rows["sensor.l2"].state = "230"
+            hass.rows["sensor.room"].state = "unavailable"
+            with patch.object(app,"async_kws_status",return_value=dict(ready=True,hard_stop=False)):
+                for stamp in (1001,1031):
+                    with patch.object(component.time,"time",return_value=stamp):
+                        await asyncio.to_thread(app._try_voltage_restore)
+                self.assertEqual(hass.rows["climate.boiler"].state,"off")
+                hass.rows["sensor.room"].state = "21"
+                with patch.object(component.time,"time",return_value=1032):
+                    await asyncio.to_thread(app._try_voltage_restore)
+            self.assertEqual(hass.rows["climate.boiler"].state,"heat")
+            self.assertEqual(hass.services.async_call.await_count,2)
+
     async def test_voltage_events_do_not_rewrite_full_history_on_every_phase_report(self):
         with package(self.root / "package") as (component, _):
             hass, app = self.controller(component)

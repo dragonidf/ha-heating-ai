@@ -340,12 +340,23 @@ test('expert settings search filters locally without dropping schema fields',()=
   assert.match(filtered,/data-settings-search/);assert.match(filtered,/data-system-key="fire_start_delta"/);
   assert.doesNotMatch(filtered,/data-system-key="room_loss"/);
   p.settingsQuery='';const all=p.systemSettings();
-  assert.equal(p.systemFields().length,51);
+  assert.equal(p.systemFields().length,53);
   assert.match(all,/data-system-key="kws_reset_delay"/);
   assert.equal(p.systemFields().find(field=>field.key==='kws_reset_delay').value,120);
   assert.doesNotMatch(all,/recuperator_entity|bath_entity|Витяжка ванної|Рекуператор/);assert.match(all,/data-system-key="kws_auto_restore"/);assert.ok((all.match(/data-system-key=/g)||[]).length>=35);
   assert.equal(p.systemFields().find(field=>field.key==='day_insurance').value,'disabled');
   assert.match(all,/data-system-key="day_insurance_kwh"/);
+});
+test('voltage thermostat settings are independent editable selects with safe defaults',()=>{
+  const p=Object.create(HeatingAIPanel.prototype);p.systemDraft={};p.settingsQuery='';
+  p.attrs=()=>({schema_version:1,values:{}});p.entity=()=>null;p.state=()=> 'unavailable';p.id=x=>x;
+  const fields=p.systemFields(),markup=p.systemSettings();
+  for(const [key,defaultValue] of [['voltage_thermostat_protection','enabled'],['voltage_thermostat_restore','disabled']]){
+    const field=fields.find(f=>f.key===key);
+    assert.equal(field?.value,defaultValue);
+    assert.deepEqual(Object.keys(field.options).sort(),['disabled','enabled']);
+    assert.match(markup,new RegExp('<select[^>]+data-system-key="'+key+'"'));
+  }
 });
 test('paged history ignores duplicate and foreign pages and completes only after every point',()=>{
   const p=Object.create(HeatingAIPanel.prototype);p.comparisonStart=100;p.comparisonEnd=1000;p.comparisonPending='mine';
