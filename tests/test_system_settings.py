@@ -10,6 +10,41 @@ import heating_ui
 
 
 class SystemSettingsTests(unittest.TestCase):
+    def test_thermostat_voltage_settings_are_safe_defaults_on_upgrade(self):
+        app=self.app()
+        app.memory['system_settings']={'kws_reset_delay':180}
+        app.restore_system_settings()
+        app.publish_system_settings()
+        values=app.published['sensor.heating_system_settings']['values']
+        self.assertEqual(values['voltage_thermostat_protection'],'enabled')
+        self.assertEqual(values['voltage_thermostat_restore'],'disabled')
+        self.assertEqual(values['kws_reset_delay'],180)
+
+    def test_thermostat_voltage_settings_persist_independently(self):
+        app=self.app()
+        app.memory['equipment_version']=19
+        for revision,change in enumerate((
+            {'voltage_thermostat_restore':'enabled'},
+            {'voltage_thermostat_protection':'disabled'},
+        )):
+            self.assertTrue(self.submit(app,change,revision=revision)['last_success'])
+        expected={'voltage_thermostat_protection':'disabled','voltage_thermostat_restore':'enabled'}
+        self.assertEqual(app.memory['system_settings'],expected)
+        restored=self.app()
+        restored.memory=deepcopy(app.memory)
+        restored.restore_system_settings()
+        self.assertEqual({k:restored.cfg[k] for k in expected},expected)
+        self.assertEqual(restored.memory['equipment_version'],19)
+
+    def test_invalid_thermostat_voltage_setting_does_not_apply_other_changes(self):
+        app=self.app()
+        before=deepcopy((app.cfg,app.model,app.memory))
+        for invalid in (True,0,'unknown'):
+            self.assertFalse(self.submit(app,{'voltage_thermostat_protection':'disabled',
+                                              'voltage_thermostat_restore':invalid})['last_success'])
+            self.assertEqual((app.cfg,app.model,app.memory),before)
+        app.save.assert_not_called()
+
     def test_kws_confirmation_delay_is_persisted_without_resetting_equipment(self):
         app=self.app()
         app.memory['equipment_version']=19

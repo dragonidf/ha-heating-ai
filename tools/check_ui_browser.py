@@ -454,12 +454,12 @@ def check_system_settings(page):
     panel.locator(':scope>summary').click()
     assert page.evaluate('systemRequests.length')==0
     fields=page.locator('[data-system-key]')
-    assert fields.count()==43, fields.count()
-    for key in ('kws_reset_delay','kws_auto_restore','day_insurance','day_insurance_start','day_insurance_end',
+    assert fields.count()==45, fields.count()
+    for key in ('kws_reset_delay','kws_auto_restore','voltage_thermostat_protection','voltage_thermostat_restore','day_insurance','day_insurance_start','day_insurance_end',
                 'day_insurance_kwh','day_insurance_deficit'):
         assert page.locator(f'[data-system-key="{key}"]').count()==1, key
     for summary in panel.locator('.system-group>summary').all():summary.click()
-    assert panel.locator('.system-help').count()==74
+    assert panel.locator('.system-help').count()==76
     for key in ('day_insurance','day_insurance_start','day_insurance_end','day_insurance_kwh','day_insurance_deficit'):
         assert panel.locator(f'[data-system-help="{key}"]').count()==1, key
     assert page.locator('[data-system-key="day_insurance"]').input_value()=='disabled'
@@ -495,6 +495,24 @@ def check_system_settings(page):
     page.evaluate('failSystem=false')
     page.locator('[data-system-reset]').click()
     assert field.input_value()=='7200'
+    # Both controls are separate, explicit draft settings; confirms the real
+    # rendered selects, save payload and persisted values at the UI boundary.
+    protection=page.locator('[data-system-key="voltage_thermostat_protection"]')
+    restore=page.locator('[data-system-key="voltage_thermostat_restore"]')
+    assert protection.input_value()=='enabled' and restore.input_value()=='disabled'
+    count=page.evaluate('systemRequests.length')
+    protection.select_option('disabled')
+    restore.select_option('enabled')
+    assert page.evaluate('systemRequests.length')==count
+    page.locator('[data-system-save]').last.click()
+    page.wait_for_function('n=>systemRequests.length===n',arg=count+1)
+    assert page.evaluate('systemRequests.at(-1).data.values')=={
+        'voltage_thermostat_protection':'disabled','voltage_thermostat_restore':'enabled'}
+    assert page.evaluate("panel.hass.states['sensor.heating_system_settings'].attributes.values.voltage_thermostat_restore")=='enabled'
+    protection.select_option('enabled')
+    restore.select_option('disabled')
+    page.locator('[data-system-save]').last.click()
+    page.wait_for_function('n=>systemRequests.length===n',arg=count+2)
     for width in (430,390,360,320):
         page.set_viewport_size({'width':width,'height':850})
         # WebKit commits container queries after the viewport call returns.

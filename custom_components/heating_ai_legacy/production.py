@@ -76,6 +76,11 @@ class NativeController(HeatingClimate):
         self._recovery_attempts = 0
         self._recovery_next_at = 0
         self._fence_recovery_attempted = False
+        # Boot-local authorization: an earlier process cannot prove that a manual
+        # thermostat choice was not made while its listeners were offline.
+        self._voltage_restore_ticket = None
+        self._voltage_restore_dispatch = None
+        self._voltage_restore_epoch = 0
         self._manual_energy_ending = False
         self.manual_energy_demand = False
         self._kws_idle_since = None
@@ -1144,6 +1149,8 @@ class NativeController(HeatingClimate):
             self._reconcile_writer_fence()
             if self.cfg.get("kws_auto_restore") == "enabled" and self.kws_restore.outage_at is not None:
                 self._try_kws_restore()
+            if self._voltage_restore_ticket is not None:
+                self._try_voltage_restore()
         except Exception as exc:
             self.record_failure("ledger_recovery", exc)
         try:
@@ -1324,6 +1331,8 @@ class NativeController(HeatingClimate):
         return self.manual_energy_demand
 
     def manual_energy_command(self, action, target=None):
+        if action in ("start","stop"):
+            self._revoke_voltage_restore()
         if action == "start":
             self.start_manual_energy(target)
         elif action == "stop":
@@ -1460,10 +1469,13 @@ class NativeController(HeatingClimate):
             relay = self.cfg.get("kws_relay", "switch.energy_meter_kotel")
             entities = [target] if isinstance(target, str) else target if isinstance(target, (tuple, list)) else []
             if relay in entities:
+                self._revoke_voltage_restore()
                 self.kws_restore.manual_intent(data["service"])
-            elif (not entities or "all" in entities) and self.kws_restore.outage_at is not None and data["service"] != "turn_on":
-                # Ambiguous group/area commands cannot authorize an automatic reclose.
-                self.kws_restore.cancel("ambiguous_manual_command")
+            elif (not entities or "all" in entities) and data["service"] != "turn_on":
+                # Ambiguous group/area commands cannot authorize recovery.
+                self._revoke_voltage_restore()
+                if self.kws_restore.outage_at is not None:
+                    self.kws_restore.cancel("ambiguous_manual_command")
         self._handles[uuid4().hex] = self.hass.bus.async_listen("call_service", manual_intent)
 
     @callback
@@ -1509,9 +1521,14 @@ class NativeController(HeatingClimate):
             # command excluded the thermostat. Revocation never writes to it.
             return True
 
+    def _revoke_voltage_restore(self):
+        self._voltage_restore_epoch += 1
+        self._voltage_restore_ticket = None
+
     @callback
     def _revoke_day_heat_ownership(self, *, manual_intent=True):
         self._day_heat_intent_epoch = getattr(self, "_day_heat_intent_epoch", 0) + 1
+        self._revoke_voltage_restore()
         if manual_intent:
             self._day_heat_manual_hold = self.async_manual_snapshot()["signature"]
 
@@ -1526,6 +1543,8 @@ class NativeController(HeatingClimate):
         context = new.context
         if context.id == self._context.id:
             return
+        if (old is not None and old.attributes.get("preset_mode") != new.attributes.get("preset_mode")):
+            self._revoke_voltage_restore()
         if getattr(context, "user_id", None) and (old is None or old.context.id != context.id):
             self._revoke_day_heat_ownership()
         elif (old is not None and old.state not in ("unknown", "unavailable")
@@ -1607,6 +1626,7 @@ class NativeController(HeatingClimate):
         self.save()
 
     def manual_intent_changed(self, *args):
+        self._revoke_voltage_restore()
         if self.memory.get("manual_energy", {}).get("status") == "active":
             self.stop_manual_energy()
         self._remember_manual_snapshot()
@@ -1699,6 +1719,15 @@ class NativeController(HeatingClimate):
                        dispatch_action=getattr(self, "_dispatch_action", None),
                        manual_epoch=self.memory.get("native_manual_epoch"),
                        values={key:value for key,value in data.items() if key != "entity_id"})
+        # Snapshot the exact thermostat immediately before our voltage OFF.
+        # Only the matching HA_ECHO may subsequently create a restore ticket.
+        restore = None
+        if domain == "climate" and not self._voltage_restore_dispatch:
+            self._revoke_voltage_restore()
+        safety = getattr(self, "_safety_dispatch", None)
+        if (domain == "climate" and service == "set_hvac_mode"
+                and data.get("hvac_mode") == "off" and safety and safety[0] == "voltage"):
+            restore = self._on_loop(self._async_voltage_restore_candidate)
         result = self.command_ledger.prepare(command_id, action, request,
                                              **self._ledger_identity())
         self.command_ledger_status["revision"] = result["revision"]
@@ -1707,6 +1736,10 @@ class NativeController(HeatingClimate):
             self._pending_command_evidence.clear()
         evidence = dict(command_id=command_id, action=action, domain=domain, prepared_at=time.time(),
                         service=service, data=dict(data))
+        if restore is not None:
+            evidence["voltage_restore_candidate"] = restore
+        if self._voltage_restore_dispatch is not None:
+            evidence["voltage_restore_stop_id"] = self._voltage_restore_dispatch["stop_id"]
         if (service == "set_hvac_mode" and data.get("hvac_mode") == "auto"
                 and getattr(self, "_fallback_stage", False)):
             evidence["fallback_manual_epoch"] = self.memory.get("native_manual_epoch")
@@ -1817,6 +1850,12 @@ class NativeController(HeatingClimate):
                 except (ValueError, TypeError):
                     matched = False
         observed = {"matched": matched, "observed_at": time.time()}
+        candidate = (evidence or {}).get("voltage_restore_candidate")
+        if (matched and candidate is not None and state.state == "off"
+                and state.context.id == self._context.id
+                and state.last_updated.timestamp() >= evidence.get("sent_at", float("inf"))
+                and self._voltage_restore_target(state) == candidate["target"]):
+            observed["voltage_restore_confirmed"] = True
         if (matched and evidence is not None
                 and ("fallback_manual_epoch" in evidence or "heat_manual_epoch" in evidence)
                 and getattr(state.context, "id", None) == self._context.id
@@ -1872,6 +1911,11 @@ class NativeController(HeatingClimate):
                 revision = self.command_ledger.complete_safe_stop(
                     command_id, **self._ledger_identity())
                 self.command_ledger_status.update(revision=revision, fenced=False)
+                if (observed.get("voltage_restore_confirmed")
+                        and evidence["voltage_restore_candidate"]["intent"] == self._voltage_restore_epoch):
+                    self._voltage_restore_ticket = evidence["voltage_restore_candidate"]
+                    self._voltage_restore_ticket["stop_id"] = command_id
+                    self._voltage_restore_ticket["stop_at"] = evidence["sent_at"]
                 self.memory["ledger_recovery"] = dict(state="reconciliation_verified", at=time.time())
                 self.next_compute = 0
                 for stage in ("ledger_recovery", "ledger_echo", "equipment_stop", "fallback_command"):
@@ -2017,7 +2061,10 @@ class NativeController(HeatingClimate):
         )
         self.voltage_status.update(physical_commands_enabled=self._writer,
                                    physical_authority=self._writer, voltage_source=voltage_source,
-                                   physical_grid=grid, physical_grid_epoch=epoch, contact_on=confirmed)
+                                   physical_grid=grid, physical_grid_epoch=epoch, contact_on=confirmed,
+                                   thermostat_protection_enabled=self.cfg.get("voltage_thermostat_protection","enabled")=="enabled",
+                                   thermostat_restore_enabled=self.cfg.get("voltage_thermostat_restore")=="enabled",
+                                   thermostat_restore_pending=self._voltage_restore_ticket is not None)
         return self.voltage_status
 
     @callback
@@ -2157,13 +2204,172 @@ class NativeController(HeatingClimate):
             and report.get("voltage_source") == "input_unsafe_or_incomplete")
 
     @callback
+    def _thermostat_voltage_stop_required(self, report):
+        """Optional early intervention only; never suppress physical hazards."""
+        if not self._hard_voltage_stop(report):
+            return False
+        if (self.cfg.get("voltage_thermostat_protection", "enabled") != "disabled"
+                or self.cfg.get("power_accounting_method") != "kws"):
+            return True
+        manual = self.async_manual_snapshot()
+        if not self._voltage_restore_manual_authority(manual):
+            return True
+        limits = report.get("minimum_v"), report.get("maximum_v")
+        phases = report.get("phases_v")
+        # Only complete fresh measurements strictly inside the hardware limits
+        # are an optional early trip. Known faults/incomplete data stay hard.
+        return not (report.get("status") in ("LOW_VOLTAGE", "HIGH_VOLTAGE")
+                    and report.get("contact_on") and report.get("physical_grid") == "on"
+                    and isinstance(phases, list) and len(phases) == 3
+                    and all(type(v) in (float, int) and isfinite(v) for v in limits)
+                    and all(type(v) in (float, int) and isfinite(v)
+                            and limits[0] < v < limits[1] for v in phases))
+
+    @staticmethod
+    def _voltage_restore_target(thermostat):
+        attrs = thermostat.attributes
+        return (number(attrs.get("temperature")), attrs.get("preset_mode"))
+
+    def _voltage_restore_manual_authority(self, manual):
+        # The automatic controller and explicitly selected native AUTO retain
+        # their own re-planning, comfort, outage and ownership semantics.
+        return (manual["mode"] in ("Автоматичне керування","Штатний auto","Спостереження","Вимкнено")
+                and manual["armed"] in ("on", "off")
+                and not (manual["armed"] == "on" and manual["mode"] in
+                         ("Автоматичне керування", "Штатний auto")))
+
+    @callback
+    def _async_voltage_restore_candidate(self):
+        manual = self.async_manual_snapshot()
+        thermostat = self.hass.states.get(self.args["thermostat"])
+        if (self.cfg.get("voltage_thermostat_restore") != "enabled"
+                or self.cfg.get("voltage_thermostat_protection", "enabled") != "enabled"
+                or self.cfg.get("power_accounting_method") != "kws"
+                or not self._voltage_restore_manual_authority(manual)
+                or self.memory.get("owned") or self._pending_command_evidence
+                or (self.command_ledger_status or {}).get("fenced", True)
+                or (self.memory.get("manual_energy") or {}).get("status") == "active"
+                or getattr(self, "settings_transaction", False)
+                or self.memory.get("state_load_error")
+                or thermostat is None or thermostat.state not in ("heat", "auto")):
+            return None
+        try:
+            target = self._voltage_restore_target(thermostat)
+            fresh = -5 <= time.time()-thermostat.last_reported.timestamp() <= 300
+            if not fresh or target[0] is None or not 5 <= target[0] <= 35:
+                return None
+        except (AttributeError, TypeError, ValueError):
+            return None
+        return dict(mode=thermostat.state, target=target,
+                    manual=manual["signature"], intent=self._voltage_restore_epoch,
+                    settings_revision=self.memory.get("system_settings_revision",0))
+
+    @callback
+    def _async_voltage_restore_gate(self, ticket):
+        if (ticket is None or ticket is not self._voltage_restore_ticket
+                or not self._running or not self._writer or self._closing
+                or self.update_in_progress()
+                or not self.cfg.get("allow_actuation")
+                or self.cfg.get("voltage_thermostat_restore") != "enabled"
+                or self.cfg.get("voltage_thermostat_protection", "enabled") != "enabled"
+                or self.cfg.get("power_accounting_method") != "kws"
+                or self.memory.get("state_load_error") or getattr(self,"settings_transaction",False)
+                or (self.command_ledger_status or {}).get("fenced",True)
+                or (self.memory.get("manual_energy") or {}).get("status") == "active"
+                or getattr(self,"_manual_energy_ending",False)):
+            return False
+        manual = self.async_manual_snapshot()
+        thermostat = self.hass.states.get(self.args["thermostat"])
+        if (ticket["manual"] != manual["signature"]
+                or not self._voltage_restore_manual_authority(manual)
+                or ticket["intent"] != self._voltage_restore_epoch
+                or ticket["settings_revision"] != self.memory.get("system_settings_revision",0)
+                or thermostat is None or thermostat.state != "off"
+                or self._voltage_restore_target(thermostat) != ticket["target"]):
+            self._revoke_voltage_restore()
+            return False
+        now = time.time()
+        voltage = self.async_voltage_status()
+        equipment = self.async_kws_status()
+        # Match the existing KWS policy: code 2 is undervoltage and is not
+        # an unrelated trip. A different explicit, fresh alarm invalidates
+        # the prior thermostat intent even if the alarm later clears.
+        code = equipment.get("kws_fault")
+        normal = (None,0,"0","off","none","unknown","unavailable")
+        explicit_other_fault = (code not in (2,"2") and (
+            equipment.get("kws_fault_state") not in normal or code not in normal
+            or (equipment.get("hard_stop") and equipment.get("reason")=="kws_protection")))
+        if explicit_other_fault and any(
+                type(at) in (int,float) and ticket["stop_at"] <= at <= now+5 and now-at <= 180
+                for at in (equipment.get("kws_fault_at"),equipment.get("kws_status_at"))):
+            self._revoke_voltage_restore()
+            return False
+        try:
+            age = now-thermostat.last_reported.timestamp()
+            if (not ticket["stop_at"] <= thermostat.last_reported.timestamp() <= now+5
+                    or age > self.cfg.get("thermostat_temperature_max_age",5400)):
+                self._revoke_voltage_restore()
+                return False
+            if age > 300:
+                return False
+            probe = self.hass.states.get(self.args.get("return"))
+            if not 0 < float(probe.state) < self.cfg.get("return_limit",50):
+                return False
+        except (AttributeError, TypeError, ValueError):
+            return False
+        # The writer checks twice. Its own second-pass journal reservation is
+        # the only pending evidence allowed during restoration.
+        if self._pending_command_evidence and not (
+                self._voltage_restore_dispatch is ticket
+                and len(self._pending_command_evidence) == 1
+                and all(e.get("action")=="HEAT" and e.get("voltage_restore_stop_id")==ticket["stop_id"]
+                        and e.get("data",{}).get("hvac_mode")==ticket["mode"]
+                        for e in self._pending_command_evidence.values())):
+            return False
+        return (voltage["voltage_qualified"] and equipment["ready"]
+                and not equipment.get("hard_stop") and self._async_positive_temperature_ready())
+
+    def _try_voltage_restore(self):
+        ticket = self._voltage_restore_ticket
+        if ticket is None:
+            return
+        if (self.cfg.get("voltage_thermostat_restore") != "enabled"
+                or self.cfg.get("voltage_thermostat_protection", "enabled") != "enabled"
+                or ticket["settings_revision"] != self.memory.get("system_settings_revision",0)
+                or (self.command_ledger_status or {}).get("fenced",True)):
+            self._voltage_restore_ticket = None
+            return
+        if not self._on_loop(self._async_voltage_restore_gate, ticket):
+            return
+        if self._pending_command_evidence:
+            self._voltage_restore_ticket = None
+            return
+        self._voltage_restore_dispatch = ticket
+        try:
+            sent = self.call_service("climate/set_hvac_mode",
+                                    entity_id=self.cfg["thermostat"], hvac_mode=ticket["mode"])
+            if sent is not False:
+                # This restores the user's thermostat mode, not planner ownership.
+                self.memory.update(owned=False, expected_mode=ticket["mode"],
+                    expected_setpoint=ticket["target"][0], last_command=None,
+                    command_at=time.time(),
+                    command_generation=self.memory.get("command_generation",0)+1)
+                self.save()
+        except Exception as exc:
+            self.record_failure("voltage_restore", exc)
+        finally:
+            # One attempted restore per confirmed safety OFF, even if HA refused.
+            self._voltage_restore_ticket = None
+            self._voltage_restore_dispatch = None
+
+    @callback
     def async_voltage_abort_allowed(self):
         # Emergency path taken only if voltage changes while a command is
         # being prepared. Missing data must not overwrite a new manual choice.
         report = self.async_voltage_status()
         if not self.cfg.get("allow_actuation") or report["voltage_qualified"]:
             return False
-        if self._hard_voltage_stop(report):
+        if self._thermostat_voltage_stop_required(report):
             return True
         return (self._async_safety_stop_token() is not None
                 and getattr(self, "_dispatch_manual_signature", None)
@@ -2179,6 +2385,31 @@ class NativeController(HeatingClimate):
                                      entity_id=self.cfg["thermostat"], hvac_mode="off")
         finally:
             self._safety_dispatch = None
+
+    @callback
+    def _async_positive_temperature_ready(self):
+        if self.cfg.get("power_accounting_method") == "kws":
+            now = time.time()
+            for role, attribute, age in (("return", None, self.cfg.get("return_max_age", 1200)), ("thermostat", "current_temperature", 5400)):
+                state = self.hass.states.get(self.args.get(role))
+                try:
+                    value = float(state.state if attribute is None else state.attributes.get(attribute))
+                    plausible = 0 < value < 65 if role == "return" else 5 < value < 40
+                    if not isfinite(value) or not plausible or not -5 <= now-state.last_reported.timestamp() <= age:
+                        return False
+                except (ValueError, TypeError, AttributeError):
+                    return False
+            room = self.hass.states.get(self.args.get("room"))
+            try:
+                room_ok = (5 < float(room.state) < 40 and
+                    -5 <= now-room.last_reported.timestamp() <= self.cfg.get("room_max_age", 14400))
+            except (ValueError, TypeError, AttributeError):
+                room_ok = False
+            quality = getattr(self, "temperature_quality", {})
+            bias_at = self.memory.get("thermostat_bias_at", 0)
+            if not room_ok and not (quality.get("backup_usable") and 0 <= now-bias_at <= 86400):
+                return False
+        return True
 
     @callback
     def async_command_allowed(self, domain, service, data):
@@ -2208,7 +2439,8 @@ class NativeController(HeatingClimate):
                     return False
                 if kind == "voltage":
                     report = self.async_voltage_status()
-                    blocked, hard = not report["voltage_qualified"], self._hard_voltage_stop(report)
+                    blocked = not report["voltage_qualified"]
+                    hard = self._thermostat_voltage_stop_required(report)
                 else:
                     report = self.async_kws_status()
                     blocked, hard = not report["ready"], report.get("hard_stop")
@@ -2228,6 +2460,12 @@ class NativeController(HeatingClimate):
             return True
         if not self.async_voltage_status()["voltage_qualified"]:
             return False
+        restore = self._voltage_restore_dispatch
+        if restore is not None:
+            if (service != "set_hvac_mode" or data.get("hvac_mode") != restore["mode"]
+                    or data.get("entity_id") != self.cfg["thermostat"]
+                    or not self._async_voltage_restore_gate(restore)):
+                return False
         # Re-read HA immediately before each dispatch, outside the worker's
         # cached tick snapshot. A manual choice between setpoint and mode must
         # invalidate the old positive demand without overwriting that choice.
@@ -2283,33 +2521,18 @@ class NativeController(HeatingClimate):
         if (service == "set_hvac_mode" and data.get("hvac_mode") in ("heat", "auto")
                 and getattr(self, "_dispatch_action", None) not in ("off", "observe", "release")):
             positive = True
+        if restore is not None:
+            positive = True
         if not positive:
             return True  # Original V1 release lowers the target in HEAT mode.
         if (self.command_ledger_status or {}).get("fenced", True):
             return False
         if not self.async_kws_status()["ready"]:
             return False
-        if self.cfg.get("power_accounting_method") == "kws":
-            now = time.time()
-            for role, attribute, age in (("return", None, self.cfg.get("return_max_age", 1200)), ("thermostat", "current_temperature", 5400)):
-                state = self.hass.states.get(self.args.get(role))
-                try:
-                    value = float(state.state if attribute is None else state.attributes.get(attribute))
-                    plausible = 0 < value < 65 if role == "return" else 5 < value < 40
-                    if not isfinite(value) or not plausible or not -5 <= now-state.last_reported.timestamp() <= age:
-                        return False
-                except (ValueError, TypeError, AttributeError):
-                    return False
-            room = self.hass.states.get(self.args.get("room"))
-            try:
-                room_ok = (5 < float(room.state) < 40 and
-                    -5 <= now-room.last_reported.timestamp() <= self.cfg.get("room_max_age", 14400))
-            except (ValueError, TypeError, AttributeError):
-                room_ok = False
-            quality = getattr(self, "temperature_quality", {})
-            bias_at = self.memory.get("thermostat_bias_at", 0)
-            if not room_ok and not (quality.get("backup_usable") and 0 <= now-bias_at <= 86400):
-                return False
+        if not self._async_positive_temperature_ready():
+            return False
+        if restore is not None:
+            return True  # Narrow opt-in only, after all common positive safety gates.
         manual = self.async_manual_snapshot()
         if (getattr(self, "_dispatch_manual_signature", None) != manual["signature"]
                 or getattr(self, "_dispatch_manual_epoch", None) !=
@@ -2345,7 +2568,7 @@ class NativeController(HeatingClimate):
             return False
         active = (self.cfg.get("allow_actuation") and self.raw("armed") == "on"
                   and self.raw("mode") in ("Автоматичне керування", "Штатний auto"))
-        hard = self._hard_voltage_stop(report) and self.cfg.get("allow_actuation")
+        hard = self._on_loop(self._thermostat_voltage_stop_required,report) and self.cfg.get("allow_actuation")
         if not active and not (hard and self.cfg.get("power_accounting_method") == "kws"):
             return False
         plan = self.memory.get("plan_execution")
