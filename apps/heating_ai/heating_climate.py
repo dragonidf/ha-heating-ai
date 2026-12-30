@@ -1089,7 +1089,7 @@ class HeatingClimate(HeatingRecovery,Hass):
              self.memory.get('last_command')=='heat'))
         manual_planned=any(s['start']<=stamp<s['end'] for s in self.memory.get('planned_heat_segments',[]))
         row['manual_extra_active']=manual_live
-        row['execution']='automatic' if self.memory.get('owned') and self.memory.get('last_command')=='heat' and (not manual_live or manual_planned) else 'manual_or_native' if power is not None and power>=1.5 else 'idle'
+        row['execution']='automatic' if not (self.cfg.get('mode') and self.raw('mode')=='Ручний нагрів') and self.memory.get('owned') and self.memory.get('last_command')=='heat' and (not manual_live or manual_planned) else 'manual_or_native' if power is not None and power>=1.5 else 'idle'
         row["power_estimated"]=getattr(self,"fallback_interval",False)
         row['heating_requested']=self.memory.get('last_command')=='heat'
         row['heat_command_at']=self.memory.get('command_at') if row['heating_requested'] else None
@@ -2106,7 +2106,7 @@ class HeatingClimate(HeatingRecovery,Hass):
         previous_reference=self.memory.get('plan_reference')
         forecast=None
         snapshot=None
-        plan_execution_state=('advisory' if not permitted or self.raw('mode') in ('Спостереження','Вимкнено')
+        plan_execution_state=('advisory' if not permitted or self.raw('mode') in ('Спостереження','Вимкнено','Ручний нагрів')
                               else 'fallback' if self.raw('mode')=='Штатний auto' else 'calculated')
         if forecast_quality and valid:
             forecast,reference=ready if background else stable_plan(now,room,floor,outside,fire,self.model,usable_weather,settings,
@@ -2201,7 +2201,7 @@ class HeatingClimate(HeatingRecovery,Hass):
                          power_prior_kw=3.,power_estimate_provisional=True,
                          actual_session_kwh=self.actual_session_energy(),session_energy_estimated=self.cfg.get('power_accounting_method')=='inlet')
             one_hour=next((r for r in forecast["curve"] if r["ts"]>=time.time()+3500),None)
-            if executable and one_hour and not manual_requested:
+            if executable and one_hour and not manual_requested and self.raw('mode')!='Ручний нагрів':
                 expected_energy=sum(r["kwh"] for r in forecast["curve"][:2])
                 self.memory.setdefault("predictions",[]).append({**one_hour,"version":self.model["version"],
                     "start_energy":self.val("energy"),"expected_energy":expected_energy})

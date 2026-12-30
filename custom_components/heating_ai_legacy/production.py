@@ -31,7 +31,7 @@ from homeassistant.helpers.dispatcher import async_dispatcher_connect
 from .native_controller.heating_climate import HeatingClimate
 from .native_controller.heating_environment import reliability, solar_context
 from .native_controller import heating_learning_windows as learning
-from .native_controller.heating_model import comfort_at, held_action, number, prefer_night_daytime, retain_kws_profile
+from .native_controller.heating_model import comfort_at, held_action, in_window, number, prefer_night_daytime, retain_kws_profile
 from .native_controller.heating_ui import system_fields
 from .native_controller.heating_recovery import wire_values
 from .native_voltage import VoltageGuard, select_phase_voltages
@@ -40,7 +40,7 @@ from .source_mapping import with_source_metadata
 from .const import DOMAIN, SOURCE_HINTS
 from .backup import backup_state
 from .critical_ledger import CriticalLedger, LedgerConflict, FILENAME
-from .kws_readiness import KWSReadiness, KWSRestorePolicy
+from .kws_readiness import KWSReadiness, KWSRestorePolicy, is_voltage_fault
 from . import manual_energy
 from .native_controller.heating_outages import blocked
 
@@ -60,6 +60,9 @@ def source_writer_active(hass, now=None):
         return True
 
 
+MANUAL_UPPER_MODE = "Ручний нагрів"
+
+
 class NativeController(HeatingClimate):
     def __init__(self, hass, args):
         super().__init__(hass, args)
@@ -69,6 +72,10 @@ class NativeController(HeatingClimate):
         self.command_ledger_status = None
         self.kws_readiness = KWSReadiness()
         self.kws_restore = KWSRestorePolicy()
+        self._kws_delay_observed = None
+        self._kws_delay_epoch = None
+        self._kws_delay_pending_write = None
+        self._kws_overvoltage_event = None
         self._command_sequence = 0
         self._pending_command_evidence = {}
         self._echo_lock = threading.Lock()
@@ -82,6 +89,9 @@ class NativeController(HeatingClimate):
         self._voltage_restore_dispatch = None
         self._voltage_restore_epoch = 0
         self._manual_energy_ending = False
+        self._manual_upper_run = None
+        self._manual_upper_selection = None
+        self._manual_upper_dispatch = None
         self.manual_energy_demand = False
         self._kws_idle_since = None
         self._archive_job = None
@@ -1154,7 +1164,11 @@ class NativeController(HeatingClimate):
         except Exception as exc:
             self.record_failure("ledger_recovery", exc)
         try:
+            self._manual_upper_tick_seen = False
             result = super().tick(kwargs, **extra)
+            if (not self._manual_upper_tick_seen and self.raw("mode") == MANUAL_UPPER_MODE
+                    and not self.update_in_progress()):
+                self._apply_manual_upper()
             # Only continuous observed idle, spanning the meter report,
             # authorizes a previously reported KWS baseline.
             observed_idle = (getattr(self, "power_source", "") == "kws_phases"
@@ -1461,18 +1475,39 @@ class NativeController(HeatingClimate):
                     or (domain == "homeassistant" and service in ("turn_on", "turn_off", "toggle"))):
                 target_data = {**(data.get("service_data") or {}), **(data.get("target") or {})}
                 if self._event_targets_thermostat(target_data):
+                    self._cancel_manual_upper(external=True)
                     self._revoke_day_heat_ownership()
+            if domain == "number" and service == "set_value":
+                target = {**(data.get("service_data") or {}), **(data.get("target") or {})}
+                delay_entity = self.cfg.get("kws_reset_delay_entity", "number.energy_meter_kotel_reset_delay")
+                # An indirect or unresolved target may include the hardware
+                # delay: never reuse a pre-write value in the current outage.
+                if self._event_targets_entity(target, delay_entity):
+                    self._kws_delay_observed = self._kws_delay_epoch = None
+                    # A service intent can precede the device echo. Never
+                    # recapture the pre-write value while that write is pending.
+                    try:
+                        expected = float(target.get("value"))
+                        if not isfinite(expected) or not 0 <= expected <= 500:
+                            expected = None
+                    except (TypeError, ValueError):
+                        expected = None
+                    self._kws_delay_pending_write = (delay_entity,time.time(),expected)
             if data.get("domain") not in ("switch", "homeassistant") or data.get("service") not in ("turn_on", "turn_off", "toggle"):
                 return
-            service_data = data.get("service_data") or {}
-            target = service_data.get("entity_id") or (data.get("target") or {}).get("entity_id")
+            target_data = {**(data.get("service_data") or {}), **(data.get("target") or {})}
             relay = self.cfg.get("kws_relay", "switch.energy_meter_kotel")
-            entities = [target] if isinstance(target, str) else target if isinstance(target, (tuple, list)) else []
-            if relay in entities:
-                self._revoke_voltage_restore()
-                self.kws_restore.manual_intent(data["service"])
-            elif (not entities or "all" in entities) and data["service"] != "turn_on":
-                # Ambiguous group/area commands cannot authorize recovery.
+            if self._event_targets_entity(target_data, relay):
+                # Manual ON restores supply without erasing thermostat intent.
+                # Deliberate OFF/toggle cancels both protective and manual runs.
+                if service != "turn_on":
+                    self._cancel_manual_upper(external=True)
+                    self._revoke_voltage_restore()
+                self.kws_restore.manual_intent(service)
+            elif service != "turn_on" and not any(key in target_data for key in
+                    ("entity_id","device_id","area_id","floor_id","label_id","exclude")):
+                # A targetless broad OFF/toggle cannot prove it excluded us.
+                self._cancel_manual_upper(external=True)
                 self._revoke_voltage_restore()
                 if self.kws_restore.outage_at is not None:
                     self.kws_restore.cancel("ambiguous_manual_command")
@@ -1480,7 +1515,10 @@ class NativeController(HeatingClimate):
 
     @callback
     def _event_targets_thermostat(self, target):
-        entity = self.args["thermostat"]
+        return self._event_targets_entity(target, self.args["thermostat"])
+
+    @callback
+    def _event_targets_entity(self, target, entity):
         indirect = any(k in target for k in ("device_id", "area_id", "floor_id", "label_id", "exclude"))
         direct = target.get("entity_id")
         if not indirect and direct == entity:
@@ -1546,10 +1584,14 @@ class NativeController(HeatingClimate):
         if (old is not None and old.attributes.get("preset_mode") != new.attributes.get("preset_mode")):
             self._revoke_voltage_restore()
         if getattr(context, "user_id", None) and (old is None or old.context.id != context.id):
+            self._cancel_manual_upper(external=True)
             self._revoke_day_heat_ownership()
         elif (old is not None and old.state not in ("unknown", "unavailable")
                 and (old.state, number(old.attributes.get("temperature")))
                     != (new.state, number(new.attributes.get("temperature")))):
+            if (self._manual_upper_run and self.async_voltage_status().get("voltage_qualified")
+                    and self.async_kws_status().get("ready")):
+                self._cancel_manual_upper(external=True)
             self._revoke_day_heat_ownership()
 
     @callback
@@ -1627,6 +1669,49 @@ class NativeController(HeatingClimate):
 
     def manual_intent_changed(self, *args):
         self._revoke_voltage_restore()
+        manual = self._remember_manual_snapshot()
+        # The mode event carries explicit user selection; a restored HA
+        # helper, an attribute-only update, or an old queued event cannot start.
+        if len(args) >= 4:
+            entity, _, old, new = args[:4]
+            old_mode = old.get("state") if isinstance(old, dict) else old
+            new_mode = new.get("state") if isinstance(new, dict) else new
+            selection = manual["signature"][1]
+            event_at = new.get("last_updated") if isinstance(new, dict) else None
+            try:
+                event_current = event_at is None or abs(datetime.fromisoformat(event_at.replace("Z","+00:00")).timestamp()-selection[3]) < 1e-5
+            except (ValueError, TypeError, AttributeError):
+                event_current = False
+            if (entity == self.cfg["mode"] and new_mode == MANUAL_UPPER_MODE
+                    and event_current and self._manual_upper_selection != selection
+                    and old_mode in ("Автоматичне керування", "Штатний auto", "Спостереження", "Вимкнено")
+                    and manual["mode"] == MANUAL_UPPER_MODE and manual["armed"] == "on"
+                    and self.cfg.get("allow_actuation")):
+                self._manual_upper_selection = selection
+                self._manual_upper_run = dict(status="active", signature=manual["signature"],
+                                              started_at=time.time(), stop_pending=False)
+                self._boiler_response_token = None
+                self.memory.pop("temporary_fallback", None)
+                self.memory.pop("recovering_from_fallback", None)
+                self.memory.pop("adaptive_night_active", None)
+                # Physics can use actual measured data; pre-existing automatic
+                # plan/energy forecasts must not be attributed to this request.
+                for row in self.memory.get("predictions", []):
+                    if isinstance(row, dict):
+                        row["manual_invalid"] = True
+                for row in self.memory.get("reserve_predictions", []):
+                    if isinstance(row, dict):
+                        row["valid"] = False
+                        reasons = row.setdefault("reasons", [])
+                        if "manual_extra_request" not in reasons:
+                            reasons.append("manual_extra_request")
+            elif manual["mode"] != MANUAL_UPPER_MODE:
+                self._cancel_manual_upper()
+                if self._manual_upper_run and not self._manual_upper_run.get("stop_pending"):
+                    self._manual_upper_run = None
+            elif self._manual_upper_run and manual["armed"] != "on":
+                self._cancel_manual_upper()
+
         if self.memory.get("manual_energy", {}).get("status") == "active":
             self.stop_manual_energy()
         self._remember_manual_snapshot()
@@ -1726,7 +1811,9 @@ class NativeController(HeatingClimate):
             self._revoke_voltage_restore()
         safety = getattr(self, "_safety_dispatch", None)
         if (domain == "climate" and service == "set_hvac_mode"
-                and data.get("hvac_mode") == "off" and safety and safety[0] == "voltage"):
+                and data.get("hvac_mode") == "off" and safety
+                and (safety[0] == "voltage" or (safety[0] == "kws"
+                     and self._on_loop(self._async_known_kws_voltage_trip)))):
             restore = self._on_loop(self._async_voltage_restore_candidate)
         result = self.command_ledger.prepare(command_id, action, request,
                                              **self._ledger_identity())
@@ -1965,7 +2052,9 @@ class NativeController(HeatingClimate):
             return
         if now < self._recovery_next_at:
             return
-        if (self.raw("mode") != "Автоматичне керування"
+        mode = self.raw("mode")
+        manual_upper = mode == MANUAL_UPPER_MODE and self._manual_upper_authorized(self._remember_manual_snapshot())
+        if ((mode != "Автоматичне керування" and not manual_upper)
                 or self.raw("armed") != "on" or not self.cfg.get("allow_actuation")):
             self.memory["ledger_recovery"] = dict(state="heat_fenced", reason="manual_authority")
             return
@@ -2065,7 +2154,66 @@ class NativeController(HeatingClimate):
                                    thermostat_protection_enabled=self.cfg.get("voltage_thermostat_protection","enabled")=="enabled",
                                    thermostat_restore_enabled=self.cfg.get("voltage_thermostat_restore")=="enabled",
                                    thermostat_restore_pending=self._voltage_restore_ticket is not None)
+        self._async_record_kws_overvoltage(now, self.voltage_status)
         return self.voltage_status
+
+    @callback
+    def _async_record_kws_overvoltage(self, now, report):
+        # No-code fallback is deliberately narrower than the documented alarm
+        # path: a real witnessed blackout, exact thermostat OFF receipt, and
+        # an independent input measurement beyond the HARD overvoltage limit.
+        p = self.kws_restore
+        ticket = self._voltage_restore_ticket
+        epoch = report.get("physical_grid_epoch")
+        if (self.cfg.get("kws_auto_restore") != "enabled" or p.outage_at is None
+                or p.voltage_only or p.manual_hold or p.attempted
+                or ticket is None or report.get("physical_grid") != "on"
+                or report.get("voltage_source") != "input"
+                or report.get("status") != "HIGH_VOLTAGE"
+                or type(epoch) not in (int,float) or epoch <= p.outage_at):
+            return
+        identity = (p.outage_at, ticket["stop_id"], epoch)
+        if self._kws_overvoltage_event is not None and self._kws_overvoltage_event[0] == identity:
+            return  # retain first witnessed sample, not the later relay OFF.
+        maximum = report.get("maximum_v")
+        phases = report.get("phases_v")
+        if (type(maximum) not in (int,float) or not isinstance(phases,list) or len(phases)!=3):
+            return
+        for entity,value in zip(self.args.get("voltage_entities", []),phases):
+            if type(value) not in (int,float) or not value > maximum:
+                continue
+            state = self.hass.states.get(entity)
+            try:
+                at = state.last_reported.timestamp()
+                if max(epoch,ticket["stop_at"]) <= at <= now+5 and now-at <= 90:
+                    self._kws_overvoltage_event = (identity,at)
+                    return
+            except (AttributeError,TypeError,ValueError):
+                continue
+
+    @callback
+    def _async_confirm_kws_overvoltage(self, now, report):
+        p = self.kws_restore
+        ticket = self._voltage_restore_ticket
+        event = self._kws_overvoltage_event
+        if (event is None or ticket is None or p.outage_at is None or p.voltage_only
+                or p.manual_hold or p.attempted or p.outage_fault_seen
+                or report.get("grid_state") != "on" or report.get("kws_relay_state") != "off"
+                or report.get("kws_fault_state") != "off"
+                or report.get("kws_fault") not in (0,"0","off","none")
+                or event[0] != (p.outage_at,ticket["stop_id"],self.voltage_status.get("physical_grid_epoch"))):
+            return
+        # Require an actual relay transition after the independent hard
+        # excursion; a repeated/stale OFF report from a blackout is not proof.
+        state = self.hass.states.get(self.cfg.get("kws_relay", "switch.energy_meter_kotel"))
+        try:
+            changed = state.last_changed.timestamp()
+            observed = state.last_reported.timestamp()
+            if (state.state == "off" and event[1] < changed <= observed <= now+5
+                    and changed-event[1] <= 90 and now-observed <= 180):
+                p.corroborated_stop_id = ticket["stop_id"]
+        except (AttributeError,TypeError,ValueError):
+            return
 
     @callback
     def async_kws_status(self):
@@ -2094,8 +2242,8 @@ class NativeController(HeatingClimate):
         # Controller confirmation is independent of hardware relay reclosure.
         # A longer configured hardware reset time must not be shortened.
         delay = self.cfg.get("kws_reset_delay", 120)
-        hardware_delay = row(self.cfg.get("kws_reset_delay_entity", "number.energy_meter_kotel_reset_delay")).get("value")
-        if isinstance(hardware_delay, (int, float)) and isfinite(hardware_delay) and 0 <= hardware_delay <= 500:
+        hardware_delay = self._async_kws_hardware_delay(now)
+        if hardware_delay is not None:
             delay = max(delay, hardware_delay)
         self.equipment_status = self.kws_readiness.evaluate(now, physical,
             voltage_report["voltage_qualified"], rows,
@@ -2106,7 +2254,31 @@ class NativeController(HeatingClimate):
         restore = getattr(self, "kws_restore", None)
         if restore is not None:
             enabled = self.cfg.get("kws_auto_restore") == "enabled"
+            previous_epoch = restore.outage_at
             restore.observe(now, self.equipment_status, enabled)
+            if restore.outage_at != previous_epoch:
+                observed = self._kws_delay_observed
+                self._kws_delay_epoch = None
+                if (restore.outage_at is not None and observed is not None
+                        and 0 <= restore.outage_at-observed[0] <= 180
+                        and -5 <= restore.outage_at-observed[3] <= 3600
+                        and observed[2] == self._kws_delay_identity()):
+                    self._kws_delay_epoch = (restore.outage_at, observed[1], observed[2])
+                self._kws_delay_observed = None
+            if enabled and self.equipment_status["ready"]:
+                live_delay = self._async_kws_hardware_delay(now, cached=False)
+                if live_delay is not None:
+                    identity = self._kws_delay_identity()
+                    reported = self.hass.states.get(identity[0]).last_reported.timestamp()
+                    self._kws_delay_observed = (now, live_delay, identity, reported)
+            if restore.outage_at is None:
+                self._kws_overvoltage_event = None
+            if not enabled:
+                self._kws_delay_observed = self._kws_delay_epoch = None
+            if enabled:
+                self._async_confirm_kws_overvoltage(now, self.equipment_status)
+            self.equipment_status["kws_restore_evidence"] = ("hardware_voltage_alarm" if restore.outage_fault_seen
+                    else "independent_overvoltage_and_relay_transition" if restore.corroborated_stop_id else None)
             self.equipment_status["kws_auto_restore"] = enabled
             self.equipment_status["kws_restore_status"] = restore.status
             self.equipment_status["kws_restore_manual_hold"] = restore.manual_hold
@@ -2115,6 +2287,49 @@ class NativeController(HeatingClimate):
                     "KWS: реле вимкнене після відновлення мережі; причина вимкнення "
                     "не підтверджена. Перевірте захист і стан реле вручну.")
         return self.equipment_status
+
+    def _kws_delay_identity(self):
+        return (self.cfg.get("kws_reset_delay_entity", "number.energy_meter_kotel_reset_delay"),
+                self.memory.get("system_settings_revision", 0))
+
+    @callback
+    def _async_kws_hardware_delay(self, now, *, cached=True):
+        identity = self._kws_delay_identity()
+        state = self.hass.states.get(identity[0])
+        if state is not None and state.state not in ("unavailable", "unknown"):
+            try:
+                value = float(state.state)
+                if not isfinite(value) or not 0 <= value <= 500:
+                    raise ValueError("invalid hardware delay")
+                # An explicit different value or invalid setting supersedes
+                # the old observation, even if the new sample is stale.
+                if self._kws_delay_epoch is not None and self._kws_delay_epoch[1:] != (value, identity):
+                    self._kws_delay_epoch = None
+                if self._kws_delay_observed is not None and self._kws_delay_observed[1:3] != (value, identity):
+                    self._kws_delay_observed = None
+                reported = state.last_reported.timestamp()
+                pending = self._kws_delay_pending_write
+                if pending is not None and pending[0] == identity[0]:
+                    if reported < pending[1] or value != pending[2]:
+                        return None
+                    self._kws_delay_pending_write = None
+                if -5 <= now-reported <= 3600:
+                    return value
+            except (AttributeError, TypeError, ValueError):
+                self._kws_delay_observed = self._kws_delay_epoch = None
+                return None
+        epoch = self._kws_delay_epoch
+        if cached and epoch is not None and epoch[0] == self.kws_restore.outage_at and epoch[2] == identity:
+            return epoch[1]
+        return None
+
+    @callback
+    def _async_known_kws_voltage_trip(self):
+        report = self.async_kws_status()
+        at = report.get("kws_fault_at")
+        return (report.get("hard_stop") and report.get("kws_fault_state") == "on"
+                and is_voltage_fault(report.get("kws_fault"))
+                and type(at) in (int, float) and -5 <= time.time()-at <= 180)
 
     @callback
     def _async_kws_restore_gate(self, report, *, claimed=False):
@@ -2127,7 +2342,7 @@ class NativeController(HeatingClimate):
                 or (self.command_ledger_status or {}).get("fenced", True)
                 or self._pending_command_evidence
                 or (self._equipment_service_task is not None and not self._equipment_service_task.done())
-                or self.raw("armed") != "on" or self.raw("mode") != "Автоматичне керування"
+                or self.update_in_progress()
                 or (self.memory.get("manual_energy") or {}).get("status") == "active"):
             return False
         now = time.time()
@@ -2135,11 +2350,24 @@ class NativeController(HeatingClimate):
         try:
             # Closing a supply relay must never be an unobserved heat start.
             if (thermostat is None or thermostat.state != "off"
-                    or not report.get("grid_since", now) <= thermostat.last_reported.timestamp() <= now+5
+                    or not max(report.get("grid_since") or now,
+                               self.kws_restore.outage_at or now) <= thermostat.last_reported.timestamp() <= now+5
                     or now-thermostat.last_reported.timestamp() > 180):
                 return False
-            delay = self.hass.states.get(self.cfg.get("kws_reset_delay_entity", "number.energy_meter_kotel_reset_delay"))
-            reset_delay = float(delay.state)
+            if not self.kws_restore.outage_fault_seen:
+                ticket = self._voltage_restore_ticket
+                if (ticket is None or ticket["stop_id"] != self.kws_restore.corroborated_stop_id
+                        or self.cfg.get("voltage_thermostat_restore") != "enabled"
+                        or self.cfg.get("voltage_thermostat_protection", "enabled") != "enabled"
+                        or ticket["intent"] != self._voltage_restore_epoch
+                        or ticket["settings_revision"] != self.memory.get("system_settings_revision",0)
+                        or ticket["manual"] != self.async_manual_snapshot()["signature"]
+                        or self._voltage_restore_target(thermostat) != ticket["target"]):
+                    return False
+            hardware_delay = self._async_kws_hardware_delay(now)
+            if hardware_delay is None:
+                return False
+            reset_delay = max(self.cfg.get("kws_reset_delay", 120), hardware_delay)
         except (AttributeError, TypeError, ValueError):
             return False
         # Relay reclosure needs both independent input and KWS voltage readings.
@@ -2156,9 +2384,9 @@ class NativeController(HeatingClimate):
         # One attempt per observed outage; no retry after a trip, command error,
         # HA restart or manual override. The normal plan still controls heat.
         now = time.time()
-        outage = self.outage_execution_schedule(grid=self.grid_state(), stamp=now)
-        if outage.get("valid") and blocked(now, now+15, outage.get("outages", [])):
-            return
+        # Reclose an opt-in protective supply relay only with verified OFF
+        # thermostat and safe electrical evidence. The planner schedule
+        # decides automatic heating, not the protective relay.
         if not self._on_loop(self._async_claim_kws_restore):
             return
         success = False
@@ -2185,7 +2413,7 @@ class NativeController(HeatingClimate):
         owns_heat = accepted_owner or self.memory.get("owned") or any(
             e.get("action") == "HEAT" for e in tuple(hold.values()))
         if (not owns_heat or manual["armed"] != "on"
-                or manual["mode"] not in ("Автоматичне керування", "Штатний auto")
+                or manual["mode"] not in ("Автоматичне керування", "Штатний auto", MANUAL_UPPER_MODE)
                 or thermostat is None or thermostat.state not in ("heat", "auto")):
             return None
         target = number(thermostat.attributes.get("temperature"))
@@ -2291,12 +2519,12 @@ class NativeController(HeatingClimate):
         now = time.time()
         voltage = self.async_voltage_status()
         equipment = self.async_kws_status()
-        # Match the existing KWS policy: code 2 is undervoltage and is not
-        # an unrelated trip. A different explicit, fresh alarm invalidates
+        # Match KWS policy: documented single voltage faults (1 or 2) are
+        # recoverable after they clear. A different explicit alarm invalidates
         # the prior thermostat intent even if the alarm later clears.
         code = equipment.get("kws_fault")
         normal = (None,0,"0","off","none","unknown","unavailable")
-        explicit_other_fault = (code not in (2,"2") and (
+        explicit_other_fault = (not is_voltage_fault(code) and (
             equipment.get("kws_fault_state") not in normal or code not in normal
             or (equipment.get("hard_stop") and equipment.get("reason")=="kws_protection")))
         if explicit_other_fault and any(
@@ -2446,6 +2674,14 @@ class NativeController(HeatingClimate):
                     blocked, hard = not report["ready"], report.get("hard_stop")
                 return blocked and (hard or (
                     token is not None and token == self._async_safety_stop_token(accepted_owner=True)))
+            upper_stop = getattr(self, "_manual_upper_stop", None)
+            if upper_stop is not None:
+                manual = self.async_manual_snapshot()
+                thermostat = self.hass.states.get(self.args["thermostat"])
+                return (self._manual_upper_run is upper_stop[0] and upper_stop[1] == manual["signature"]
+                        and self.cfg.get("allow_actuation")
+                        and self._thermostat_dispatch_signature(thermostat) == upper_stop[2]
+                        and self._manual_upper_run.get("stop_pending"))
             day_stop = getattr(self, "_day_fallback_stop", None)
             if day_stop is not None:
                 manual, _, signature, owned = self._async_fallback_snapshot()
@@ -2456,7 +2692,8 @@ class NativeController(HeatingClimate):
             if getattr(self, "_recovery_inflight", False):
                 manual = self.async_manual_snapshot()
                 return (manual["signature"] == self._dispatch_manual_signature
-                        and manual["armed"] == "on" and manual["mode"] == "Автоматичне керування")
+                        and manual["armed"] == "on" and (manual["mode"] == "Автоматичне керування"
+                            or self._manual_upper_authorized(manual)))
             return True
         if not self.async_voltage_status()["voltage_qualified"]:
             return False
@@ -2512,6 +2749,25 @@ class NativeController(HeatingClimate):
                     if (data.get("hvac_mode") != "auto" or signature[0] != proof[0][0]
                             or not (pending_target or confirmed_target)):
                         return False
+        live_mode = self.hass.states.get(self.args["mode"])
+        if self._manual_upper_dispatch is not None or (live_mode and live_mode.state == MANUAL_UPPER_MODE):
+            manual = self.async_manual_snapshot()
+            ticket = self._manual_upper_dispatch
+            if (not ticket or ticket is not self._manual_upper_run
+                    or not self._manual_upper_authorized(manual)
+                    or (self.command_ledger_status or {}).get("fenced", True)
+                    or not self.async_kws_status().get("ready")
+                    or self.grid_state() != "on"
+                    or self._manual_verified_power(time.time())[0] is None
+                    or not self._async_positive_temperature_ready()):
+                return False
+            desired = self._async_manual_upper_temperature()
+            if desired["reason"] != "ready":
+                return False
+            if service == "set_temperature":
+                return number(data.get("temperature")) == desired["setpoint"]
+            return (service == "set_hvac_mode" and data.get("hvac_mode") == "heat"
+                    and number(thermostat.attributes.get("temperature")) == desired["setpoint"])
         try:
             current = float(thermostat.attributes["current_temperature"])
             target = float(data.get("temperature", thermostat.attributes.get("temperature")))
@@ -2567,7 +2823,7 @@ class NativeController(HeatingClimate):
                 self.save()
             return False
         active = (self.cfg.get("allow_actuation") and self.raw("armed") == "on"
-                  and self.raw("mode") in ("Автоматичне керування", "Штатний auto"))
+                  and self.raw("mode") in ("Автоматичне керування", "Штатний auto", MANUAL_UPPER_MODE))
         hard = self._on_loop(self._thermostat_voltage_stop_required,report) and self.cfg.get("allow_actuation")
         if not active and not (hard and self.cfg.get("power_accounting_method") == "kws"):
             return False
@@ -2662,7 +2918,241 @@ class NativeController(HeatingClimate):
         return (any(seg["start"] <= now < seg["end"] for seg in self.memory.get("planned_heat_segments", []))
                 or self.minimum_heat_commit(now, grid, False, room))
 
+    def _cancel_manual_upper(self, *, external=False):
+        run = self._manual_upper_run
+        if run is not None and (not external or run.get("stop_pending")
+                                or self.async_manual_snapshot()["mode"] == MANUAL_UPPER_MODE):
+            run["status"] = "cancelled"
+            self._boiler_response_token = None
+            run["stop_pending"] = bool(not external and self.memory.get("owned"))
+            if external:
+                # Explicit thermostat changes must never be overwritten.
+                self.memory["owned"] = False
+
+    def _manual_upper_authorized(self, manual):
+        run = self._manual_upper_run
+        return bool(run and run["status"] in ("active", "waiting_safety")
+                    and manual["signature"] == run["signature"]
+                    and manual["mode"] == MANUAL_UPPER_MODE and manual["armed"] == "on"
+                    and self._running and self._writer and not self._closing
+                    and self.cfg.get("allow_actuation")
+                    and not self.memory.get("state_load_error")
+                    and not getattr(self, "settings_transaction", False)
+                    and not self.update_in_progress()
+                    and self.cfg.get("power_accounting_method") == "kws")
+
+    @callback
+    def _async_manual_upper_temperature(self):
+        """Fresh physical inputs only; no forecast, model or backup-room inference."""
+        now = time.time()
+        result = {"room": None, "upper": None, "setpoint": None, "reason": "temperature_unqualified"}
+        def current(role, age, attribute=None):
+            entity = self.cfg.get(role)
+            row = self.hass.states.get(entity) if entity else None
+            try:
+                value = float(row.state if attribute is None else row.attributes.get(attribute))
+                return value if isfinite(value) and -5 <= now-row.last_reported.timestamp() <= age else None
+            except (AttributeError, TypeError, ValueError):
+                return None
+        upper_role = "upper"
+        if self.cfg.get("night_upper"):
+            start, end = self.raw("sleep_start"), self.raw("sleep_end")
+            if not isinstance(start, str) or not isinstance(end, str) or len(start) < 5 or len(end) < 5:
+                return result
+            if in_window(self.now(), start, end):
+                upper_role = "night_upper"
+        upper_entity = self.cfg.get(upper_role)
+        row = self.hass.states.get(upper_entity) if upper_entity else None
+        upper = number(row.state) if row else None
+        room = current("room", self.cfg.get("room_max_age", 14400))
+        result.update(room=room, upper=upper)
+        if (room is None or not 5 < room < 40 or upper is None or not 5 < upper < 40
+                or getattr(self, "temperature_quality", {}).get("primary_status") != "normal"
+                or (self.memory.get("room_source_check") or {}).get("status") in ("pending", "room_source_disagreement")):
+            return result
+        if room >= upper:
+            result["reason"] = "upper_reached"
+            return result
+        probe = current("return", self.cfg.get("return_max_age", 1200))
+        thermostat = self.hass.states.get(self.cfg.get("thermostat"))
+        current_temp = current("thermostat", self.cfg.get("thermostat_temperature_max_age", 5400), "current_temperature")
+        if probe is None or not 0 < probe < self.cfg.get("return_limit", 50) or thermostat is None:
+            return result
+        if current_temp is None or not 5 < current_temp < 40 or thermostat.state not in ("heat", "auto", "off"):
+            return result
+        attrs = thermostat.attributes
+        step = number(attrs.get("target_temp_step")) or .5
+        minimum, maximum = number(attrs.get("min_temp")), number(attrs.get("max_temp"))
+        setpoint = round((current_temp+2)/step)*step if step > 0 else None
+        if (setpoint is None or minimum is None or maximum is None
+                or not minimum <= setpoint <= maximum or setpoint <= current_temp):
+            return result
+        return dict(result, setpoint=setpoint, reason="ready")
+
+    def publish_control_decision(self, action, reason, demand, thermostat, **attributes):
+        if self.raw("mode") == MANUAL_UPPER_MODE:
+            self._manual_upper_control_attrs = dict(attributes, thermostat_temperature=thermostat)
+            return
+        return super().publish_control_decision(action, reason, demand, thermostat, **attributes)
+
+    def _publish_manual_upper(self, status, target, reason):
+        # Plan calculations remain available, but never imply applied execution.
+        plan = self.memory.get("plan_execution")
+        if isinstance(plan, dict):
+            plan.update(status="advisory", intended_action="manual_upper")
+        context = getattr(self, "decision_context", None)
+        if isinstance(context, dict):
+            context.update(action="manual_upper", reason=reason, planned_demand=False,
+                           demand=status=="active")
+        attrs = dict(getattr(self, "_manual_upper_control_attrs", {}))
+        attrs.update(friendly_name="Клімат — контролер", mode=MANUAL_UPPER_MODE,
+                     reason=reason, proposed_action=reason, control_method="manual_upper",
+                     manual_upper_status=status, manual_upper_target=target,
+                     upper_temperature=target, grid=self.grid_state())
+        self.publish("sensor.heating_controller", "Ручний нагрів", **attrs)
+
+    def _manual_upper_stop_owned(self, run, manual):
+        signature = self._on_loop(lambda: self._thermostat_dispatch_signature(
+            self.hass.states.get(self.args["thermostat"])))
+        if not signature or signature[0] not in ("off", "auto", "heat"):
+            return False
+        if signature[0] == "off" and not (self.command_ledger_status or {}).get("fenced", True):
+            if self._pending_command_evidence:
+                return False
+            run.update(stop_pending=False, stop_attempts=0, stop_attempt_at=0)
+            self.memory.update(last_command="off", owned=False)
+            return True
+        if self._pending_command_evidence and any(e.get("service") == "set_hvac_mode"
+                and e.get("data", {}).get("hvac_mode") == "off" for e in self._pending_command_evidence.values()):
+            return False
+        attempts = run.get("stop_attempts", 0)
+        if attempts >= 8 or time.time()-run.get("stop_attempt_at", 0) < min(300, 15*2**attempts):
+            return False
+        run.update(stop_attempt_at=time.time(), stop_attempts=attempts+1)
+        self._manual_upper_stop = (run, manual["signature"], signature)
+        self._dispatch_action = "off"
+        try:
+            self.command_pending_until = time.time()+20
+            self._recovery_inflight = bool(signature[0] == "off")
+            if self.call_service("climate/set_hvac_mode", entity_id=self.cfg["thermostat"], hvac_mode="off") is False:
+                return False
+            self.memory.update(expected_mode="off", expected_setpoint=signature[1],
+                last_command="off", command_at=time.time(),
+                command_generation=self.memory.get("command_generation", 0)+1)
+            self._boiler_response_token = None
+            confirmed = self._on_loop(lambda: self.hass.states.get(self.args["thermostat"]).state == "off")
+            run["stop_pending"] = not confirmed or bool(self._pending_command_evidence)
+            if not run["stop_pending"]:
+                run.update(stop_attempts=0, stop_attempt_at=0)
+                self.memory["owned"] = False
+            self.save()
+            return not run["stop_pending"]
+        finally:
+            self._recovery_inflight = False
+            self._dispatch_action = None
+            self._manual_upper_stop = None
+
+    def _apply_manual_upper(self):
+        manual = self._remember_manual_snapshot()
+        run = self._manual_upper_run
+        if run and not self._manual_upper_authorized(manual) and run["status"] in ("active", "waiting_safety"):
+            self._cancel_manual_upper()
+        self.source_temperature()
+        desired = self._on_loop(self._async_manual_upper_temperature)
+        upper = desired["upper"]
+        if run:
+            run["upper"] = upper
+            if run["status"] in ("active", "waiting_safety") and desired["reason"] == "upper_reached":
+                run.update(status="complete", stop_pending=True)
+        # The installed opt-in voltage safety remains independent of mode.
+        if self.apply_voltage_stop():
+            if run and run["status"] in ("active", "waiting_safety"):
+                run["status"]="waiting_safety"
+                self._publish_manual_upper("waiting_safety", run.get("upper"),
+                                           "Очікування нормальної напруги")
+            elif run and run.get("stop_pending"):
+                self._manual_upper_stop_owned(run, manual)
+                self._publish_manual_upper("waiting_safety" if run.get("stop_pending") else run["status"],
+                                           upper, "Досягнуто верхню межу · захисна зупинка")
+            return
+        equipment = self._on_loop(self.async_kws_status)
+        fault = equipment.get("kws_fault")
+        if (run and run["status"] in ("active", "waiting_safety") and not is_voltage_fault(fault)
+                and (equipment.get("kws_fault_state") == "on"
+                     or fault not in (None, 0, "0", "off", "none", "unknown", "unavailable"))):
+            self._cancel_manual_upper()
+        if equipment.get("hard_stop") and self.raw("thermostat") in ("heat", "auto"):
+            self._call_safety_stop("kws", True)
+            if run and run["status"] in ("active", "waiting_safety"):
+                run["status"]="waiting_safety"
+                self._publish_manual_upper("waiting_safety",run.get("upper"),"Очікування готовності KWS")
+            elif run and run.get("stop_pending"):
+                self._publish_manual_upper("waiting_safety",upper,"Захисна зупинка · очікуємо підтвердження")
+            return
+        if run is None:
+            reason = "Після запуску контролера ручний запит не відновлено; обери режим заново"
+            if self.raw("thermostat") in ("heat", "auto"):
+                reason += " · попередній режим термостата не вимкнено; перевір його стан"
+            return self._publish_manual_upper("cancelled", None, reason)
+        if run["status"] in ("active", "waiting_safety"):
+            if desired["reason"] == "upper_reached":
+                run.update(status="complete", stop_pending=True)
+            elif (self.grid_state() != "on" or not equipment.get("ready")
+                    or desired["reason"] != "ready"
+                    or self._manual_verified_power(time.time())[0] is None
+                    or (self.command_ledger_status or {}).get("fenced", True)):
+                run.update(status="waiting_safety", stop_pending=bool(self.memory.get("owned")))
+            elif run.get("stop_pending"):
+                run["status"] = "waiting_safety"
+            else:
+                run.update(status="active", stop_pending=False)
+                self._manual_upper_dispatch = run
+                self._dispatch_manual_signature = manual["signature"]
+                self._dispatch_manual_epoch = self.memory["native_manual_epoch"]
+                self._dispatch_action = "heat"
+                try:
+                    target = desired["setpoint"]
+                    thermostat = self._on_loop(lambda:self.hass.states.get(self.args["thermostat"]))
+                    changed = number(thermostat.attributes.get("temperature")) != target
+                    if changed or thermostat.state != "heat" or not self.memory.get("owned"):
+                        self.command_pending_until = time.time()+20
+                    if changed:
+                        if self.call_service("climate/set_temperature", entity_id=self.cfg["thermostat"], temperature=target) is False:
+                            return
+                    if changed or thermostat.state != "heat" or not self.memory.get("owned"):
+                        if self.call_service("climate/set_hvac_mode", entity_id=self.cfg["thermostat"], hvac_mode="heat") is False:
+                            return
+                        if self.memory.get("last_command") != "heat":
+                            self.memory["command_at"]=time.time()
+                            self.memory["heat_session_start_energy"]=self.val("energy")
+                        self.memory.update(expected_mode="heat", expected_setpoint=target, owned=True,
+                            last_command="heat", command_generation=self.memory.get("command_generation",0)+1)
+                        self.memory["command_diagnostic"]=dict(action="heat",requested_mode="heat",
+                            requested_setpoint=target,status="service_returned",service_returned_at=time.time())
+                        self.run_in(self.verify_command,12,expected="heat",target=target,
+                                    generation=self.memory["command_generation"])
+                        self.save()
+                finally:
+                    self._dispatch_action = None
+                    self._manual_upper_dispatch = None
+                    self._dispatch_manual_signature = None
+                    self._dispatch_manual_epoch = None
+        if run.get("stop_pending") and self.cfg.get("allow_actuation"):
+            self._manual_upper_stop_owned(run, manual)
+        labels={"active":"Ручний нагрів до верхньої межі",
+                "waiting_safety":"Очікування безпечних умов",
+                "complete":"Досягнуто верхню межу — нагрів завершено",
+                "cancelled":"Ручний нагрів скасовано"}
+        reason = labels[run["status"]]
+        if run.get("stop_pending"):
+            reason += (" · потрібне ручне підтвердження вимкнення" if run.get("stop_attempts",0)>=8
+                       else " · очікується підтвердження вимкнення")
+        self._publish_manual_upper("waiting_safety" if run.get("stop_pending") else run["status"],upper,reason)
+
     def apply_action(self, action, once):
+        if self.raw("mode") == MANUAL_UPPER_MODE:
+            self._manual_upper_tick_seen = True
+            return self._apply_manual_upper()
         if self.apply_voltage_stop():
             # A soft voltage hold must not hide a positive KWS trip. A hard
             # voltage stop already dispatched through its own safety path.
@@ -2676,6 +3166,21 @@ class NativeController(HeatingClimate):
                         self.record_failure("equipment_stop", exc)
             return
         equipment = self._on_loop(self.async_kws_status)
+        run = self._manual_upper_run
+        if run is not None and run.get("stop_pending"):
+            # Exhausted ordinary/manual STOP retries must never suppress
+            # independently established physical KWS or voltage hazards.
+            if equipment.get("hard_stop") and self.raw("thermostat") in ("heat", "auto"):
+                try:
+                    self._call_safety_stop("kws", True)
+                except Exception as exc:
+                    self.record_failure("equipment_stop", exc)
+                return
+            manual = self._remember_manual_snapshot()
+            self._manual_upper_stop_owned(run, manual)
+            if not run.get("stop_pending"):
+                self._manual_upper_run = None
+            return
         fenced = (self.command_ledger_status or {}).get("fenced", True)
         automatic_fence = (fenced and self.raw("mode") == "Автоматичне керування" and self.raw("armed") == "on")
         if (not fenced and equipment.get("continue_allowed") and
@@ -2919,6 +3424,9 @@ class NativeController(HeatingClimate):
             self._fan_dispatch_epoch = None
 
     def publish(self, entity, state, **attributes):
+        if entity == "binary_sensor.heating_actuation_permitted" and self.raw("mode") == MANUAL_UPPER_MODE:
+            allowed = self._manual_upper_authorized(self._on_loop(self.async_manual_snapshot))
+            state = "on" if allowed and not (self.command_ledger_status or {}).get("fenced", True) else "off"
         if entity=="sensor.heating_model":
             report=self._learning_status
             checkpoint=self.memory.get("online_learning") or {}
@@ -3035,7 +3543,8 @@ class NativeController(HeatingClimate):
                 computation_alive=0 <= now-last_tick < 45,
                 equipment=getattr(self, "equipment_status", {"ready": False, "reason": "not_verified"}),
                 command_authorized=bool(self._writer and self.memory.get("native_manual_signature")
-                    and self.raw("armed") == "on" and self.raw("mode") == "Автоматичне керування"
+                    and self.raw("armed") == "on" and (self.raw("mode") == "Автоматичне керування"
+                        or self._manual_upper_authorized(self._on_loop(self.async_manual_snapshot)))
                     and not (self.command_ledger_status or {}).get("fenced", True)),
                 physical_heating_confirmed=bool(observation.get("quality") == "measured"
                     and 0 <= now-observation.get("at", 0) <= 180 and
