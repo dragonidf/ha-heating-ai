@@ -907,6 +907,17 @@ def main(engine='chromium'):
             assert page.locator('.boiler-card').get_attribute('data-heating')=='true'
             assert '6,4' in page.locator('.source-reading').inner_text()
             page.evaluate("""setHeatingScenario({
+                'input_select.heating_mode':{state:'Ручний нагрів'},
+                'sensor.heating_controller':{attributes:{mode:'Ручний нагрів',manual_upper_status:'active',manual_upper_target:22.2}}
+            })""")
+            assert 'Ручний нагрів' in page.locator('.status-kicker').inner_text()
+            assert '22,2' in page.locator('.next-action').inner_text()
+            page.evaluate("""setHeatingScenario({
+                'sensor.heating_controller':{attributes:{manual_upper_status:'complete'}},
+                'sensor.heating_power_confirmed':{state:'0',attributes:{timestamp:new Date().toISOString(),confirmation_pending:false}}
+            })""")
+            assert 'Верхню межу досягнуто' in page.locator('.next-action').inner_text()
+            page.evaluate("""setHeatingScenario({
                 'input_select.heating_mode':{state:'Автоматичне керування'},
                 'sensor.heating_controller':{attributes:{mode:'Автоматичне керування'}},
                 'sensor.heating_system_settings':{attributes:{values:{...mockHass.states['sensor.heating_system_settings'].attributes.values,boiler_power_mode:'fixed_9'}}},

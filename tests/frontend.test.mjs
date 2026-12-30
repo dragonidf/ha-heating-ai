@@ -1163,3 +1163,20 @@ test('forecast comfort band follows the exact same-plan wake time, not the prece
   tail.curve.at(-1).ts+=60;
   assert.ok(Math.abs(widths()[0]/span-1800/172800)<1e-8);
 });
+
+test('manual upper heating never presents the advisory plan as the next action',()=>{
+  const p=Object.create(HeatingAIPanel.prototype);
+  const states={mode:'Ручний нагрів',heartbeat:new Date().toISOString(),alive:'on',permitted:'on',temperature:'21'};
+  const attrs={controller:{quality:true,manual_upper_status:'active',manual_upper_target:22.2},grid_status:{raw:'on'},forecast:{created_at:new Date().toISOString(),heat_segments:[{start:Date.now()/1000+600,end:Date.now()/1000+1200}]}};
+  p.state=k=>states[k]||'off';p.attrs=k=>attrs[k]||{};
+  p.boilerActual=()=>({heating:false,power:0});p.controllerHealth=()=>({severity:'info',message:'',stale:false});
+  p.equipmentReadiness=()=>({configured:false});p.equipmentPlanPending=()=>false;
+  assert.match(p.nextHeatText(),/ручн/i);
+  assert.match(p.overviewAction().value,/22,2/);
+  assert.doesNotMatch(p.overviewStatus().label,/за планом/);
+  attrs.controller.manual_upper_status='complete';states.permitted='off';states.temperature='22.2';attrs.controller.upper_temperature=22.2;
+  assert.match(p.overviewAction().value,/досягнут/i);
+  assert.match(p.overviewStatus().label,/досягнут/i);
+  attrs.grid_status.raw='off';
+  assert.equal(p.overviewStatus().label,'Немає електромережі');
+});

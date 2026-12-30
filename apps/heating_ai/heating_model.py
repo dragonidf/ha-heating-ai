@@ -1469,7 +1469,7 @@ def learn(model, samples, baseline=None):
 
 def decide(mode, armed, allow_actuation, room, probe_ok, grid, thermostat_ok, power_ok,
            model_ready, demand, settings_valid=True):
-    if not allow_actuation or not armed or mode == "Спостереження":
+    if not allow_actuation or not armed or mode in ("Спостереження", "Ручний нагрів"):
         return "observe"
     if mode == "Вимкнено":
         return "release"
