@@ -913,7 +913,10 @@ def main(engine='chromium'):
             assert 'Ручний нагрів' in page.locator('.status-kicker').inner_text()
             assert '22,2' in page.locator('.next-action').inner_text()
             page.evaluate("""setHeatingScenario({
-                'sensor.heating_controller':{attributes:{manual_upper_status:'complete'}},
+                'input_select.heating_mode':{state:'Ручний нагрів'},
+                'sensor.heating_controller':{state:'Ручний нагрів',attributes:{mode:'Ручний нагрів',manual_upper_status:'complete',manual_upper_target:22.2}},
+                'binary_sensor.heating_actuation_permitted':{state:'off'},
+                'binary_sensor.heating_boiler_active':{state:'off'},
                 'sensor.heating_power_confirmed':{state:'0',attributes:{timestamp:new Date().toISOString(),confirmation_pending:false}}
             })""")
             assert 'Верхню межу досягнуто' in page.locator('.next-action').inner_text()
