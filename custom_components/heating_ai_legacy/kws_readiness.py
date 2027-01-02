@@ -283,12 +283,18 @@ class KWSRestorePolicy:
             recent_on = (self.previous_grid == 'on' and self.previous_relay == 'on'
                          and self.last_ready_at is not None and
                          0 <= now-self.last_ready_at <= 180)
-            self.outage_at = now if recent_on else None
-            self.witnessed_blackout = recent_on
-            self.attempted = self.inflight = False
-            self.outage_fault_seen = False
-            self.voltage_only = False
-            self.corroborated_stop_id = None
+            continuing = (self.witnessed_blackout and self.outage_at is not None
+                          and not self.attempted and not self.inflight)
+            # A second confirmed loss before our first attempt is part of the
+            # same recovery episode. Its new grid epoch and fresh samples
+            # still must qualify; no extra attempt is granted.
+            if not continuing:
+                self.outage_at = now if recent_on else None
+                self.witnessed_blackout = recent_on
+                self.attempted = self.inflight = False
+                self.outage_fault_seen = False
+                self.voltage_only = False
+                self.corroborated_stop_id = None
             self.status = 'waiting_grid' if self.outage_at is not None else 'no_previous_on_proof'
         # A fresh fault and OFF relay immediately after previously qualified
         # ON also establishes an isolated voltage episode without a grid loss.
@@ -359,8 +365,11 @@ class KWSRestorePolicy:
                 or now-max(grid_at,self.outage_at) < max(120, delay)
                 or now-stable_at < max(120, delay)
                 or (self.witnessed_blackout and stable_at < grid_at)
-                or now-(stable_at if self.witnessed_blackout else max(grid_at,self.outage_at))
-                    > max(600, delay+180)):
+                # No blind time expiry for an unconsumed, witnessed
+                # blackout. Current telemetry and one-shot claim still gate
+                # reclosure; retain the bounded isolated-trip window.
+                or (not self.witnessed_blackout
+                    and now-max(grid_at,self.outage_at) > max(600, delay+180))):
             return False
         # Fresh post-return OFF and cleared-fault reports are required, not
         # stale values from before a power failure or before a trip.
