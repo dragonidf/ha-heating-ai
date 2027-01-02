@@ -2278,6 +2278,7 @@ class NativeController(HeatingClimate):
             if enabled:
                 self._async_confirm_kws_overvoltage(now, self.equipment_status)
             self.equipment_status["kws_restore_evidence"] = ("hardware_voltage_alarm" if restore.outage_fault_seen
+                    else "witnessed_blackout" if restore.witnessed_blackout
                     else "independent_overvoltage_and_relay_transition" if restore.corroborated_stop_id else None)
             self.equipment_status["kws_auto_restore"] = enabled
             self.equipment_status["kws_restore_status"] = restore.status
@@ -2354,7 +2355,7 @@ class NativeController(HeatingClimate):
                                self.kws_restore.outage_at or now) <= thermostat.last_reported.timestamp() <= now+5
                     or now-thermostat.last_reported.timestamp() > 180):
                 return False
-            if not self.kws_restore.outage_fault_seen:
+            if not (self.kws_restore.outage_fault_seen or self.kws_restore.witnessed_blackout):
                 ticket = self._voltage_restore_ticket
                 if (ticket is None or ticket["stop_id"] != self.kws_restore.corroborated_stop_id
                         or self.cfg.get("voltage_thermostat_restore") != "enabled"
