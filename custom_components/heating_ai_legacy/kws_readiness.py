@@ -206,6 +206,7 @@ class KWSRestorePolicy:
         self.previous_ready = False
         self.last_ready_at = None
         self.outage_at = None
+        self.witnessed_blackout = False
         self.outage_fault_seen = False
         self.voltage_only = False
         self.corroborated_stop_id = None
@@ -216,8 +217,13 @@ class KWSRestorePolicy:
         self.unknown_since = None
         self.unknown_grace_seconds = 120
 
+    @property
+    def recovery_authorized(self):
+        return self.witnessed_blackout or self.outage_fault_seen or bool(self.corroborated_stop_id)
+
     def cancel(self, reason):
         self.outage_at = None
+        self.witnessed_blackout = False
         self.outage_fault_seen = False
         self.voltage_only = False
         self.corroborated_stop_id = None
@@ -263,7 +269,14 @@ class KWSRestorePolicy:
             else:
                 self.unknown_since = None
         elif grid == 'off' and self.previous_grid != 'off':
-            self.outage_at = now if self.previous_grid == 'on' and self.previous_ready else None
+            # A real power-loss transition after qualified ON can erase the
+            # KWS alarm before it is reported. Opt-in restoration of supply
+            # does not require evidence of an over/undervoltage trip.
+            recent_on = (self.previous_grid == 'on' and self.previous_relay == 'on'
+                         and self.last_ready_at is not None and
+                         0 <= now-self.last_ready_at <= 180)
+            self.outage_at = now if recent_on else None
+            self.witnessed_blackout = recent_on
             self.attempted = self.inflight = False
             self.outage_fault_seen = False
             self.voltage_only = False
@@ -313,7 +326,7 @@ class KWSRestorePolicy:
                     and report.get('kws_link_fresh') and relay == 'off'
                     and report.get('kws_status') in ('off', 'standby')
                     and report.get('kws_fault_state') == 'off' and fault in (0, '0', 'off', 'none')
-                    and not (self.outage_at is not None and (self.outage_fault_seen or self.corroborated_stop_id))):
+                    and not (self.outage_at is not None and self.recovery_authorized)):
                 self.status = 'manual_confirmation_required'
         self.previous_grid = grid
         self.previous_relay = relay
@@ -323,7 +336,7 @@ class KWSRestorePolicy:
 
     def eligible(self, now, report, voltage, delay, *, claimed=False):
         if (self.manual_hold or self.unknown_since is not None or self.outage_at is None
-                or not (self.outage_fault_seen or self.corroborated_stop_id)
+                or not self.recovery_authorized
                 or (self.attempted and not (claimed and self.inflight)) or
                 report.get('grid_state') != 'on' or
                 not report.get('voltage_qualified') or not report.get('kws_link_fresh') or
@@ -337,7 +350,9 @@ class KWSRestorePolicy:
                 (not self.voltage_only and grid_at <= self.outage_at)
                 or now-max(grid_at,self.outage_at) < max(120, delay)
                 or now-stable_at < max(120, delay)
-                or now-max(grid_at,self.outage_at) > max(600, delay+180)):
+                or (self.witnessed_blackout and stable_at < grid_at)
+                or now-(stable_at if self.witnessed_blackout else max(grid_at,self.outage_at))
+                    > max(600, delay+180)):
             return False
         # Fresh post-return OFF and cleared-fault reports are required, not
         # stale values from before a power failure or before a trip.
@@ -355,7 +370,7 @@ class KWSRestorePolicy:
         return True
 
     def claim(self):
-        if (self.outage_at is None or not (self.outage_fault_seen or self.corroborated_stop_id) or self.attempted
+        if (self.outage_at is None or not self.recovery_authorized or self.attempted
                 or self.manual_hold or self.unknown_since is not None):
             return False
         self.attempted = self.inflight = True
