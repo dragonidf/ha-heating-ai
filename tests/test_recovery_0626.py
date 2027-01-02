@@ -203,7 +203,7 @@ class Recovery0626Tests(unittest.IsolatedAsyncioTestCase):
                     hass.rows['climate.boiler'].last_reported=datetime.fromtimestamp(1200,timezone.utc)
                     app.voltage_status=dict(policy_fixtures.KWSRestorePolicyTests.voltage,voltage_source='input')
                     with patch.object(component.time,'time',return_value=1200):
-                        self.assertEqual(app._async_kws_restore_gate(healthy),evidence=='all')
+                        self.assertEqual(app._async_kws_restore_gate(healthy), evidence in ('all','early_only','old_relay_off','no_ticket'))
                         if evidence=='all':
                             for altered in (dict(kws_fault='unknown'),dict(kws_link_fresh=False),
                                             dict(stable_since=1081),dict(kws_phases_v=[230,0,230])):
