@@ -322,14 +322,59 @@ class KWSRestorePolicyTests(unittest.TestCase):
                 self.assertFalse(p.eligible(1150, self.restored(), self.voltage, 120))
                 self.assertFalse(p.claim())
 
-    def test_expired_recovery_epoch_and_stale_fault_do_not_authorize(self):
-        p = self.outage()
+    def test_expired_isolated_trip_and_stale_fault_do_not_authorize(self):
+        p = KWSRestorePolicy()
+        p.observe(1000, {"grid_state": "on", "ready": True,
+                         "kws_relay_state": "on"}, True)
+        p.observe(1015, {"grid_state": "on", "ready": False,
+                         "kws_relay_state": "off", "kws_fault_state": "on",
+                         "kws_fault": 2, "kws_fault_at": 1015}, True)
+        self.assertTrue(p.voltage_only)
         self.assertFalse(p.eligible(1800, self.restored(
             kws_relay_at=1799, kws_status_at=1799, kws_fault_at=1799),
             self.voltage, 120))
+        p = self.outage()
         self.assertFalse(p.eligible(1400, self.restored(
             kws_relay_at=1399, kws_status_at=1399, kws_fault_at=1100),
             self.voltage, 120))
+
+    def test_witnessed_blackout_waits_for_late_fresh_equipment_without_expiry(self):
+        p = self.outage()
+        r = self.restored(kws_link_fresh=False)
+        p.observe(1150,r,True)
+        self.assertFalse(p.eligible(1150,r,self.voltage,120))
+        stale = self.restored(kws_relay_at=2300,kws_status_at=2300,kws_fault_at=1100)
+        p.observe(2300,stale,True)
+        self.assertFalse(p.eligible(2300,stale,self.voltage,120))
+        fresh = self.restored(kws_relay_at=2400,kws_status_at=2400,kws_fault_at=2400)
+        p.observe(2400,fresh,True)
+        self.assertTrue(p.eligible(2400,fresh,self.voltage,120))
+        self.assertTrue(p.claim())
+        p.finish(False)
+        self.assertFalse(p.claim())
+
+    def test_witnessed_blackout_survives_second_confirmed_loss_before_attempt_only(self):
+        for case in ("pending","attempted","manual_off","non_voltage_alarm"):
+            with self.subTest(case=case):
+                p = self.outage()
+                r = self.restored()
+                p.observe(1150,r,True)
+                self.assertTrue(p.eligible(1150,r,self.voltage,120))
+                if case == "attempted":
+                    self.assertTrue(p.claim())
+                    p.finish(False)
+                elif case == "manual_off":
+                    p.manual_intent("turn_off")
+                elif case == "non_voltage_alarm":
+                    p.observe(1160,self.restored(kws_fault_state="on",kws_fault=3),True)
+                p.observe(1170,{"grid_state":"off","ready":False,
+                    "kws_relay_state":"unavailable"},True)
+                r = self.restored(grid_since=3000,stable_since=3000,
+                    kws_relay_at=3120,kws_status_at=3120,kws_fault_at=3120)
+                p.observe(3120,r,True)
+                self.assertEqual(p.eligible(3120,r,self.voltage,120),case=="pending")
+                self.assertEqual(p.claim(),case=="pending")
+
 
     def test_restart_outage_cleared_standby_requires_manual_confirmation(self):
         p = KWSRestorePolicy()
