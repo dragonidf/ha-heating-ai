@@ -88,6 +88,8 @@ class NativeController(HeatingClimate):
         self._voltage_restore_ticket = None
         self._voltage_restore_dispatch = None
         self._voltage_restore_epoch = 0
+        self._blackout_stop_attempted = None
+        self._blackout_manual_change_at = 0.
         self._manual_energy_ending = False
         self._manual_upper_run = None
         self._manual_upper_selection = None
@@ -1475,6 +1477,7 @@ class NativeController(HeatingClimate):
                     or (domain == "homeassistant" and service in ("turn_on", "turn_off", "toggle"))):
                 target_data = {**(data.get("service_data") or {}), **(data.get("target") or {})}
                 if self._event_targets_thermostat(target_data):
+                    self._blackout_manual_change_at = time.time()
                     self._cancel_manual_upper(external=True)
                     self._revoke_day_heat_ownership()
             if domain == "number" and service == "set_value":
@@ -1582,13 +1585,16 @@ class NativeController(HeatingClimate):
         if context.id == self._context.id:
             return
         if (old is not None and old.attributes.get("preset_mode") != new.attributes.get("preset_mode")):
+            self._blackout_manual_change_at = time.time()
             self._revoke_voltage_restore()
         if getattr(context, "user_id", None) and (old is None or old.context.id != context.id):
+            self._blackout_manual_change_at = time.time()
             self._cancel_manual_upper(external=True)
             self._revoke_day_heat_ownership()
         elif (old is not None and old.state not in ("unknown", "unavailable")
                 and (old.state, number(old.attributes.get("temperature")))
                     != (new.state, number(new.attributes.get("temperature")))):
+            self._blackout_manual_change_at = time.time()
             if (self._manual_upper_run and self.async_voltage_status().get("voltage_qualified")
                     and self.async_kws_status().get("ready")):
                 self._cancel_manual_upper(external=True)
@@ -1807,10 +1813,17 @@ class NativeController(HeatingClimate):
         # Snapshot the exact thermostat immediately before our voltage OFF.
         # Only the matching HA_ECHO may subsequently create a restore ticket.
         restore = None
-        if domain == "climate" and not self._voltage_restore_dispatch:
-            self._revoke_voltage_restore()
         safety = getattr(self, "_safety_dispatch", None)
-        if (domain == "climate" and service == "set_hvac_mode"
+        blackout_stop = (domain == "climate" and service == "set_hvac_mode"
+                         and data.get("hvac_mode") == "off" and safety
+                         and safety[0] == "blackout_prepare")
+        if domain == "climate" and not self._voltage_restore_dispatch and not blackout_stop:
+            self._revoke_voltage_restore()
+        if blackout_stop:
+            # The original manual identity was captured while supply was
+            # safely isolated. Keep it through the second writer check.
+            restore = safety[1]
+        elif (domain == "climate" and service == "set_hvac_mode"
                 and data.get("hvac_mode") == "off" and safety
                 and (safety[0] == "voltage" or (safety[0] == "kws"
                      and self._on_loop(self._async_known_kws_voltage_trip)))):
@@ -2333,15 +2346,21 @@ class NativeController(HeatingClimate):
                 and type(at) in (int, float) and -5 <= time.time()-at <= 180)
 
     @callback
-    def _async_kws_restore_gate(self, report, *, claimed=False):
-        """Re-read physical inputs immediately before any relay energization."""
+    def _async_kws_restore_gate(self, report, *, claimed=False, pre_stop=None):
+        """Re-read physical inputs before supply reclosure or its safe STOP."""
+        pending = self._pending_command_evidence
+        own_stop = (pre_stop is not None and len(pending) == 1
+                    and all(e.get("action") == "STOP"
+                            and e.get("voltage_restore_candidate") is pre_stop
+                            and e.get("data",{}).get("hvac_mode") == "off"
+                            for e in pending.values()))
         if (not self._running or not self._writer or self._closing
                 or not self.cfg.get("allow_actuation")
                 or self.cfg.get("power_accounting_method") != "kws"
                 or self.cfg.get("kws_auto_restore") != "enabled"
                 or self.memory.get("state_load_error") or getattr(self, "settings_transaction", False)
-                or (self.command_ledger_status or {}).get("fenced", True)
-                or self._pending_command_evidence
+                or ((self.command_ledger_status or {}).get("fenced", True) and not own_stop)
+                or (pending and not own_stop)
                 or (self._equipment_service_task is not None and not self._equipment_service_task.done())
                 or self.update_in_progress()
                 or (self.memory.get("manual_energy") or {}).get("status") == "active"):
@@ -2350,11 +2369,30 @@ class NativeController(HeatingClimate):
         thermostat = self.hass.states.get(self.args["thermostat"])
         try:
             # Closing a supply relay must never be an unobserved heat start.
-            if (thermostat is None or thermostat.state != "off"
+            if (thermostat is None
                     or not max(report.get("grid_since") or now,
                                self.kws_restore.outage_at or now) <= thermostat.last_reported.timestamp() <= now+5
                     or now-thermostat.last_reported.timestamp() > 180):
                 return False
+            if pre_stop is None:
+                if thermostat.state != "off":
+                    return False
+            else:
+                manual = self.async_manual_snapshot()
+                p = self.kws_restore
+                if (claimed or not p.witnessed_blackout or p.outage_at is None
+                        or pre_stop["episode"] != p.outage_at or p.manual_hold
+                        or self._blackout_manual_change_at >= p.outage_at
+                        or self.cfg.get("voltage_thermostat_restore") != "enabled"
+                        or self.cfg.get("voltage_thermostat_protection", "enabled") != "enabled"
+                        or not self._voltage_restore_manual_authority(manual)
+                        or self.memory.get("owned") or self._voltage_restore_ticket is not None
+                        or pre_stop["manual"] != manual["signature"]
+                        or pre_stop["intent"] != self._voltage_restore_epoch
+                        or pre_stop["settings_revision"] != self.memory.get("system_settings_revision",0)
+                        or thermostat.state != pre_stop["mode"]
+                        or self._voltage_restore_target(thermostat) != pre_stop["target"]):
+                    return False
             if not (self.kws_restore.outage_fault_seen or self.kws_restore.witnessed_blackout):
                 ticket = self._voltage_restore_ticket
                 if (ticket is None or ticket["stop_id"] != self.kws_restore.corroborated_stop_id
@@ -2381,6 +2419,39 @@ class NativeController(HeatingClimate):
         report = self.async_kws_status()
         return self._async_kws_restore_gate(report) and self.kws_restore.claim()
 
+    @callback
+    def _async_claim_blackout_stop(self):
+        report = self.async_kws_status()
+        p = self.kws_restore
+        if (not p.witnessed_blackout or p.outage_at is None
+                or self._blackout_stop_attempted == p.outage_at
+                or self._voltage_restore_ticket is not None):
+            return None
+        candidate = self._async_voltage_restore_candidate()
+        if candidate is None:
+            return None
+        candidate["episode"] = p.outage_at
+        if not self._async_kws_restore_gate(report, pre_stop=candidate):
+            return None
+        self._blackout_stop_attempted = p.outage_at
+        return candidate
+
+    def _try_blackout_stop(self):
+        # A manual thermostat can survive the blackout still requesting HEAT
+        # or AUTO. Isolate that request via the existing STOP journal before
+        # restoring supply; replay only the resulting exact confirmed ticket.
+        candidate = self._on_loop(self._async_claim_blackout_stop)
+        if candidate is None:
+            return
+        self._safety_dispatch = ("blackout_prepare", candidate)
+        try:
+            self.call_service("climate/set_hvac_mode",
+                              entity_id=self.cfg["thermostat"], hvac_mode="off")
+        except Exception as exc:
+            self.record_failure("blackout_stop", exc)
+        finally:
+            self._safety_dispatch = None
+
     def _try_kws_restore(self):
         # One attempt per observed outage; no retry after a trip, command error,
         # HA restart or manual override. The normal plan still controls heat.
@@ -2389,6 +2460,7 @@ class NativeController(HeatingClimate):
         # thermostat and safe electrical evidence. The planner schedule
         # decides automatic heating, not the protective relay.
         if not self._on_loop(self._async_claim_kws_restore):
+            self._try_blackout_stop()
             return
         success = False
         try:
@@ -2666,6 +2738,8 @@ class NativeController(HeatingClimate):
                 kind, token = safety
                 if not self.cfg.get("allow_actuation"):
                     return False
+                if kind == "blackout_prepare":
+                    return self._async_kws_restore_gate(self.async_kws_status(), pre_stop=token)
                 if kind == "voltage":
                     report = self.async_voltage_status()
                     blocked = not report["voltage_qualified"]
