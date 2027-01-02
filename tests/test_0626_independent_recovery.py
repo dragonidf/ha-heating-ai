@@ -166,6 +166,42 @@ class RecoveryAcceptance(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(self.commands(hass,'switch'),[])
             self.assertEqual(self.commands(hass,'climate'),[])
 
+    async def test_manual_blackout_pre_stop_reclose_then_restore_exact_mode(self):
+        for previous in ("heat", "auto"):
+            with self.subTest(previous=previous):
+                with h.package(self.root/'package') as (component,_):
+                    hass,app=self.fixture(component,previous=previous)
+                    app.cfg['kws_auto_restore']='enabled'
+                    for t in (1000,1030,1060,1090,1120,1150):
+                        report=await self.observe(component,hass,app,t)
+                    self.assertTrue(report['ready'])
+                    await self.observe(component,hass,app,1180,grid='Відсутня мережа',
+                        relay='unavailable',status='unavailable',fault='unavailable',code='unknown',
+                        inlet=0.,kws='unavailable',delay='unavailable')
+                    self.assertIsNone(app._voltage_restore_ticket)
+                    for t in (2180,2210,2240,2270,2300,2330):
+                        await self.observe(component,hass,app,t,relay='off',status='standby',delay='unavailable')
+                        with patch.object(component.time,'time',return_value=t):
+                            await asyncio.to_thread(app._try_kws_restore)
+                        self.assertEqual(self.commands(hass,'switch'),[])
+                    self.assertEqual(hass.rows['climate.boiler'].state,'off')
+                    self.assertEqual([d['hvac_mode'] for _,d in self.commands(hass,'climate')],['off'])
+                    self.assertIsNotNone(app._voltage_restore_ticket)
+                    await self.observe(component,hass,app,2345,relay='off',status='standby',delay='unavailable')
+                    with patch.object(component.time,'time',return_value=2345):
+                        await asyncio.to_thread(app._try_kws_restore)
+                    self.assertEqual(self.commands(hass,'switch'),[('turn_on',{'entity_id':'switch.energy_meter_kotel'})])
+                    for t in (2360,2390,2420,2450,2480):
+                        report=await self.observe(component,hass,app,t,delay='unavailable')
+                        with patch.object(component.time,'time',return_value=t):
+                            await asyncio.to_thread(app._try_voltage_restore)
+                        if t<2480:self.assertEqual(hass.rows['climate.boiler'].state,'off')
+                    self.assertTrue(report['ready'])
+                    self.assertEqual(hass.rows['climate.boiler'].state,previous)
+                    self.assertEqual(hass.rows['climate.boiler'].attributes['temperature'],24)
+                    self.assertEqual([d['hvac_mode'] for _,d in self.commands(hass,'climate')],['off',previous])
+                    self.assertIsNone(app._voltage_restore_ticket)
+
     async def test_incident_replay_blackout_no_alarm_code_high_voltage_and_cached_delay(self):
         """Independent scaled timeline of the 30 December fault, no hardware code invention."""
         with h.package(self.root/'package') as (component,_):
