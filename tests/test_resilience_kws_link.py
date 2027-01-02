@@ -286,6 +286,26 @@ class KWSRestorePolicyTests(unittest.TestCase):
         self.assertTrue(p.eligible(2220, report, self.voltage, 120))
         self.assertTrue(p.claim())
 
+    def test_blackout_waits_for_known_contact_without_phase_but_not_unknown_contact(self):
+        for contact_on in (True, False):
+            with self.subTest(contact_on=contact_on):
+                p = KWSRestorePolicy()
+                p.observe(1000, {"grid_state": "on", "ready": True,
+                    "kws_relay_state": "on"}, True)
+                p.observe(1015, {"grid_state": "off", "ready": False,
+                    "kws_relay_state": "unavailable"}, True)
+                for stamp in (1030, 1200, 2100):
+                    unknown = self.restored(grid_state="unknown", grid_contact_on=contact_on,
+                        voltage_qualified=False, stable_since=None)
+                    p.observe(stamp, unknown, True)
+                    self.assertFalse(p.eligible(stamp, unknown, self.voltage, 120))
+                    self.assertFalse(p.claim())
+                report = self.restored(grid_since=2101, stable_since=2101,
+                    kws_relay_at=2221, kws_status_at=2221, kws_fault_at=2221)
+                p.observe(2221, report, True)
+                self.assertEqual(p.eligible(2221, report, self.voltage, 120),contact_on)
+                self.assertEqual(p.claim(),contact_on)
+
     def test_blackout_does_not_restore_manually_off_or_disabled_supply(self):
         for case in ("manual_off", "disabled", "unknown_prior", "non_voltage_alarm"):
             with self.subTest(case=case):
