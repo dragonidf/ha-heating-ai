@@ -184,7 +184,8 @@ class KWSReadiness:
                     kws_status_at=rows.get('status', {}).get('at'),
                     kws_fault_at=rows.get('fault', {}).get('at'),
                     kws_phases_v=[rows.get(p, {}).get('value') for p in 'abc'],
-                    grid_confirmed=grid == 'on', voltage_qualified=voltage_ok,
+                    grid_confirmed=grid == 'on', grid_contact_on=contact_on is True,
+                    voltage_qualified=voltage_ok,
                     kws_link_fresh=linked, kws_contactor_on=rows.get('relay', {}).get('value') == 'on',
                     kws_fault=rows.get('fault', {}).get('fault_code', rows.get('fault', {}).get('value')),
                     kws_reset_pending=reason == 'kws_reset_pending',
@@ -253,7 +254,14 @@ class KWSRestorePolicy:
             # Brief OFF -> unknown -> ON transport gap may retain the prior
             # witnessed outage while the fault evidence arrives. Unknown is
             # NEVER permission to close, even with an existing fault receipt.
-            if (self.outage_at is not None and not self.attempted
+            if (self.witnessed_blackout and self.outage_at is not None
+                    and not self.attempted and report.get('grid_contact_on') is True):
+                # A known contact ON with an incomplete phase is not a lost
+                # contact. Preserve the observed outage without authorizing
+                # any command until independent phase qualification returns.
+                self.unknown_since = None
+                self.status = 'waiting_phase_qualification'
+            elif (self.outage_at is not None and not self.attempted
                     and self.previous_grid in ('off', 'unknown')):
                 if self.unknown_since is None:
                     self.unknown_since = now
@@ -371,7 +379,8 @@ class KWSRestorePolicy:
 
     def claim(self):
         if (self.outage_at is None or not self.recovery_authorized or self.attempted
-                or self.manual_hold or self.unknown_since is not None):
+                or self.manual_hold or self.unknown_since is not None
+                or self.previous_grid == 'unknown'):
             return False
         self.attempted = self.inflight = True
         self.status = 'attempt_claimed'
